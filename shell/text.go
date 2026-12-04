@@ -1,0 +1,504 @@
+package shell
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+func textCommands() map[string]Command {
+	return map[string]Command{
+		"cat": catCommand, "head": headCommand, "tail": tailCommand,
+		"grep": grepCommand, "rg": rgCommand, "wc": wcCommand,
+		"sort": sortCommand, "uniq": uniqCommand, "echo": echoCommand,
+		"true":  func(context.Context, *Call) error { return nil },
+		"false": func(context.Context, *Call) error { return Exit(1) },
+	}
+}
+
+// textInputs opens each operand in order, using stdin for "-" or an empty list.
+func textInputs(ctx context.Context, c *Call, paths []string, read func(string, io.Reader) error) error {
+	if len(paths) == 0 {
+		paths = []string{"-"}
+	}
+	stdin := c.Stdin
+	for _, name := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if name == "-" {
+			if stdin == nil {
+				stdin = strings.NewReader("")
+			}
+			stdin = bufio.NewReader(stdin)
+			if err := read(name, stdin); err != nil {
+				return err
+			}
+			continue
+		}
+		data, err := c.FS.ReadFile(ctx, name)
+		if err != nil {
+			return err
+		}
+		if err := read(name, bytes.NewReader(data)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func textLines(ctx context.Context, r io.Reader, visit func(string) error) error {
+	buffer := bufio.NewReader(r)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line, err := buffer.ReadString('\n')
+		if len(line) > 0 {
+			if visitErr := visit(line); visitErr != nil {
+				return visitErr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func writeText(w io.Writer, s string) error {
+	n, err := io.WriteString(w, s)
+	if err == nil && n != len(s) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func echoCommand(ctx context.Context, c *Call) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	args := c.Args
+	suffix := "\n"
+	if len(args) > 0 && args[0] == "-n" {
+		args = args[1:]
+		suffix = ""
+	}
+	return writeText(c.Stdout, strings.Join(args, " ")+suffix)
+}
+
+func catCommand(ctx context.Context, c *Call) error {
+	args := c.Args
+	number := false
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
+		arg := args[0]
+		args = args[1:]
+		if arg == "--" {
+			break
+		}
+		if arg != "-n" {
+			return fmt.Errorf("cat: unsupported option %s", arg)
+		}
+		number = true
+	}
+	if !number {
+		return textInputs(ctx, c, args, func(_ string, r io.Reader) error {
+			_, err := io.Copy(c.Stdout, textContextReader{ctx, r})
+			return err
+		})
+	}
+	lineNumber := 0
+	return textInputs(ctx, c, args, func(_ string, r io.Reader) error {
+		return textLines(ctx, r, func(line string) error {
+			lineNumber++
+			return writeText(c.Stdout, fmt.Sprintf("%6d\t%s", lineNumber, line))
+		})
+	})
+}
+
+type textContextReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r textContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+func lineCountArgs(args []string) (int, []string, error) {
+	count := 10
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
+		arg := args[0]
+		args = args[1:]
+		if arg == "--" {
+			break
+		}
+		value := strings.TrimPrefix(arg, "-")
+		switch {
+		case arg == "-n" || arg == "--lines":
+			if len(args) == 0 {
+				return 0, nil, fmt.Errorf("%s requires a line count", arg)
+			}
+			value = args[0]
+			args = args[1:]
+		case strings.HasPrefix(arg, "--lines="):
+			value = strings.TrimPrefix(arg, "--lines=")
+		case strings.HasPrefix(arg, "-n"):
+			value = strings.TrimPrefix(arg, "-n")
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 || strings.HasPrefix(value, "+") {
+			return 0, nil, fmt.Errorf("invalid line count %q", value)
+		}
+		count = n
+	}
+	return count, args, nil
+}
+
+func lineFileHeader(c *Call, name string, paths []string, index int) error {
+	if len(paths) <= 1 {
+		return nil
+	}
+	if index != 0 {
+		if err := writeText(c.Stdout, "\n"); err != nil {
+			return err
+		}
+	}
+	if name == "-" {
+		name = "standard input"
+	}
+	return writeText(c.Stdout, fmt.Sprintf("==> %s <==\n", name))
+}
+
+func headCommand(ctx context.Context, c *Call) error {
+	count, paths, err := lineCountArgs(c.Args)
+	if err != nil {
+		return err
+	}
+	done := errors.New("line limit reached")
+	index := 0
+	return textInputs(ctx, c, paths, func(name string, r io.Reader) error {
+		if err := lineFileHeader(c, name, paths, index); err != nil {
+			return err
+		}
+		index++
+		if count == 0 {
+			return nil
+		}
+		remaining := count
+		err := textLines(ctx, r, func(line string) error {
+			if err := writeText(c.Stdout, line); err != nil {
+				return err
+			}
+			remaining--
+			if remaining == 0 {
+				return done
+			}
+			return nil
+		})
+		if err == done {
+			return nil
+		}
+		return err
+	})
+}
+
+func tailCommand(ctx context.Context, c *Call) error {
+	count, paths, err := lineCountArgs(c.Args)
+	if err != nil {
+		return err
+	}
+	index := 0
+	return textInputs(ctx, c, paths, func(name string, r io.Reader) error {
+		if err := lineFileHeader(c, name, paths, index); err != nil {
+			return err
+		}
+		index++
+		if count == 0 {
+			return nil
+		}
+		var lines []string
+		next := 0
+		if err := textLines(ctx, r, func(line string) error {
+			if len(lines) < count {
+				lines = append(lines, line)
+			} else {
+				lines[next] = line
+				next = (next + 1) % count
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for i := range lines {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := writeText(c.Stdout, lines[(next+i)%len(lines)]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+type wordCounts struct {
+	lines, words, bytes, chars int
+}
+
+func (counts *wordCounts) add(other wordCounts) {
+	counts.lines += other.lines
+	counts.words += other.words
+	counts.bytes += other.bytes
+	counts.chars += other.chars
+}
+
+func wcCommand(ctx context.Context, c *Call) error {
+	flags, paths, err := textFlags(c.Args, "lwcm")
+	if err != nil {
+		return fmt.Errorf("wc: %w", err)
+	}
+	if len(flags) == 0 {
+		flags = "lwc"
+	}
+	printCounts := func(name string, counts wordCounts) error {
+		var fields []string
+		for _, column := range []struct {
+			flag rune
+			n    int
+		}{{'l', counts.lines}, {'w', counts.words}, {'m', counts.chars}, {'c', counts.bytes}} {
+			if strings.ContainsRune(flags, column.flag) {
+				fields = append(fields, strconv.Itoa(column.n))
+			}
+		}
+		if name != "" {
+			fields = append(fields, name)
+		}
+		return writeText(c.Stdout, strings.Join(fields, " ")+"\n")
+	}
+	var total wordCounts
+	if err := textInputs(ctx, c, paths, func(name string, r io.Reader) error {
+		counts, err := countText(ctx, r, strings.ContainsRune(flags, 'w'), strings.ContainsRune(flags, 'm'))
+		if err != nil {
+			return err
+		}
+		total.add(counts)
+		if len(paths) == 0 {
+			name = ""
+		}
+		return printCounts(name, counts)
+	}); err != nil {
+		return err
+	}
+	if len(paths) > 1 {
+		return printCounts("total", total)
+	}
+	return nil
+}
+
+func countText(ctx context.Context, r io.Reader, countWords, countChars bool) (wordCounts, error) {
+	var counts wordCounts
+	if !countWords && !countChars {
+		var buffer [32 * 1024]byte
+		for {
+			n, err := (textContextReader{ctx, r}).Read(buffer[:])
+			counts.bytes += n
+			counts.lines += bytes.Count(buffer[:n], []byte{'\n'})
+			if err == io.EOF {
+				return counts, nil
+			}
+			if err != nil {
+				return counts, err
+			}
+		}
+	}
+	err := textLines(ctx, r, func(line string) error {
+		if strings.HasSuffix(line, "\n") {
+			counts.lines++
+		}
+		counts.bytes += len(line)
+		if countChars {
+			counts.chars += utf8.RuneCountInString(line)
+		}
+		if countWords {
+			inWord := false
+			for _, r := range line {
+				if unicode.IsSpace(r) {
+					inWord = false
+				} else if !inWord {
+					counts.words++
+					inWord = true
+				}
+			}
+		}
+		return nil
+	})
+	return counts, err
+}
+
+func textFlags(args []string, allowed string) (string, []string, error) {
+	var flags strings.Builder
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
+		arg := args[0]
+		args = args[1:]
+		if arg == "--" {
+			break
+		}
+		for _, flag := range arg[1:] {
+			if !strings.ContainsRune(allowed, flag) {
+				return "", nil, fmt.Errorf("unsupported option %s", arg)
+			}
+			flags.WriteRune(flag)
+		}
+	}
+	return flags.String(), args, nil
+}
+
+func sortCommand(ctx context.Context, c *Call) error {
+	flags, paths, err := textFlags(c.Args, "rnu")
+	if err != nil {
+		return fmt.Errorf("sort: %w", err)
+	}
+	type sortLine struct {
+		line string
+		key  decimalSortKey
+	}
+	var lines []sortLine
+	numeric := strings.ContainsRune(flags, 'n')
+	err = textInputs(ctx, c, paths, func(_ string, r io.Reader) error {
+		return textLines(ctx, r, func(line string) error {
+			entry := sortLine{line: strings.TrimSuffix(line, "\n")}
+			if numeric {
+				entry.key = parseDecimalSortKey(entry.line)
+			}
+			lines = append(lines, entry)
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	reverse := strings.ContainsRune(flags, 'r')
+	unique := strings.ContainsRune(flags, 'u')
+	sort.SliceStable(lines, func(i, j int) bool {
+		if reverse {
+			i, j = j, i
+		}
+		if numeric && lines[i].key != lines[j].key {
+			return compareDecimalSortKey(lines[i].key, lines[j].key) < 0
+		}
+		return !(numeric && unique) && lines[i].line < lines[j].line
+	})
+	for i, entry := range lines {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if unique && i > 0 && (entry.line == lines[i-1].line || (numeric && entry.key == lines[i-1].key)) {
+			continue
+		}
+		if err := writeText(c.Stdout, entry.line+"\n"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A C-locale sort -n key is the leading decimal number. Comparing digit
+// strings preserves precision for arbitrarily long numbers.
+type decimalSortKey struct {
+	negative          bool
+	integer, fraction string
+}
+
+func parseDecimalSortKey(line string) decimalSortKey {
+	value := strings.TrimLeft(line, " \t")
+	magnitude, negative := strings.CutPrefix(value, "-")
+	integer, rest := decimalDigits(magnitude)
+	var fraction string
+	if afterPoint, ok := strings.CutPrefix(rest, "."); ok {
+		fraction, _ = decimalDigits(afterPoint)
+	}
+	integer = strings.TrimLeft(integer, "0")
+	fraction = strings.TrimRight(fraction, "0")
+	return decimalSortKey{negative && (integer != "" || fraction != ""), integer, fraction}
+}
+
+func decimalDigits(value string) (digits, rest string) {
+	i := 0
+	for i < len(value) && value[i] >= '0' && value[i] <= '9' {
+		i++
+	}
+	return value[:i], value[i:]
+}
+
+func compareDecimalSortKey(a, b decimalSortKey) int {
+	if a.negative != b.negative {
+		if a.negative {
+			return -1
+		}
+		return 1
+	}
+	if a.negative {
+		a, b = b, a
+	}
+	if order := cmp.Compare(len(a.integer), len(b.integer)); order != 0 {
+		return order
+	}
+	if order := strings.Compare(a.integer, b.integer); order != 0 {
+		return order
+	}
+	return strings.Compare(a.fraction, b.fraction)
+}
+
+func uniqCommand(ctx context.Context, c *Call) error {
+	flags, paths, err := textFlags(c.Args, "cdu")
+	if err != nil {
+		return fmt.Errorf("uniq: %w", err)
+	}
+	if len(paths) > 1 {
+		return errors.New("uniq: expected at most one input file")
+	}
+	var previous string
+	count := 0
+	flush := func() error {
+		if count == 0 || (count == 1 && strings.ContainsRune(flags, 'd')) || (count > 1 && strings.ContainsRune(flags, 'u')) {
+			return nil
+		}
+		if strings.ContainsRune(flags, 'c') {
+			return writeText(c.Stdout, fmt.Sprintf("%4d %s\n", count, previous))
+		}
+		return writeText(c.Stdout, previous+"\n")
+	}
+	err = textInputs(ctx, c, paths, func(_ string, r io.Reader) error {
+		return textLines(ctx, r, func(line string) error {
+			line = strings.TrimSuffix(line, "\n")
+			if line != previous && count > 0 {
+				if err := flush(); err != nil {
+					return err
+				}
+				count = 0
+			}
+			previous = line
+			count++
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	return flush()
+}

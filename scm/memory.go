@@ -1,0 +1,318 @@
+package scm
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Memory is an in-process repository provider for tests and embedded examples.
+// Multiple sessions may share an instance. Its zero value is ready for use.
+type Memory struct {
+	mu    sync.RWMutex
+	repos map[string]*memoryRepo
+}
+
+func NewMemory() *Memory { return &Memory{} }
+
+type memoryRepo struct {
+	head     string
+	branches map[string]string
+	commits  map[string]*snapshot
+}
+
+type snapshot struct {
+	commit Commit
+	files  map[string]memoryFile
+}
+
+type memoryFile struct {
+	Mode fs.FileMode
+	Data []byte
+}
+
+// Seed creates a repository and its initial branch. Seeded files are regular
+// files. Publish can add executables and symbolic links.
+func (m *Memory) Seed(repo, branch string, files map[string][]byte) (string, error) {
+	if repo == "" || branch == "" {
+		return "", fmt.Errorf("empty repository or branch: %w", fs.ErrInvalid)
+	}
+	s := &snapshot{files: make(map[string]memoryFile, len(files))}
+	for name, data := range files {
+		s.files[name] = memoryFile{Mode: 0o644, Data: bytes.Clone(data)}
+	}
+	if err := validateTree(s.files); err != nil {
+		return "", err
+	}
+	s.identify("", "Initial commit", time.Time{})
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.repos[repo]; exists {
+		return "", fmt.Errorf("repository %q: %w", repo, fs.ErrExist)
+	}
+	if m.repos == nil {
+		m.repos = make(map[string]*memoryRepo)
+	}
+	m.repos[repo] = &memoryRepo{
+		head:     branch,
+		branches: map[string]string{branch: s.commit.ID},
+		commits:  map[string]*snapshot{s.commit.ID: s},
+	}
+	return s.commit.ID, nil
+}
+
+func (s *snapshot) identify(parent, message string, timestamp time.Time) {
+	h := sha256.New()
+	// String-keyed maps have deterministic order in JSON.
+	enc := json.NewEncoder(h)
+	_ = enc.Encode(parent)
+	_ = enc.Encode(message)
+	_ = enc.Encode(timestamp.Unix())
+	_ = enc.Encode(s.files)
+	s.commit = Commit{ID: hex.EncodeToString(h.Sum(nil)), Message: message}
+	if parent != "" {
+		s.commit.Parents = []string{parent}
+	}
+}
+
+func validateName(name string) error {
+	if name == "." || !fs.ValidPath(name) || strings.IndexByte(name, 0) >= 0 {
+		return fmt.Errorf("repository path %q: %w", name, fs.ErrInvalid)
+	}
+	return nil
+}
+
+func validateTree(files map[string]memoryFile) error {
+	for name := range files {
+		if err := validateName(name); err != nil {
+			return err
+		}
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			if _, file := files[parent]; file {
+				return fmt.Errorf("file %q used as a directory: %w", parent, fs.ErrInvalid)
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Memory) CreateBranch(repo, branch, commit string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.repos[repo]
+	if r == nil || r.commits[commit] == nil {
+		return fs.ErrNotExist
+	}
+	if branch == "" {
+		return fs.ErrInvalid
+	}
+	if _, exists := r.branches[branch]; exists {
+		return fs.ErrExist
+	}
+	r.branches[branch] = commit
+	return nil
+}
+
+func (m *Memory) Resolve(ctx context.Context, repo, ref string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	r := m.repos[repo]
+	if r == nil {
+		return "", fs.ErrNotExist
+	}
+	if ref == "" || ref == "HEAD" {
+		ref = r.head
+	}
+	if commit, ok := r.branches[ref]; ok {
+		return commit, nil
+	}
+	if r.commits[ref] != nil {
+		return ref, nil
+	}
+	return "", fs.ErrNotExist
+}
+
+func (m *Memory) immutable(ctx context.Context, repo, commit string) (*snapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r := m.repos[repo]
+	if r == nil || r.commits[commit] == nil {
+		return nil, fs.ErrNotExist
+	}
+	return r.commits[commit], nil
+}
+
+func (m *Memory) ReadDir(ctx context.Context, repo, commit, dir string) ([]Entry, error) {
+	if dir != "" {
+		if err := validateName(dir); err != nil {
+			return nil, err
+		}
+	}
+	s, err := m.immutable(ctx, repo, commit)
+	if err != nil {
+		return nil, err
+	}
+	prefix := ""
+	if dir != "" {
+		if _, file := s.files[dir]; file {
+			return nil, &fs.PathError{Op: "readdir", Path: dir, Err: fs.ErrNotExist}
+		}
+		prefix = dir + "/"
+	}
+	children := make(map[string]fs.FileMode)
+	for name, file := range s.files {
+		if rel, ok := strings.CutPrefix(name, prefix); ok {
+			child, _, nested := strings.Cut(rel, "/")
+			if nested {
+				children[child] = fs.ModeDir | 0o755
+			} else {
+				children[child] = file.Mode
+			}
+		}
+	}
+	if len(children) == 0 && dir != "" {
+		return nil, &fs.PathError{Op: "readdir", Path: dir, Err: fs.ErrNotExist}
+	}
+	out := make([]Entry, 0, len(children))
+	for name, mode := range children {
+		out = append(out, Entry{Name: name, Mode: mode})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (m *Memory) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	if err := validateName(name); err != nil {
+		return nil, err
+	}
+	s, err := m.immutable(ctx, repo, commit)
+	if err != nil {
+		return nil, err
+	}
+	f, ok := s.files[name]
+	if !ok {
+		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrNotExist}
+	}
+	return bytes.Clone(f.Data), nil
+}
+
+func (m *Memory) Branches(ctx context.Context, repo string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r := m.repos[repo]
+	if r == nil {
+		return nil, fs.ErrNotExist
+	}
+	names := make([]string, 0, len(r.branches))
+	for name := range r.branches {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func (m *Memory) Log(ctx context.Context, repo, commit string, limit int) ([]Commit, error) {
+	s, err := m.immutable(ctx, repo, commit)
+	if err != nil {
+		return nil, err
+	}
+	var commits []Commit
+	for len(commits) < limit {
+		c := s.commit
+		c.Parents = append([]string(nil), c.Parents...)
+		commits = append(commits, c)
+		if len(c.Parents) == 0 {
+			break
+		}
+		s, err = m.immutable(ctx, repo, c.Parents[0])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return commits, nil
+}
+
+func (m *Memory) Publish(ctx context.Context, repo, branch, parent string, changes []Change, message string) (string, error) {
+	base, err := m.immutable(ctx, repo, parent)
+	if err != nil {
+		return "", err
+	}
+	s := &snapshot{files: make(map[string]memoryFile, len(base.files))}
+	for name, f := range base.files {
+		s.files[name] = f
+	}
+	seen := make(map[string]bool)
+	for _, change := range changes {
+		if err := validateName(change.Path); err != nil {
+			return "", err
+		}
+		if seen[change.Path] {
+			return "", fmt.Errorf("duplicate change to %q: %w", change.Path, fs.ErrInvalid)
+		}
+		seen[change.Path] = true
+		if change.Delete {
+			delete(s.files, change.Path)
+			continue
+		}
+		mode := change.Mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		if !mode.IsRegular() && mode.Type() != fs.ModeSymlink {
+			return "", fmt.Errorf("unsupported file mode %v: %w", mode, fs.ErrInvalid)
+		}
+		s.files[change.Path] = memoryFile{Mode: mode, Data: bytes.Clone(change.Data)}
+	}
+	if err := validateTree(s.files); err != nil {
+		return "", err
+	}
+	timestamp, _ := CommitTime(ctx)
+	s.identify(parent, message, timestamp)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	r := m.repos[repo]
+	tip := r.branches[branch]
+	if tip != parent {
+		// A prior attempt may have advanced the branch through this commit
+		// and later commits before its session checkpoint became durable.
+		if r.commits[s.commit.ID] != nil {
+			for tip != "" {
+				if tip == s.commit.ID {
+					return tip, nil
+				}
+				parents := r.commits[tip].commit.Parents
+				if len(parents) == 0 || tip == parent {
+					break
+				}
+				tip = parents[0]
+			}
+		}
+		return "", ErrConflict
+	}
+	r.commits[s.commit.ID] = s
+	r.branches[branch] = s.commit.ID
+	return s.commit.ID, nil
+}

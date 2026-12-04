@@ -1,0 +1,163 @@
+// Package rest provides the HTTP transport shared by the SCM adapters.
+package rest
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+const maxResponseBytes = 64 << 20
+
+// Client sends requests to a single host-provided API endpoint.
+type Client struct {
+	base    *url.URL
+	http    *http.Client
+	headers http.Header
+}
+
+// New constructs a client with optional default headers. The caller may supply
+// an authenticated transport through its HTTP client.
+func New(baseURL string, client *http.Client, headers ...http.Header) (*Client, error) {
+	base, err := url.Parse(baseURL)
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") ||
+		base.Hostname() == "" || base.Opaque != "" || base.User != nil ||
+		base.RawQuery != "" || base.ForceQuery || strings.Contains(baseURL, "#") {
+		return nil, errors.New("invalid SCM API base URL")
+	}
+
+	if client == nil {
+		client = http.DefaultClient
+	}
+	configured := *client
+	// A transport or custom header may attach credentials to every request.
+	configured.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	defaults := make(http.Header)
+	for _, header := range headers {
+		for name, values := range header {
+			defaults[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+		}
+	}
+	return &Client{base: base, http: &configured, headers: defaults}, nil
+}
+
+// Path builds an API-relative path from decoded segments.
+func Path(segments ...string) string {
+	escaped := make([]string, len(segments))
+	for i, segment := range segments {
+		escaped[i] = url.PathEscape(segment)
+	}
+	return "/" + strings.Join(escaped, "/")
+}
+
+// Endpoint resolves an API-relative path against the configured API URL.
+func (c *Client) Endpoint(path string) (*url.URL, error) {
+	return c.endpoint(path, nil)
+}
+
+// Do makes an API request with an optional JSON body. It decodes a successful
+// response as JSON, or returns the raw body when out is a *[]byte.
+func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body, out any) (http.Header, error) {
+	endpoint, err := c.endpoint(path, query)
+	if err != nil {
+		return nil, err
+	}
+	var requestBody io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, errors.New("could not encode SCM API request")
+		}
+		requestBody = bytes.NewReader(data)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), requestBody)
+	if err != nil {
+		return nil, errors.New("could not create SCM API request")
+	}
+	req.Header = c.headers.Clone()
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, requestError(ctx, err, "SCM API request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return resp.Header, &statusError{code: resp.StatusCode}
+	}
+	if out == nil {
+		return resp.Header, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return resp.Header, requestError(ctx, err, "could not read SCM API response")
+	}
+	if len(data) > maxResponseBytes {
+		return resp.Header, errors.New("SCM API response exceeds size limit")
+	}
+	if raw, ok := out.(*[]byte); ok && raw != nil {
+		*raw = data
+	} else if err := json.Unmarshal(data, out); err != nil {
+		return resp.Header, errors.New("could not decode SCM API response")
+	}
+	return resp.Header, nil
+}
+
+func (c *Client) endpoint(path string, query url.Values) (*url.URL, error) {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "?#") {
+		return nil, errors.New("invalid SCM API path")
+	}
+	decoded, err := url.PathUnescape(path)
+	if err != nil || strings.ContainsAny(decoded, "\\\x00") {
+		return nil, errors.New("invalid SCM API path")
+	}
+	for _, part := range strings.Split(decoded, "/") {
+		if part == "." || part == ".." {
+			return nil, errors.New("invalid SCM API path")
+		}
+	}
+	endpoint := *c.base
+	endpoint.Path = strings.TrimSuffix(endpoint.Path, "/") + decoded
+	endpoint.RawPath = strings.TrimSuffix(c.base.EscapedPath(), "/") + path
+	endpoint.RawQuery = query.Encode()
+	return &endpoint, nil
+}
+
+func requestError(ctx context.Context, err error, message string) error {
+	// Transport and decoding errors can include credentials or request URLs.
+	if cause := ctx.Err(); cause != nil {
+		return fmt.Errorf("%s: %w", message, cause)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s: %w", message, context.DeadlineExceeded)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%s: %w", message, context.Canceled)
+	}
+	return errors.New(message)
+}
+
+type statusError struct{ code int }
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("SCM API returned HTTP %d", e.code)
+}
+
+// Status returns the API response status, or zero for other errors.
+func Status(err error) int {
+	var status *statusError
+	if errors.As(err, &status) {
+		return status.code
+	}
+	return 0
+}
