@@ -1,0 +1,168 @@
+# AgentFS
+
+AgentFS is an embeddable Go workspace for coding agents. A host exposes one tool, `exec`, for navigating repositories, searching their contents, editing files, and publishing commits. The shell interprets commands against a virtual filesystem without cloning repositories or launching host processes.
+
+The module path is `github.com/Suhaibinator/AgentFS` and the minimum Go version is 1.27.4. Run `go test -run Example -v .` from this checkout for a working example that mounts a repository, searches it, and reads a second output page. A host can add the checkout to its local Go workspace with `go work use /path/to/AgentFS`.
+
+## Workspace and providers
+
+A session can mount multiple repositories at distinct absolute paths such as `/backend` and `/frontend`. Resolve a branch to an immutable commit ID before creating each `vfs.Mount`. Advancing a remote branch leaves existing workspace reads pinned. Directory listings and blob reads fetch data on demand and merge it with the session's edits. Scratch files can live outside repository mounts.
+
+The versioned JSON state contains the working directory, session variables, mounts, overlays and deletion markers, staged changes, and unpublished commits. It embeds only session-created blobs still referenced by those records. Another worker can reopen the workspace from the same state attachment using the same provider configuration and grants.
+
+| Package | API root | Repository identifier |
+| --- | --- | --- |
+| `scm/github` | Empty selects GitHub.com. For Enterprise Server, supply the API root ending in `/api/v3`. | `owner/repo` |
+| `scm/gitlab` | Empty selects GitLab.com. For a self-managed instance, supply the API root ending in `/api/v4`. | Project ID or `namespace/project` |
+| `scm/gitea` | Supply the API root including any installation path and `/api/v1`. | `owner/repo` |
+| `scm` | In-memory provider for local examples and tests | Host-defined |
+
+Each remote adapter takes an API root, token, and optional HTTP client in its `New` constructor. The following setup uses a GitHub token already obtained by the host for the authorized repository.
+
+```go
+provider, err := github.New("", readToken, readClient)
+if err != nil {
+    return err
+}
+oid, err := provider.Resolve(ctx, "acme/backend", "main")
+if err != nil {
+    return err
+}
+state := vfs.NewState()
+state.Mounts["/backend"] = vfs.Mount{
+    Provider: "github", Repository: "acme/backend", Commit: oid, Branch: "main",
+}
+```
+
+For GitHub Enterprise Server, supply the instance's API root. Pass an HTTP client to use an instance-specific transport. For example, the host can load its internal CA into `enterpriseRoots` and use it for TLS verification.
+
+```go
+enterpriseClient := &http.Client{Transport: &http.Transport{
+    Proxy: http.ProxyFromEnvironment,
+    TLSClientConfig: &tls.Config{
+        RootCAs:    enterpriseRoots,
+        MinVersion: tls.VersionTLS12,
+    },
+}}
+provider, err := github.New("https://git.acme.example/api/v3", readToken, enterpriseClient)
+```
+
+For a GitHub App, use `github.NewInstallation` to manage installation tokens with the host's App private key. Select the installation through the actor's current grants. Keep the key on the host and grant the installation access to the intended repositories. GitHub Contents read permission covers workspace reads. Publication requires Contents write permission and must satisfy the remote branch rules.
+
+```go
+installation, err := github.NewInstallation(github.InstallationConfig{
+    APIBaseURL:     "https://git.acme.example/api/v3",
+    GitBaseURL:     "https://git.acme.example",
+    AppID:          appID,
+    InstallationID: installationID,
+    PrivateKeyPEM:  appPrivateKeyPEM,
+    Client:         enterpriseClient,
+})
+if err != nil {
+    return err
+}
+// Configure this only for a repository the actor can publish to.
+err = installation.WithInstallationGitHTTP("acme/backend", githttp.Config{
+    AuthorName:  "Acme Automation",
+    AuthorEmail: "automation@acme.example",
+})
+```
+
+The installation implements `scm.Provider`. It connects over HTTPS and reuses short-lived installation tokens in memory. Its publication client shares the installation's transport and derives the repository clone URL from the Git base URL.
+
+`scm.NewCache` optionally wraps a provider with a bounded least-recently-used cache of immutable directory entries and blobs. It keys objects by repository, pinned commit, and path within that provider wrapper. Use separate wrappers per provider and authorization scope. Supply an authorization callback that checks the caller's current repository-wide read grant on every lookup, including cache hits. A recursive search walks the effective workspace, so searching a large tree can trigger many remote calls on a cold cache. Workers can discard their caches while preserving session state.
+
+Providers can implement `scm.SearchPreparer` to warm reads for a pinned repository commit. Recursive `grep` and `rg` request preparation as they reach visible directories in a mount, once per provider, repository, and commit per command. Quiet searches and direct file reads continue to fetch on demand. Search reads still account for local edits, unpublished commits, and deletions through the virtual filesystem.
+
+To enable archive-backed preparation, wrap the configured provider with `snapshot.New` from `scm/snapshot` and register the wrapper as the mount provider. Configure `Authorize` to check the caller's current repository-wide read grant and `FetchArchive` to retrieve a gzip-compressed tar for the requested repository and pinned commit. Supply `Archive.TreeID` from authenticated commit metadata independent of the archive. The wrapper verifies the reconstructed tree against that ID before serving it. Failed archive retrieval, verification, and size checks fall back to on-demand reads. Keep each wrapper scoped to one provider and authorization scope.
+
+The GitHub adapter includes an archive fetcher. For an Enterprise installation with a private CA, provide a download client that trusts the archive server. Use a transport without API credentials for the redirected download. If the installation serves archives on a separate domain, set `ArchiveConfig.RedirectOrigin` to that HTTPS origin.
+
+```go
+if err := provider.WithArchiveDownloads(github.ArchiveConfig{DownloadClient: archiveClient}); err != nil {
+    return err
+}
+workspaceProvider := snapshot.New(provider, snapshot.Config{
+    Authorize:    checkRepositoryRead,
+    FetchArchive: provider.FetchArchive,
+})
+```
+
+### Optional remote writes
+
+The remote adapters read through the provider API. Enable publication for an individual repository with `WithGitHTTP` only when the actor has write access to the target branch. Supply a trusted, matching Smart HTTP clone URL, an HTTP client configured for the Git endpoint's credentials, and an author identity. The adapter uses its pinned API tree reader to build Git objects.
+
+```go
+err = provider.WithGitHTTP("acme/backend", githttp.Config{
+    CloneURL:    "https://github.com/acme/backend.git",
+    Client:      writeClient,
+    AuthorName:  "Acme Automation",
+    AuthorEmail: "automation@acme.example",
+})
+```
+
+Keep URLs, credentials, repository names, and mount config under host control. A configured publisher uses Git receive-pack to compare and swap an existing branch from its expected SHA-1 tip. A moved branch causes a conflict. Publication transmits one pending commit at a time, so a multi-commit push can publish a prefix before a later commit fails. Successful commits advance the mount to their published OID and remaining commits stay pending. A retry can recognize its candidate commit at the branch tip, or in verified ancestry when the publisher supports that check. Inspect the remote ref when the outcome remains unclear.
+
+## Shell and Git
+
+| Commands | Examples and behavior |
+| --- | --- |
+| `pwd`, `cd`, `ls`, `tree`, `find` | `ls -la /backend`, `tree -L 2`, `find . -name '*.go'` |
+| `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `sort`, `uniq` | `rg -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
+| `echo`, `true`, `false` | Write text and control conditional execution. |
+| `mkdir`, `rm`, `cp`, `mv`, `sed`, `apply_patch` | `mkdir -p /scratch`, `sed -i 's/old/new/g' file.txt`, `apply_patch < /scratch/edit.patch` |
+| `git status`, `git diff`, `git log`, `git show`, `git branch` | Inspect the mount from any directory within it. `git diff` compares the working tree with the index. `git diff --cached` compares the index with HEAD. `git log --oneline -n 5` includes pending commits. `git show HEAD:path/to/file` reads the committed version. |
+| `git checkout`, `git add`, `git commit`, `git push` | Checkout an existing branch from a clean workspace. Stage snapshots with `git add <path>` or `git add -A`. Save staged content locally with `git commit -m 'Update docs'`. Publish pending commits to the checked-out branch with `git push`. |
+
+Shell syntax includes quoting, session variable assignment, variable expansion including `$?` and `$PWD`, filename globs, pipelines, `&&`, `||`, command separators, redirection, and here-documents. Quote the here-document delimiter to preserve its body verbatim. For example, `cd /backend && rg -n TODO . | head -20` returns the first twenty lines of the search output and persists the directory change. Pipeline stages buffer their output up to an intermediate byte limit. The last stage provides the pipeline's exit status. Directory and environment changes in pipeline stages are scoped to that stage.
+
+Each command implements a subset of the corresponding Unix utility's options. Search uses Go regular expressions or fixed strings and reports status 1 for no matches. `rg` skips hidden paths during recursive traversal by default. Ignore-file rules and regex backreferences are outside the supported search syntax. `apply_patch` accepts the `*** Begin Patch` and `*** End Patch` format with add, update, and delete directives. The shell supports registered Go commands and has no facility to run arbitrary binaries, command substitutions, shell functions, or loops. Git supports the subcommands above with restricted options. There is no merge, rebase, force push, or branch creation via the shell. To switch branches, finish or clear outstanding working changes, staged changes, and unpublished commits first.
+
+For example, edit a file and save a local commit in one tool call.
+
+```sh
+cd /backend &&
+sed -i 's/old/new/g' README.md &&
+git add README.md &&
+git commit -m 'Update docs'
+```
+
+Run `git push` in a subsequent call when the host grants publication. Unstaged changes remain in the workspace.
+
+## Register the tool and bind session storage
+
+Register `agentfs.ToolName` with `agentfs.ToolDescription`, `agentfs.InputSchema`, and `agentfs.OutputSchema`. Mark the tool as side-effecting and use the host's approval policy for mutations. Set the host's tool result limit to accommodate `MaxOutputBytes` plus any envelope it counts. The handler calls `service.ExecJSON(ctx, scope, requestKey, args)` once per invocation and returns the JSON body and tool error flag. The JSON tool accepts exactly one of `command` and `output_id`. Invalid arguments and unavailable output produce an error object. A nonzero command exit sets the tool error flag and includes the full result metadata and paged output. Operational failures return a Go error. Direct Go callers can use `service.Exec` with an `agentfs.Request`.
+
+1. Authenticate the actor and check session access before calling the service, including output reads and receipt replays. Obtain the stable owner ID for `session.Scope` from the host's persisted session record. Use that ID for every authorized collaborator. Scope provider credentials and operations to the actor's current grants, including branch-specific write grants where applicable. Give every actor access only to the session state and previous output that the host permits that actor to see. Previously captured data can contain repository content after a grant changes.
+2. Register `session.StateKind` and `session.OutputKind` as private, server-only immutable attachment types with `application/json` content. Bind the host's server-side store, metadata lookup, and bounded read to `session.NewPrivateAttachments`. Storage must return vetted objects with stable metadata and reuse identical objects for the same type and entity. The adapter verifies attachment ownership, session entity, kind, integrity, and size. Keep the attachment backing store accessible across workers.
+3. Set `Service.Heads` to a durable `session.Heads` implementation and `Service.Attachments` to the private adapter. The head stores the current state attachment ID and starts at zero. `session.NewPostgresHeads(db)` serializes updates across workers with a per-session row lock. Run `Setup` as a migration and leave connections available for attachment operations while an update holds its transaction. `session.NewMemory()` implements both interfaces for in-process use.
+4. Set `Service.InitialState` for initial mounts and `Service.Providers` for scoped provider instances. With the default initial state, sessions start at `/` with writable `/scratch` and `/tmp` directories. Use a stable host-generated request key for one logical invocation and reuse it with the same arguments on delivery retries. A committed receipt replays its result without re-executing the command. Reusing the key with different arguments is rejected. Use a fresh key for a new command or output page.
+5. Keep the current state attachment reachable and retain output attachments for as long as their IDs can be used, including from replayable receipts. Head updates and receipts commit together. Attachment writes can outlive a failed head transaction, so allow for in-flight writes when collecting unreferenced attachments. Keep receipt retention aligned with the host's retry window.
+
+## Read bounded output
+
+Send one command to get an exit code, `output_id`, and the first page of output.
+
+```json
+{"command":"cd /backend && rg -n TODO .","limit":256}
+```
+
+When `has_more` is true, use the returned ID to continue reading the same stream. Use `continue_at` if it is present, or use `next_offset`. This example assumes the first page returned offset 256 as its next position.
+
+```json
+{"output_id":"41","offset":256,"limit":256}
+```
+
+Request a particular stream or its last saved segment by selecting options on the same output ID.
+
+```json
+{"output_id":"41","stream":"stderr","tail":true,"limit":256}
+```
+
+Streams are `combined` (the default, in write order), `stdout`, or `stderr`. Offsets and limits count raw bytes of the selected stream. Start at offset zero when switching streams. `next_offset` is the exclusive end of the returned bytes. A page with `encoding: "base64"` must be decoded to recover its original bytes. This can occur with binary data or when a page begins or ends inside a UTF-8 character.
+
+`MaxOutputBytes` caps the serialized result, including metadata and JSON escaping. It defaults to 16 KiB with a minimum configurable value of 1 KiB. `MaxCaptureBytes` defaults to 16 MiB across both streams. On overflow, it retains the first half of the budget as a fixed prefix and uses the remaining bytes for a rolling suffix. `total_bytes` counts all bytes in the selected stream, while `captured_bytes` and `discarded_bytes` count the retained and omitted bytes.
+
+When `gap_end` is present, the omitted bytes run from `gap_start` (zero if omitted) up to `gap_end`, exclusive. Each page covers one contiguous range. An offset in a gap advances to the next saved byte or the end of the stream. A combined tail reaches the end of the command's output. A stream-specific tail can end earlier if that stream stopped writing before the saved suffix. In that case, the gap metadata identifies the missing bytes.
+
+`MaxStateBytes` bounds the serialized session state and defaults to 32 MiB. The shell accepts up to 64 KiB and 4,096 tokens per script. `shell.Engine.MaxIntermediateBytes` caps pipeline buffers and redirected output, defaulting to 8 MiB. Use context deadlines to bound work such as traversal and remote requests.
