@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -15,9 +14,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 )
-
-// StateVersion identifies the JSON representation written for sessions.
-const StateVersion = 4
 
 // Node kinds used by the working tree, index and local commits.
 const (
@@ -29,31 +25,20 @@ const (
 // State contains the data needed to reconstruct a workspace on another worker.
 // All path keys are canonical absolute virtual paths. Functions holds shell
 // definitions as raw source bytes. Blobs contains only session-created content;
-// remotely stored files are addressed by mount commit.
+// remotely stored files are addressed by mount commit. EncodeState and
+// DecodeState convert a State to and from its persisted snapshot.
 type State struct {
-	Version   int                      `json:"version"`
-	Cwd       string                   `json:"cwd"`
-	Env       map[string]string        `json:"env,omitempty"`
-	Functions map[string][]byte        `json:"functions,omitempty"`
-	Mounts    map[string]Mount         `json:"mounts,omitempty"`
-	Overlay   map[string]Node          `json:"overlay,omitempty"`
-	Index     map[string]Node          `json:"index,omitempty"`
-	Pending   map[string][]LocalCommit `json:"pending,omitempty"`
-	Blobs     map[string][]byte        `json:"blobs,omitempty"`
+	Cwd       string
+	Env       map[string]string
+	Functions map[string][]byte
+	Mounts    map[string]Mount
+	Overlay   map[string]Node
+	Index     map[string]Node
+	Pending   map[string][]LocalCommit
+	Blobs     map[string][]byte
 	// Modified holds logical modification times by absolute working path.
-	Modified          map[string]int64 `json:"modified,omitempty"`
-	ModificationClock int64            `json:"modification_clock,omitempty"`
-}
-
-// MarshalJSON writes the current snapshot format. Older workers reject the
-// new version rather than discarding virtual modification times on save.
-func (s State) MarshalJSON() ([]byte, error) {
-	if err := validateStateVersion(s.Version); err != nil {
-		return nil, err
-	}
-	type snapshot State
-	s.Version = StateVersion
-	return json.Marshal(snapshot(s))
+	Modified          map[string]int64
+	ModificationClock int64
 }
 
 // Mount binds a path to a repository at an immutable remote commit.
@@ -62,11 +47,11 @@ func (s State) MarshalJSON() ([]byte, error) {
 // was checked out from, such as "v1.0" or "refs/heads/main"; Git shows the
 // abbreviated commit when it is empty.
 type Mount struct {
-	Provider   string `json:"provider"`
-	Repository string `json:"repository"`
-	Commit     string `json:"commit"`
-	Branch     string `json:"branch,omitempty"`
-	DetachedAt string `json:"detached_at,omitempty"`
+	Provider   string
+	Repository string
+	Commit     string
+	Branch     string
+	DetachedAt string
 }
 
 // maxDetachedLabel bounds the ref name recorded for a detached HEAD.
@@ -90,27 +75,28 @@ func ValidDetachedLabel(label string) bool {
 // Node represents a directory, file version or deletion. File nodes carry a
 // reference to immutable data in State.Blobs.
 type Node struct {
-	Kind string      `json:"kind"`
-	Ref  string      `json:"content_ref,omitempty"`
-	Mode fs.FileMode `json:"mode,omitempty"`
+	Kind string
+	Ref  string
+	Mode fs.FileMode
 }
 
 // LocalCommit records an unpublished delta relative to the preceding local
 // commit, or to the mount's remote commit for the first delta.
 type LocalCommit struct {
-	CreatedAt time.Time       `json:"created_at"`
-	ID        string          `json:"id"`
-	Message   string          `json:"message"`
-	Changes   map[string]Node `json:"changes"`
+	CreatedAt time.Time
+	ID        string
+	Message   string
+	Changes   map[string]Node
 }
 
 func NewState() *State {
-	s := &State{Version: StateVersion, Cwd: "/"}
+	s := &State{Cwd: "/"}
 	s.InitMaps()
 	return s
 }
 
-// InitMaps initializes maps that may have been omitted in a JSON snapshot.
+// InitMaps initializes the nil maps that a caller can write to. Modified
+// stays nil until a path gets a modification time.
 func (s *State) InitMaps() {
 	if s.Env == nil {
 		s.Env = make(map[string]string)
@@ -262,23 +248,11 @@ func (s *State) validateNode(p string, node Node) error {
 	return nil
 }
 
-func validateStateVersion(version int) error {
-	switch version {
-	case 1, 2, 3, StateVersion:
-		return nil
-	default:
-		return fmt.Errorf("unsupported session version %d", version)
-	}
-}
-
-// Validate checks supported snapshot versions without contacting a
-// provider. It verifies workspace boundaries and every stored blob digest.
+// Validate checks a state without contacting a provider. It verifies
+// workspace boundaries and every stored blob digest.
 func (s *State) Validate() error {
 	if s == nil {
 		return fmt.Errorf("missing session state")
-	}
-	if err := validateStateVersion(s.Version); err != nil {
-		return err
 	}
 	if !validStatePath(s.Cwd) {
 		return fmt.Errorf("invalid working directory %q", s.Cwd)

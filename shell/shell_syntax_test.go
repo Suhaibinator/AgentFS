@@ -3,7 +3,6 @@ package shell
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -158,15 +157,15 @@ func TestOldPWDPersists(t *testing.T) {
 	if status, _, diagnostic := runScript(t, workspace, "cd dir"); status != 0 {
 		t.Fatal(diagnostic)
 	}
-	encoded, err := json.Marshal(workspace.State)
+	encoded, err := vfs.EncodeState(workspace.State, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored vfs.State
-	if err := json.Unmarshal(encoded, &restored); err != nil {
+	restored, err := vfs.DecodeState(encoded, 1<<20)
+	if err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := vfs.Open(&restored, nil)
+	reopened, err := vfs.Open(restored, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

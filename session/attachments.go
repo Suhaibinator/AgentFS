@@ -8,9 +8,13 @@ import (
 	"fmt"
 )
 
-// AttachmentJSONMIME is the content type hosts should allow when registering
-// the StateKind and OutputKind private object types.
-const AttachmentJSONMIME = "application/json"
+// Content types hosts should allow when registering the StateKind and
+// OutputKind private object types. A state attachment is a gzip-compressed
+// protobuf message (see vfs.EncodeState). An output attachment is JSON.
+const (
+	StateContentType  = "application/gzip"
+	OutputContentType = "application/json"
+)
 
 // ErrInvalidPrivateAttachment indicates that an attachment failed a scope,
 // integrity, size, or visibility check.
@@ -79,7 +83,7 @@ func (a *PrivateAttachments) Put(ctx context.Context, scope Scope, kind string, 
 		ObjectType:  kind,
 		EntityID:    attachmentEntity(scope, digest),
 		Filename:    attachmentFilename(kind),
-		ContentType: AttachmentJSONMIME,
+		ContentType: attachmentContentType(kind),
 		Data:        data,
 	})
 	if err != nil {
@@ -128,14 +132,21 @@ func matchesAttachment(meta PrivateAttachmentMetadata, scope Scope, kind string)
 		meta.AttachmentID != 0 && meta.InternalOnly && meta.Vetted && meta.SizeBytes > 0 &&
 		meta.OwnerUserID == scope.OwnerID && meta.ObjectType == kind &&
 		meta.EntityID == attachmentEntity(scope, meta.ContentSHA256) &&
-		meta.Filename == attachmentFilename(kind) && meta.ContentType == AttachmentJSONMIME
+		meta.Filename == attachmentFilename(kind) && meta.ContentType == attachmentContentType(kind)
 }
 
 func attachmentFilename(kind string) string {
 	if kind == StateKind {
-		return "state.json"
+		return "state.pb.gz"
 	}
 	return "output.json"
+}
+
+func attachmentContentType(kind string) string {
+	if kind == StateKind {
+		return StateContentType
+	}
+	return OutputContentType
 }
 
 func attachmentEntity(scope Scope, digest string) string {

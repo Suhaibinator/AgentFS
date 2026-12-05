@@ -62,55 +62,18 @@ func TestWorkersRestoreSessionSnapshot(t *testing.T) {
 	}
 }
 
-func TestWorkersRestoreShellFunctionsFromLegacySnapshot(t *testing.T) {
-	for _, version := range []int{1, 2, 3} {
-		t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
-			workersRestoreShellFunctionsFromLegacySnapshot(t, version)
-		})
-	}
-}
-
-func workersRestoreShellFunctionsFromLegacySnapshot(t *testing.T, version int) {
-	t.Helper()
+func TestWorkersRestoreShellFunctions(t *testing.T) {
 	store := session.NewMemory()
 	scope := session.Scope{OwnerID: 1, SessionID: 10}
-	ctx := t.Context()
-	// A snapshot written by an older worker with function persistence.
-	legacyData, err := json.Marshal(struct {
-		Version   int               `json:"version"`
-		Cwd       string            `json:"cwd"`
-		Env       map[string]string `json:"env"`
-		Functions map[string][]byte `json:"functions"`
-	}{version, "/", map[string]string{"GREETING": "hello"}, map[string][]byte{
-		"saved": []byte(`saved() { echo "$GREETING"; }`),
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy, err := store.Put(ctx, scope, session.StateKind, legacyData)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = store.Apply(ctx, scope, "legacy", "legacy", func(uint64) (uint64, []byte, error) {
-		return legacy, nil, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	writer, reader := integrationWorker(store), integrationWorker(store)
-	if got := execOK(t, writer, scope, "migrate", "saved; pwd"); got != "hello\n/\n" {
-		t.Fatalf("legacy session output = %q", got)
+	writer.InitialState = func(context.Context, session.Scope) (*vfs.State, error) {
+		state := vfs.NewState()
+		state.Env["GREETING"] = "hello"
+		state.Functions["saved"] = []byte(`saved() { echo "$GREETING"; }`)
+		return state, nil
 	}
-	var migratedHead uint64
-	_, err = store.Apply(ctx, scope, "inspect-migration", "inspect-migration", func(head uint64) (uint64, []byte, error) {
-		migratedHead = head
-		return head, nil, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if migratedHead == legacy {
-		t.Fatal("read-only command did not advance the legacy snapshot head")
+	if got := execOK(t, writer, scope, "initial", "saved; pwd"); got != "hello\n/\n" {
+		t.Fatalf("initial function output = %q", got)
 	}
 
 	const definition = `emit() { cat <<BODY; } > "$1"; echo defined
@@ -123,45 +86,41 @@ BODY
 	if got := execOK(t, reader, scope, "invoke", `saved; emit /out "hello world"; cat /out`); got != "hello\nvalue=hello world\n" {
 		t.Fatalf("restored function output = %q", got)
 	}
-	// A version-3 worker accepts versions 1 through 3. It must reject version 4
-	// before it can run a command or rewrite the head without detached labels.
-	legacyVersionError := errors.New("unsupported session version")
-	var currentHead uint64
-	_, err = store.Apply(ctx, scope, "legacy-write", "legacy-write", func(head uint64) (uint64, []byte, error) {
-		currentHead = head
-		data, err := store.Get(ctx, scope, session.StateKind, head, agentfs.DefaultMaxStateBytes)
-		if err != nil {
-			return 0, nil, err
-		}
-		var state vfs.State
-		if err := json.Unmarshal(data, &state); err != nil {
-			return 0, nil, err
-		}
-		if state.Modified["/out"] <= 0 {
-			return 0, nil, errors.New("current worker did not save virtual modification times")
-		}
-		if state.Version < 1 || state.Version > 3 {
-			return 0, nil, legacyVersionError
-		}
-		return legacy, nil, nil
-	})
-	if !errors.Is(err, legacyVersionError) {
-		t.Fatalf("legacy worker was not refused: %v", err)
-	}
-	_, err = store.Apply(ctx, scope, "inspect-legacy-attempt", "inspect-legacy-attempt", func(head uint64) (uint64, []byte, error) {
-		if head != currentHead {
-			return 0, nil, fmt.Errorf("legacy worker changed the head from %d to %d", currentHead, head)
-		}
-		return head, nil, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	other := session.Scope{OwnerID: scope.OwnerID, SessionID: scope.SessionID + 1}
 	missing := execRequest(t, reader, other, "invoke", agentfs.Request{Command: "emit /out hello"})
 	if missing.ExitCode != 127 || !strings.Contains(missing.Output, "emit: command not found") {
 		t.Fatalf("function visible in a different session: %+v", missing)
+	}
+}
+
+func TestWorkersKeepTheHeadWhenTheStateIsUnchanged(t *testing.T) {
+	store := session.NewMemory()
+	scope := session.Scope{OwnerID: 1, SessionID: 13}
+	writer, reader := integrationWorker(store), integrationWorker(store)
+	head := func(key string) uint64 {
+		t.Helper()
+		var current uint64
+		_, err := store.Apply(t.Context(), scope, key, key, func(head uint64) (uint64, []byte, error) {
+			current = head
+			return head, nil, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	execOK(t, writer, scope, "write", "mkdir -p /work/a/b && echo one > /work/a/b/f && export X=1 && cd /work/a")
+	written := head("inspect-written")
+	// Another worker decodes the snapshot and encodes an equal state.
+	if got := execOK(t, reader, scope, "read", "cat b/f; echo $X; ls /work/a"); got != "one\n1\nb\n" {
+		t.Fatalf("read output = %q", got)
+	}
+	if current := head("inspect-read"); current != written {
+		t.Fatalf("a read-only command moved the head from %d to %d", written, current)
+	}
+	execOK(t, reader, scope, "rewrite", "echo two > b/f")
+	if current := head("inspect-rewritten"); current == written {
+		t.Fatal("a write did not move the head")
 	}
 }
 
