@@ -34,6 +34,7 @@ type Call struct {
 	shell                *runner // the invoking script, for shell builtins
 	status               int     // $? when the command started
 	compoundStatus       bool    // a body evaluated errexit for its own commands
+	ignoreErrexit        bool    // the command runs where errexit is ignored
 	temporaryAssignments map[string]savedVariable
 }
 
@@ -50,6 +51,13 @@ type Engine struct {
 	// Nonpositive values use the defaults.
 	MaxSteps    int
 	MaxDuration time.Duration
+	// Stdin optionally supplies the script's standard input, which is
+	// otherwise empty. A command reads it when no pipe, here-document or <
+	// redirect gives the command input of its own; its Call.HasStdin is
+	// false. The engine calls Stdin when such a command first reads, with
+	// the command's name and standard error, and the command reads the
+	// result. A nil result is empty input.
+	Stdin func(command string, stderr io.Writer) io.Reader
 }
 
 func New() *Engine {
@@ -75,8 +83,11 @@ func Exit(code int) error {
 
 // exitRequest stops the current shell: the script, or the pipeline element
 // that runs as a subshell. It comes from exit, errexit, or a fatal error in a
-// special builtin or expansion.
-type exitRequest struct{ status int }
+// special builtin or expansion. builtin marks a request from exit itself.
+type exitRequest struct {
+	status  int
+	builtin bool
+}
 
 func (e exitRequest) Error() string { return fmt.Sprintf("shell exit %d", e.status) }
 
@@ -92,6 +103,7 @@ type runner struct {
 	locals      map[string]savedVariable
 	depth       int
 	loopDepth   int
+	sourceDepth int // files being run by . or source
 	inFunction  bool
 	errexit     bool
 	nounset     bool
@@ -108,8 +120,18 @@ type streams struct {
 // Run parses the complete input before executing any commands. It returns a
 // shell status, together with an error when execution cannot safely continue.
 func (e *Engine) Run(ctx context.Context, fsys *vfs.FS, script string, stdout, stderr io.Writer) (int, error) {
+	status, _, err := e.RunNext(ctx, fsys, script, 0, stdout, stderr)
+	return status, err
+}
+
+// RunNext is Run for a session that runs scripts one after another, as an
+// interactive shell runs each line. $? starts at status, the previous
+// script's result. exited reports whether the script ran the exit builtin,
+// which ends such a session. Shell options such as set -e last only until
+// the script ends.
+func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, status int, stdout, stderr io.Writer) (_ int, exited bool, _ error) {
 	if err := ctx.Err(); err != nil {
-		return 1, err
+		return 1, false, err
 	}
 	duration := e.MaxDuration
 	if duration <= 0 {
@@ -121,11 +143,11 @@ func (e *Engine) Run(ctx context.Context, fsys *vfs.FS, script string, stdout, s
 	out, diagnostics := &checkedWriter{writer: stdout}, &checkedWriter{writer: stderr}
 	pipelines, err := parse(script)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
-		return 1, ctxErr
+		return 1, false, ctxErr
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(diagnostics, err)
-		return 2, diagnostics.err
+		return 2, false, diagnostics.err
 	}
 	limit := e.MaxIntermediateBytes
 	if limit <= 0 {
@@ -136,17 +158,17 @@ func (e *Engine) Run(ctx context.Context, fsys *vfs.FS, script string, stdout, s
 		steps = defaultMaxSteps
 	}
 	r := &runner{engine: e, fsys: fsys, limit: limit, budget: &stepBudget{limit: steps}, parsed: make(map[string]*functionDefinition)}
-	status, err := r.list(runCtx, pipelines, streams{stdout: out, stderr: diagnostics}, 0, false)
+	status, err = r.list(runCtx, pipelines, streams{stdin: &scriptInput{engine: e}, stdout: out, stderr: diagnostics}, status, false)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
-		return 1, ctxErr
+		return 1, false, ctxErr
 	}
 	if isLimitError(err) {
-		return 1, err
+		return 1, false, err
 	}
 	if exit, ok := errors.AsType[exitRequest](err); ok {
-		return exit.status, errors.Join(out.err, diagnostics.err)
+		return exit.status, exit.builtin, errors.Join(out.err, diagnostics.err)
 	}
-	return status, err
+	return status, false, err
 }
 
 // list runs and-or lists in sequence. Errexit applies to the last pipeline of
@@ -202,7 +224,7 @@ func (r *runner) pipeline(ctx context.Context, p pipeline, io streams, status in
 		status = failed
 	}
 	if status != 0 && r.errexit && !ignoreErrexit && (isolated || !call.compoundStatus) {
-		return status, exitRequest{status}
+		return status, exitRequest{status: status}
 	}
 	return status, nil
 }
@@ -373,6 +395,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 	if len(call.Args) == 0 && expansion.didSubstitute {
 		return expansion.substitutionStatus, ctx.Err()
 	}
+	call.ignoreErrexit = ignoreErrexit
 	code, runErr = r.invoke(ctx, call, ignoreErrexit)
 	if runErr != nil {
 		return code, runErr
@@ -397,6 +420,9 @@ func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 	if !ok {
 		_, err := fmt.Fprintf(call.Stderr, "%s: command not found (%s)\n", name, e.commandHint(name))
 		return 127, err
+	}
+	if input, ok := call.Stdin.(*scriptInput); ok {
+		call.Stdin = &scriptInput{engine: input.engine, command: name, stderr: call.Stderr}
 	}
 	err := handler(ctx, call)
 	if err == nil {
@@ -465,6 +491,29 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 		return 0, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, b.limit)
 	}
 	return b.Buffer.Write(p)
+}
+
+// scriptInput is the script's standard input. Each registered command that
+// reads it gets its own, which asks Engine.Stdin for the command's input at
+// the first read. Commands run by shell builtins, such as the commands of a
+// sourced file, get their own in turn.
+type scriptInput struct {
+	engine  *Engine
+	command string
+	stderr  io.Writer
+	input   io.Reader
+}
+
+func (s *scriptInput) Read(p []byte) (int, error) {
+	if s.input == nil {
+		if s.command != "" && s.engine.Stdin != nil {
+			s.input = s.engine.Stdin(s.command, s.stderr)
+		}
+		if s.input == nil {
+			s.input = bytes.NewReader(nil)
+		}
+	}
+	return s.input.Read(p)
 }
 
 // fileInput is standard input redirected from a file. The commands of a

@@ -32,3 +32,6 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+# agentfs-shell session files (go run ./cmd/agentfs-shell)
+agentfs-state.json
+agentfs-state.json.*

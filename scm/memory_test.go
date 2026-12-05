@@ -122,3 +122,37 @@ func TestMemoryReplaysPublishedPrefix(t *testing.T) {
 		t.Fatalf("distinct timestamp must conflict: %v", err)
 	}
 }
+
+func TestMemorySeedFiles(t *testing.T) {
+	ctx := context.Background()
+	files := []Change{{Path: "run.sh", Data: []byte("#!/bin/sh\n"), Mode: 0o755}, {Path: "doc/a", Data: []byte("a")}}
+	first, err := NewMemory().SeedFiles("r", "main", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewMemory()
+	again, err := m.SeedFiles("r", "main", slices.Clone(files))
+	if err != nil || again != first {
+		t.Fatalf("reseeded commit = %q, %v; want %q", again, err, first)
+	}
+	items, err := m.ReadDir(ctx, "r", again, "")
+	if err != nil || !slices.Equal(items, []Entry{{"doc", fs.ModeDir | 0o755}, {"run.sh", 0o755}}) {
+		t.Fatalf("ReadDir: got %v, %v", items, err)
+	}
+	plain, err := NewMemory().Seed("r", "main", map[string][]byte{"doc/a": []byte("a")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same, err := NewMemory().SeedFiles("r", "main", files[1:]); err != nil || same != plain {
+		t.Fatalf("SeedFiles with default modes = %q, %v; want Seed's %q", same, err, plain)
+	}
+	for _, bad := range [][]Change{
+		{{Path: "a", Delete: true}},
+		{{Path: "a", Mode: fs.ModeDir | 0o755}},
+		{{Path: "a"}, {Path: "a"}},
+	} {
+		if _, err := NewMemory().SeedFiles("r", "main", bad); !errors.Is(err, fs.ErrInvalid) {
+			t.Fatalf("SeedFiles(%v) error = %v, want ErrInvalid", bad, err)
+		}
+	}
+}
