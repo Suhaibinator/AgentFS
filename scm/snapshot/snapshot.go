@@ -108,8 +108,6 @@ func (p *provider) check(ctx context.Context, repo string) error {
 	return ctx.Err()
 }
 
-// PrepareSearch attempts to warm the cache. Download and verification failures
-// leave the underlying pinned reads available.
 func (p *provider) PublishAuthor(repo string) (string, string, bool) {
 	if authors, ok := p.Provider.(scm.AuthorProvider); ok {
 		return authors.PublishAuthor(repo)
@@ -117,6 +115,13 @@ func (p *provider) PublishAuthor(repo string) (string, string, bool) {
 	return "", "", false
 }
 
+// Tags forwards to the wrapped provider, which applies its own access policy.
+func (p *provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
+	return scm.ListTags(ctx, p.Provider, repo)
+}
+
+// PrepareSearch attempts to warm the cache. Download and verification failures
+// leave the underlying pinned reads available.
 func (p *provider) PrepareSearch(ctx context.Context, repo, commit string) error {
 	if err := p.check(ctx, repo); err != nil {
 		return err

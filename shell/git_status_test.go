@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestGitShowTreeAfterLocalDeletes(t *testing.T) {
 		t.Errorf("tree after delete = %q", got)
 	}
 	for _, spec := range []string{"HEAD:dir", "HEAD:file.txt/", "HEAD:."} {
-		if err := runGit(ctx, &Call{FS: filesystem, Args: []string{"show", spec}, Stdout: &strings.Builder{}}); err == nil {
+		if err := runGit(ctx, &Call{FS: filesystem, Args: []string{"show", spec}, Stdout: &strings.Builder{}, Stderr: io.Discard}); err == nil {
 			t.Errorf("git show %s unexpectedly succeeded", spec)
 		}
 	}

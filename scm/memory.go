@@ -38,6 +38,7 @@ func (m *Memory) PublishAuthor(string) (string, string, bool) {
 type memoryRepo struct {
 	head     string
 	branches map[string]string
+	tags     map[string]string
 	commits  map[string]*snapshot
 }
 
@@ -139,6 +140,50 @@ func (m *Memory) CreateBranch(repo, branch, commit string) error {
 	return nil
 }
 
+// CreateTag adds a lightweight tag. Memory does not model annotated tag
+// objects, so every tag points directly to its commit.
+func (m *Memory) CreateTag(repo, name, commit string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.repos[repo]
+	if r == nil || r.commits[commit] == nil {
+		return fs.ErrNotExist
+	}
+	if !ValidTagName(name) {
+		return fmt.Errorf("tag name %q: %w", name, fs.ErrInvalid)
+	}
+	if _, exists := r.tags[name]; exists {
+		return fs.ErrExist
+	}
+	if r.tags == nil {
+		r.tags = make(map[string]string)
+	}
+	r.tags[name] = commit
+	return nil
+}
+
+// Tags lists the repository's tags sorted by name.
+func (m *Memory) Tags(ctx context.Context, repo string) ([]Tag, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r := m.repos[repo]
+	if r == nil {
+		return nil, fs.ErrNotExist
+	}
+	tags := make([]Tag, 0, len(r.tags))
+	for name, commit := range r.tags {
+		tags = append(tags, Tag{Name: name, Commit: commit})
+	}
+	sort.Slice(tags, func(i, j int) bool { return tags[i].Name < tags[j].Name })
+	return tags, nil
+}
+
+// Resolve tries HEAD, a qualified refs/heads/ or refs/tags/ name, a branch,
+// a tag, a full commit ID, and then a unique prefix of at least four
+// lowercase hex digits.
 func (m *Memory) Resolve(ctx context.Context, repo, ref string) (string, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -152,13 +197,46 @@ func (m *Memory) Resolve(ctx context.Context, repo, ref string) (string, error) 
 	if ref == "" || ref == "HEAD" {
 		ref = r.head
 	}
+	if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+		if commit, ok := r.branches[branch]; ok {
+			return commit, nil
+		}
+		return "", fs.ErrNotExist
+	}
+	if tag, ok := strings.CutPrefix(ref, "refs/tags/"); ok {
+		if commit, ok := r.tags[tag]; ok {
+			return commit, nil
+		}
+		return "", fs.ErrNotExist
+	}
+	if strings.HasPrefix(ref, "refs/") {
+		return "", fs.ErrNotExist
+	}
 	if commit, ok := r.branches[ref]; ok {
+		return commit, nil
+	}
+	if commit, ok := r.tags[ref]; ok {
 		return commit, nil
 	}
 	if r.commits[ref] != nil {
 		return ref, nil
 	}
-	return "", fs.ErrNotExist
+	if len(ref) < 4 || strings.Trim(ref, "0123456789abcdef") != "" {
+		return "", fs.ErrNotExist
+	}
+	match := ""
+	for id := range r.commits {
+		if strings.HasPrefix(id, ref) {
+			if match != "" {
+				return "", fmt.Errorf("ambiguous commit prefix %q: %w", ref, fs.ErrNotExist)
+			}
+			match = id
+		}
+	}
+	if match == "" {
+		return "", fs.ErrNotExist
+	}
+	return match, nil
 }
 
 func (m *Memory) immutable(ctx context.Context, repo, commit string) (*snapshot, error) {

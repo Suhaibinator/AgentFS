@@ -69,6 +69,11 @@ func (c *objectCache) PublishAuthor(repo string) (string, string, bool) {
 	return "", "", false
 }
 
+// Tags forwards to the wrapped provider, which applies its own access policy.
+func (c *objectCache) Tags(ctx context.Context, repo string) ([]Tag, error) {
+	return ListTags(ctx, c.Provider, repo)
+}
+
 func (c *objectCache) PrepareSearch(ctx context.Context, repo, commit string) error {
 	preparer, ok := c.Provider.(SearchPreparer)
 	if !ok {

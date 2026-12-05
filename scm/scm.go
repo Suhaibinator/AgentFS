@@ -5,8 +5,12 @@ package scm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrConflict means that the branch no longer points at the expected parent.
@@ -68,7 +72,10 @@ type AuthorProvider interface {
 }
 
 // Provider resolves mutable references to immutable commit IDs. ReadDir,
-// ReadFile and Log take commit IDs. Repository paths are slash-separated and
+// ReadFile and Log take commit IDs. Resolve accepts "HEAD" or "" for the
+// default branch, a branch name, "refs/heads/<branch>", "refs/tags/<tag>"
+// (peeling an annotated tag to its commit) and a full commit ID, and may
+// accept a unique abbreviated commit ID of at least four hex digits. Repository paths are slash-separated and
 // relative, with "" denoting the root directory. Missing objects wrap
 // fs.ErrNotExist. Implementations must enforce their caller's access policy.
 type Provider interface {
@@ -82,6 +89,63 @@ type Provider interface {
 	// equaling parent. It may acknowledge a retry of a commit already
 	// published on the branch. ErrConflict leaves the branch untouched.
 	Publish(ctx context.Context, repo, branch, parent string, changes []Change, message string) (string, error)
+}
+
+// Tag names a tag, without the refs/tags/ prefix, and the commit it points
+// to after peeling annotated tag objects. Commit is empty when the tag does
+// not point to a commit.
+type Tag struct {
+	Name   string
+	Commit string
+}
+
+// TagLister optionally lists a repository's tags, sorted by name.
+// Implementations should skip tags whose names fail ValidTagName, so that one
+// such tag does not hide the others. Wrappers that embed a Provider must
+// forward Tags to the provider they wrap.
+type TagLister interface {
+	Tags(ctx context.Context, repo string) ([]Tag, error)
+}
+
+// ListTags lists repo's tags through provider. It wraps ErrUnsupported when
+// the provider cannot list tags.
+func ListTags(ctx context.Context, provider Provider, repo string) ([]Tag, error) {
+	lister, ok := provider.(TagLister)
+	if !ok {
+		return nil, fmt.Errorf("listing tags: %w", ErrUnsupported)
+	}
+	return lister.Tags(ctx, repo)
+}
+
+// MaxTagName bounds a tag name in bytes, so that it fits the detached HEAD
+// label recorded in session state.
+const MaxTagName = 1024
+
+// ValidTagName reports whether name is an acceptable tag name. It follows
+// the reference name rules of git check-ref-format: no control characters,
+// space or any of ~^:?*[\, no "..", "@{" or "//", no component that starts
+// with "." or ends with ".lock", and no leading "/" or trailing "/" or ".".
+// It also rejects names git accepts but the workspace cannot show or record
+// safely: a leading "-", invalid UTF-8, C1 control characters and names
+// longer than MaxTagName bytes. Providers skip tags with such names.
+func ValidTagName(name string) bool {
+	if name == "" || len(name) > MaxTagName || !utf8.ValidString(name) ||
+		strings.HasPrefix(name, "-") || strings.HasPrefix(name, "/") ||
+		strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") ||
+		strings.Contains(name, "..") || strings.Contains(name, "@{") || strings.Contains(name, "//") {
+		return false
+	}
+	for _, c := range name {
+		if unicode.IsControl(c) || strings.ContainsRune(" ~^:?*[\\", c) {
+			return false
+		}
+	}
+	for component := range strings.SplitSeq(name, "/") {
+		if strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".lock") {
+			return false
+		}
+	}
+	return true
 }
 
 // SearchPreparer optionally accelerates recursive searches at a pinned commit.
