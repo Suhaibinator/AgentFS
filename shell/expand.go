@@ -167,7 +167,10 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 			}
 			present = true
 			value.WriteString(segment)
-			if c == '\\' && (!casePattern || quoted) || quoted && strings.ContainsRune("*?[]-^!", c) {
+			// Quoted # and % must stay literal at the start of replacement
+			// patterns, where an unquoted byte anchors the match.
+			patternAnchor := casePattern && (c == '#' || c == '%')
+			if c == '\\' && (!casePattern || quoted) || quoted && (strings.ContainsRune("*?[]-^!", c) || patternAnchor) {
 				pattern.WriteByte('\\')
 			}
 			if !quoted && strings.ContainsRune("*?[", c) {

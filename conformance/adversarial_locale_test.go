@@ -38,9 +38,8 @@ func compareUTF8(t *testing.T, script string) {
 
 // In a UTF-8 locale GNU and BSD grep, sed and find treat non-ASCII letters
 // as members of [[:alpha:]] and friends, and as word characters for \w, \<,
-// \>, \b and -w. "." never matches an invalid byte, and -i folds only
-// simple case pairs, so "k" does not match KELVIN SIGN. AgentFS applies
-// ASCII classes and word characters to UTF-8 text.
+// \>, \b and -w. "." skips invalid bytes, and case-insensitive matching
+// of ASCII k covers K and k.
 func TestAdversarialUTF8Locale(t *testing.T) {
 	for _, script := range []string{
 		`grep -c '[[:alpha:]]' u.txt`,
@@ -62,7 +61,7 @@ func TestAdversarialUTF8Locale(t *testing.T) {
 		`sed 's/[[:alpha:]]/X/g' u.txt`,
 		`find . -name '[[:alpha:]].txt' | grep -v '[a-z].txt'`,
 	} {
-		t.Run(script, func(t *testing.T) { knownGap(t); compareUTF8(t, script) })
+		t.Run(script, func(t *testing.T) { compareUTF8(t, script) })
 	}
 }
 
@@ -80,7 +79,7 @@ func TestAdversarialGNUUTF8Locale(t *testing.T) {
 		`wc -m bad.txt`,
 		`grep -c . bad.txt`,
 	} {
-		t.Run(script, func(t *testing.T) { knownGap(t); compareUTF8(t, script) })
+		t.Run(script, func(t *testing.T) { compareUTF8(t, script) })
 	}
 }
 

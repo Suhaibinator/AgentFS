@@ -61,6 +61,13 @@ func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileM
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
+	modified := []string{a}
+	if errors.Is(err, fs.ErrNotExist) {
+		modified = append(modified, path.Dir(a))
+	}
+	if err := f.State.recordModification(modified...); err != nil {
+		return pathErr("write", a, err)
+	}
 	f.State.Overlay[a] = Node{Kind: File, Ref: f.State.storeBlob(data), Mode: mode}
 	return nil
 }
@@ -86,6 +93,7 @@ func (f *FS) Mkdir(ctx context.Context, p string, parents bool) error {
 	staged := *f
 	state := *f.State
 	state.Overlay = maps.Clone(state.Overlay)
+	state.Modified = maps.Clone(state.Modified)
 	staged.State = &state
 	if err := f.checkParentTraversal(p, func(dir string) error {
 		return staged.mkdirPath(ctx, dir, true)
@@ -96,6 +104,8 @@ func (f *FS) Mkdir(ctx context.Context, p string, parents bool) error {
 		return err
 	}
 	f.State.Overlay = state.Overlay
+	f.State.Modified = state.Modified
+	f.State.ModificationClock = state.ModificationClock
 	return nil
 }
 
@@ -121,6 +131,13 @@ func (f *FS) mkdirPath(ctx context.Context, a string, parents bool) error {
 		if inDeviceDir(dir) {
 			return pathErr("mkdir", dir, errDeviceReserved)
 		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	parent := path.Dir(missing[len(missing)-1])
+	if err := f.State.recordModification(append(missing, parent)...); err != nil {
+		return pathErr("mkdir", a, err)
 	}
 	for _, dir := range missing {
 		f.State.Overlay[dir] = Node{Kind: Dir, Mode: fs.ModeDir | 0755}
@@ -181,7 +198,11 @@ func (f *FS) Remove(ctx context.Context, p string, recursive bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := f.State.recordModification(path.Dir(a)); err != nil {
+		return pathErr("remove", a, err)
+	}
 	for p, exists := range tracked {
+		delete(f.State.Modified, p)
 		if exists {
 			f.State.Overlay[p] = Node{Kind: Delete}
 		} else {

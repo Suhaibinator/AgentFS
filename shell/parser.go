@@ -29,13 +29,6 @@ type piece struct {
 type word []piece
 type commandSubstitution struct{ body []pipeline }
 
-type parameterExpansion struct {
-	name    string
-	length  bool
-	op      syntax.ParExpOperator
-	operand word
-}
-
 type redirect struct {
 	fd       int
 	operator string
@@ -53,6 +46,7 @@ type simpleCommand struct {
 	conditional  *ifClause
 	loop         *loopClause
 	selection    *caseClause
+	test         *extendedTest
 	function     *functionDefinition
 	declarations map[int]bool
 }
@@ -293,7 +287,13 @@ func (p *astAdapter) command(stmt *syntax.Stmt, depth int) (simpleCommand, error
 	case *syntax.Subshell:
 		return cmd, fmt.Errorf("standalone shell grouping is unsupported at byte %d. Use separate commands or pipelines", node.Pos().Offset()+1)
 	case *syntax.TestClause:
-		return cmd, fmt.Errorf("extended shell tests are unsupported at byte %d. Use a command that reports the condition through its exit status", node.Pos().Offset()+1)
+		if !p.extended {
+			return cmd, compoundSyntaxError("[[", node.Pos())
+		}
+		if err := p.take(node.Pos(), depth+1); err != nil {
+			return cmd, err
+		}
+		cmd.test, err = p.extendedTest(node.X, depth+1)
 	case *syntax.ArithmCmd, *syntax.LetClause:
 		return cmd, arithmeticError(int(node.Pos().Offset()))
 	case *syntax.CoprocClause:

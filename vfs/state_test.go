@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"reflect"
 	"testing"
@@ -109,30 +110,34 @@ func TestStateValidation(t *testing.T) {
 }
 
 func TestLegacyStateWritesCurrentSnapshot(t *testing.T) {
-	legacy := fixtureState()
-	legacy.Version = 1
-	legacy.Functions["emit"] = []byte("emit() { echo '\xff'; }")
-	if err := legacy.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	data, err := json.Marshal(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if legacy.Version != 1 {
-		t.Fatalf("marshal mutated the caller's version: %d", legacy.Version)
-	}
-	var restored State
-	if err := json.Unmarshal(data, &restored); err != nil {
-		t.Fatal(err)
-	}
-	if restored.Version != 2 {
-		t.Fatalf("snapshot version = %d, want 2", restored.Version)
-	}
-	restored.InitMaps()
-	restored.Version = legacy.Version
-	if !reflect.DeepEqual(&restored, legacy) {
-		t.Fatalf("legacy state changed during migration: %+v", restored)
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
+			legacy := fixtureState()
+			legacy.Version = version
+			legacy.Functions["emit"] = []byte("emit() { echo '\xff'; }")
+			if err := legacy.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(legacy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if legacy.Version != version {
+				t.Fatalf("marshal mutated the caller's version: %d", legacy.Version)
+			}
+			var restored State
+			if err := json.Unmarshal(data, &restored); err != nil {
+				t.Fatal(err)
+			}
+			if restored.Version != StateVersion {
+				t.Fatalf("snapshot version = %d, want %d", restored.Version, StateVersion)
+			}
+			restored.InitMaps()
+			restored.Version = legacy.Version
+			if !reflect.DeepEqual(&restored, legacy) {
+				t.Fatalf("legacy state changed during migration: %+v", restored)
+			}
+		})
 	}
 }
 

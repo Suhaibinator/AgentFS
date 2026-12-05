@@ -30,12 +30,12 @@ type ignoreRule struct {
 
 // ignoreFileNames lists the ignore files ripgrep reads, from lowest to
 // highest precedence. .gitignore applies only inside a Git repository.
-var ignoreFileNames = []string{".gitignore", ".ignore", ".rgignore"}
+var ignoreFileNames = [...]string{".gitignore", ".ignore", ".rgignore"}
 
 // ignoreRules holds the gitignore-style rules in effect within each loaded
 // directory: those of its parent followed by its own. Later rules take
-// precedence, so deeper files and higher-precedence files override. ripgrep
-// and the virtual git share this engine.
+// precedence, so deeper files override. Ripgrep also gives precedence to
+// different types of ignore files, independently of their depth.
 type ignoreRules map[string][]ignoreRule
 
 // extend records the rules in effect within dir given the rules of its own
@@ -83,7 +83,8 @@ func isIgnoreFile(entry scm.Entry) bool {
 // exclude. An explicit file argument never calls this reader.
 func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Context, string) ([]scm.Entry, error) {
 	gitDirs := make(map[string]bool)
-	rules := make(ignoreRules)
+	type families [len(ignoreFileNames)][]ignoreRule
+	rules := make(map[string]families)
 	load := func(ctx context.Context, dir string, entries []scm.Entry) error {
 		_, _, mounted := filesystem.MountFor(dir)
 		byName := make(map[string]scm.Entry, len(entries))
@@ -93,8 +94,11 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 				gitDirs[dir] = true
 			}
 		}
-		var own []ignoreRule
-		for _, name := range ignoreFileNames {
+		var inherited families
+		if dir != "/" {
+			inherited = rules[path.Dir(dir)]
+		}
+		for index, name := range ignoreFileNames {
 			entry, ok := byName[name]
 			if !ok || !isIgnoreFile(entry) {
 				continue
@@ -115,9 +119,11 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 			if err != nil {
 				return &ripgrepIgnoreError{fmt.Errorf("%w. Use rg --no-ignore to search without ignore rules", err)}
 			}
-			own = append(own, parsed...)
+			if len(parsed) > 0 {
+				inherited[index] = slices.Concat(inherited[index], parsed)
+			}
 		}
-		rules.extend(dir, own)
+		rules[dir] = inherited
 		return nil
 	}
 	root := filesystem.Abs(target)
@@ -147,12 +153,21 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 		if err := load(ctx, abs, entries); err != nil {
 			return nil, err
 		}
-		if len(rules[abs]) == 0 {
+		effective := rules[abs]
+		if !slices.ContainsFunc(effective[:], func(rules []ignoreRule) bool { return len(rules) > 0 }) {
 			return entries, nil
 		}
 		kept := make([]scm.Entry, 0, len(entries))
 		for _, entry := range entries {
-			if !rules.excludes(path.Join(abs, entry.Name), entry.Mode.IsDir()) {
+			name := path.Join(abs, entry.Name)
+			excluded := false
+			for _, family := range slices.Backward(effective[:]) {
+				if ignored, matched := ignoreDecision(family, name, entry.Mode.IsDir()); matched {
+					excluded = ignored
+					break
+				}
+			}
+			if !excluded {
 				kept = append(kept, entry)
 			}
 		}
@@ -162,16 +177,23 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 
 // ignoredPath applies gitignore precedence: the last matching rule wins.
 func ignoredPath(rules []ignoreRule, name string, isDir bool) bool {
+	ignored, _ := ignoreDecision(rules, name, isDir)
+	return ignored
+}
+
+// A matching inclusion is distinct from having no rule: it takes precedence
+// over any exclusion from a lower-priority type of ignore file.
+func ignoreDecision(rules []ignoreRule, name string, isDir bool) (ignored, matched bool) {
 	for _, rule := range slices.Backward(rules) {
 		if rule.dirOnly && !isDir {
 			continue
 		}
 		relative, ok := strings.CutPrefix(name, strings.TrimSuffix(rule.dir, "/")+"/")
 		if ok && rule.pattern.MatchString(relative) {
-			return !rule.negate
+			return !rule.negate, true
 		}
 	}
-	return false
+	return false, false
 }
 
 // parseIgnoreFile reads gitignore syntax: comments, negation with !, a

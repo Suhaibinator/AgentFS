@@ -3,14 +3,28 @@ package shell
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
-	"mvdan.cc/sh/v3/pattern"
+	shexpand "mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 )
+
+type parameterExpansion struct {
+	name    string
+	length  bool
+	op      syntax.ParExpOperator
+	operand word
+	slice   *syntax.Slice
+	replace *parameterReplacement
+}
+
+type parameterReplacement struct {
+	all         bool
+	pattern     word
+	replacement word
+}
 
 // parameterFailure terminates a noninteractive shell after an expansion
 // reports an explicitly required value or an invalid arithmetic operation.
@@ -38,6 +52,24 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 			return unsetError{p.name}
 		}
 		return emitValue(strconv.Itoa(utf8.RuneCountInString(value)))
+	}
+	if p.slice != nil || p.replace != nil || scalarPatternOperator(p.op) {
+		if !set {
+			if e.nounset {
+				return unsetError{p.name}
+			}
+			return emitValue("")
+		}
+		// Bash skips pattern removal on empty strings before expanding the
+		// pattern. Case conversion and substitution still expand their operands.
+		if value == "" && scalarTrimOperator(p.op) {
+			return emitValue("")
+		}
+		result, err := e.transformParameter(ctx, p, value)
+		if err != nil {
+			return err
+		}
+		return emitValue(result)
 	}
 	missing := !set
 	switch p.op {
@@ -74,15 +106,6 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 			}
 		}
 		return parameterFailure(p.name + ": " + diagnostic)
-	case syntax.RemSmallPrefix, syntax.RemLargePrefix, syntax.RemSmallSuffix, syntax.RemLargeSuffix:
-		if !set && e.nounset {
-			return unsetError{p.name}
-		}
-		trimmed, err := e.trimParameter(ctx, p, value)
-		if err != nil {
-			return err
-		}
-		return emitValue(trimmed)
 	default:
 		return fmt.Errorf("unsupported parameter operator %q", p.op)
 	}
@@ -120,37 +143,124 @@ func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, 
 	return nil
 }
 
-func (e *expansion) trimParameter(ctx context.Context, p *parameterExpansion, value string) (string, error) {
-	fields, err := e.expandFields(ctx, p.operand, false, true)
-	if err != nil {
-		return "", err
+// scalarPatternOperator identifies scalar transformations whose operands are
+// shell patterns, even when the surrounding expansion is quoted.
+func scalarPatternOperator(op syntax.ParExpOperator) bool {
+	switch op {
+	case syntax.UpperFirst, syntax.UpperAll, syntax.LowerFirst, syntax.LowerAll:
+		return true
+	default:
+		return scalarTrimOperator(op)
 	}
+}
+
+func scalarTrimOperator(op syntax.ParExpOperator) bool {
+	switch op {
+	case syntax.RemSmallPrefix, syntax.RemLargePrefix, syntax.RemSmallSuffix, syntax.RemLargeSuffix:
+		return true
+	default:
+		return false
+	}
+}
+
+// transformParameter delegates scalar string operations to mvdan/sh. The
+// existing expander evaluates all operands first, so the upstream expansion
+// only sees scalar values and evaluated arithmetic. It has no callbacks for
+// running commands, accessing files, or expanding user home directories.
+func (e *expansion) transformParameter(ctx context.Context, p *parameterExpansion, value string) (string, error) {
 	if len(value) > maxExpansionBytes {
 		return "", fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 	}
-	var mode pattern.Mode
-	if p.op == syntax.RemSmallPrefix || p.op == syntax.RemSmallSuffix {
-		mode = pattern.Shortest
-	}
-	expression, err := pattern.Regexp(fields[0].pattern, mode)
-	if err != nil {
-		return value, ctx.Err()
-	}
-	capture := "(" + expression + ")"
-	switch p.op {
-	case syntax.RemSmallSuffix:
-		capture = `\A(?s:.*)` + capture + `\z`
-	case syntax.RemLargeSuffix:
-		capture += `\z`
+	const input = "value"
+	env := parameterOperands{input: value}
+	param := &syntax.ParamExp{Param: &syntax.Lit{Value: input}}
+	switch {
+	case p.slice != nil:
+		slice, err := e.parameterSlice(ctx, p.slice, value)
+		if err != nil {
+			return "", err
+		}
+		param.Slice = slice
+	case p.replace != nil:
+		pattern, err := e.expandFields(ctx, p.replace.pattern, false, true)
+		if err != nil {
+			return "", err
+		}
+		replacement, err := e.fields(ctx, p.replace.replacement, false)
+		if err != nil {
+			return "", err
+		}
+		param.Repl = &syntax.Replace{
+			All:  p.replace.all,
+			Orig: env.bind("pattern", pattern[0].pattern),
+			With: env.bind("replacement", replacement[0].value),
+		}
 	default:
-		capture = `\A` + capture
+		pattern, err := e.expandFields(ctx, p.operand, false, true)
+		if err != nil {
+			return "", err
+		}
+		param.Exp = &syntax.Expansion{Op: p.op, Word: env.bind("pattern", pattern[0].pattern)}
 	}
-	matcher, err := regexp.Compile(capture)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	result, err := shexpand.Literal(&shexpand.Config{Env: env}, &syntax.Word{Parts: []syntax.WordPart{param}})
 	if err != nil {
-		return value, ctx.Err()
+		return "", err
 	}
-	if match := matcher.FindReaderSubmatchIndex(caseSubject{ctx, strings.NewReader(value)}); match != nil {
-		value = value[:match[2]] + value[match[3]:]
-	}
-	return value, ctx.Err()
+	return result, ctx.Err()
 }
+
+func (e *expansion) parameterSlice(ctx context.Context, slice *syntax.Slice, value string) (*syntax.Slice, error) {
+	result := &syntax.Slice{}
+	offset := 0
+	if slice.Offset != nil {
+		value, err := e.expandArithmetic(ctx, slice.Offset)
+		if err != nil {
+			return nil, err
+		}
+		offset, _ = strconv.Atoi(value) // expandArithmetic formats an int
+		result.Offset = &syntax.Word{Parts: []syntax.WordPart{&syntax.Lit{Value: value}}}
+	}
+	if slice.Length != nil {
+		expr, err := e.expandArithmetic(ctx, slice.Length)
+		if err != nil {
+			return nil, err
+		}
+		length, _ := strconv.Atoi(expr)
+		if length < 0 {
+			size := utf8.RuneCountInString(value)
+			if offset >= -size && offset <= size {
+				start := offset
+				if start < 0 {
+					start += size
+				}
+				if size+length < start {
+					return nil, parameterFailure(expr + ": substring expression < 0")
+				}
+			}
+		}
+		result.Length = &syntax.Word{Parts: []syntax.WordPart{&syntax.Lit{Value: expr}}}
+	}
+	return result, nil
+}
+
+// parameterOperands binds expanded bytes as values instead of syntax literals;
+// mvdan/sh never runs its own tilde or backslash expansion on these bytes.
+type parameterOperands map[string]string
+
+func (env parameterOperands) bind(name, value string) *syntax.Word {
+	env[name] = value
+	return &syntax.Word{Parts: []syntax.WordPart{&syntax.ParamExp{Short: true, Param: &syntax.Lit{Value: name}}}}
+}
+
+func (env parameterOperands) Get(name string) shexpand.Variable {
+	value, set := env[name]
+	if !set {
+		return shexpand.Variable{}
+	}
+	return shexpand.Variable{Set: true, Kind: shexpand.String, Str: value}
+}
+
+func (parameterOperands) Each(func(string, shexpand.Variable) bool) {}

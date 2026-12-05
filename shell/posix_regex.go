@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -16,13 +17,16 @@ import (
 // a small Pike VM over the compiled program. The assertions are encoded as
 // empty named groups, which the VM evaluates instead of recording.
 type lineRegexp struct {
-	re       *regexp.Regexp
-	prog     *syntax.Prog
-	assert   []wordAssertion // by internal group number
-	groups   []int           // user group number -> internal group number
-	isWord   func(rune) bool
-	longest  bool
-	numGroup int
+	re            *regexp.Regexp
+	prog          *syntax.Prog
+	assert        []wordAssertion // by internal group number
+	groups        []int           // user group number -> internal group number
+	isWord        func(rune) bool
+	longest       bool
+	numGroup      int
+	byteMode      bool
+	rejectInvalid bool
+	hasAssertions bool
 }
 
 type wordAssertion uint8
@@ -31,18 +35,27 @@ const (
 	noAssertion wordAssertion = iota
 	wordStartAssertion
 	wordEndAssertion
+	wordBoundaryAssertion
+	notWordBoundaryAssertion
 )
 
 const (
-	wordStartMarker = "agentfsWordStart"
-	wordEndMarker   = "agentfsWordEnd"
+	wordStartMarker       = "agentfsWordStart"
+	wordEndMarker         = "agentfsWordEnd"
+	wordBoundaryMarker    = "agentfsWordBoundary"
+	notWordBoundaryMarker = "agentfsNotWordBoundary"
 )
 
 // Each marker needs a unique name. The VM recognizes the prefix.
 func wordMarker(kind wordAssertion, index int) string {
 	name := wordStartMarker
-	if kind == wordEndAssertion {
+	switch kind {
+	case wordEndAssertion:
 		name = wordEndMarker
+	case wordBoundaryAssertion:
+		name = wordBoundaryMarker
+	case notWordBoundaryAssertion:
+		name = notWordBoundaryMarker
 	}
 	return "(?P<" + name + strconv.Itoa(index) + ">)"
 }
@@ -55,12 +68,30 @@ func unicodeWordRune(r rune) bool {
 	return r == 0x200C || r == 0x200D || unicode.In(r, unicode.L, unicode.M, unicode.Nl, unicode.Nd, unicode.Pc)
 }
 
+func posixUnicodeWordRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
 func compileLineRegexp(pattern string, isWord func(rune) bool) (*lineRegexp, error) {
+	return compileLineRegexpMode(pattern, isWord, false, false)
+}
+
+func compilePOSIXLineRegexp(pattern string, utf8Locale bool) (*lineRegexp, error) {
+	if utf8Locale {
+		return compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true)
+	}
+	return compileLineRegexpMode(pattern, asciiWordRune, true, false)
+}
+
+func compileLineRegexpMode(pattern string, isWord func(rune) bool, byteMode, rejectInvalid bool) (*lineRegexp, error) {
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
 	}
-	matcher := &lineRegexp{re: re, isWord: isWord, numGroup: re.NumSubexp()}
+	matcher := &lineRegexp{
+		re: re, isWord: isWord, numGroup: re.NumSubexp(),
+		byteMode: byteMode, rejectInvalid: rejectInvalid,
+	}
 	names := re.SubexpNames()
 	markers := false
 	assertions := make([]wordAssertion, len(names))
@@ -72,13 +103,18 @@ func compileLineRegexp(pattern string, isWord func(rune) bool) (*lineRegexp, err
 			assertions[i], markers = wordStartAssertion, true
 		case strings.HasPrefix(name, wordEndMarker):
 			assertions[i], markers = wordEndAssertion, true
+		case strings.HasPrefix(name, wordBoundaryMarker):
+			assertions[i], markers = wordBoundaryAssertion, true
+		case strings.HasPrefix(name, notWordBoundaryMarker):
+			assertions[i], markers = notWordBoundaryAssertion, true
 		default:
 			groups = append(groups, i)
 		}
 	}
-	if !markers {
+	if !markers && !rejectInvalid {
 		return matcher, nil
 	}
+	matcher.hasAssertions = markers
 	parsed, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
 		return nil, err
@@ -100,26 +136,83 @@ func (m *lineRegexp) Longest() {
 
 func (m *lineRegexp) NumSubexp() int { return m.numGroup }
 
-func (m *lineRegexp) MatchString(s string) bool {
-	if m.prog == nil {
-		return m.re.MatchString(s)
+// The C locale treats each input byte as one character. Go regular
+// expressions operate on runes, so give each byte its own rune and retain
+// source offsets for sed captures. ASCII input needs no translation.
+func regexpByteInput(input string, wantOffsets bool) (string, []int) {
+	if !slices.ContainsFunc([]byte(input), func(b byte) bool { return b >= utf8.RuneSelf }) {
+		return input, nil
 	}
-	return m.exec(s, 0, false) != nil
+	encoded := make([]byte, 0, len(input))
+	var offsets []int
+	if wantOffsets {
+		offsets = make([]int, 0, len(input)+1)
+	}
+	for i := range len(input) {
+		before := len(encoded)
+		encoded = utf8.AppendRune(encoded, rune(input[i]))
+		if wantOffsets {
+			for range len(encoded) - before {
+				offsets = append(offsets, i)
+			}
+		}
+	}
+	if wantOffsets {
+		offsets = append(offsets, len(input))
+	}
+	return string(encoded), offsets
+}
+
+func (m *lineRegexp) useVM(input string) bool {
+	return m.hasAssertions || m.rejectInvalid && !utf8.ValidString(input)
+}
+
+func (m *lineRegexp) MatchString(s string) bool {
+	if m.byteMode {
+		s, _ = regexpByteInput(s, false)
+	}
+	if m.useVM(s) {
+		return m.exec(s, 0, false) != nil
+	}
+	return m.re.MatchString(s)
 }
 
 func (m *lineRegexp) Match(b []byte) bool {
-	if m.prog == nil {
+	if !m.byteMode && !m.hasAssertions && (!m.rejectInvalid || utf8.Valid(b)) {
 		return m.re.Match(b)
 	}
-	return m.exec(string(b), 0, false) != nil
+	return m.MatchString(string(b))
 }
 
 // FindAllSubmatchIndex follows regexp.Regexp.FindAllSubmatchIndex.
 func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
-	if m.prog == nil {
+	if !m.byteMode && !m.hasAssertions && (!m.rejectInvalid || utf8.Valid(b)) {
 		return m.re.FindAllSubmatchIndex(b, n)
 	}
 	input := string(b)
+	var offsets []int
+	if m.byteMode {
+		input, offsets = regexpByteInput(input, true)
+	}
+	var matches [][]int
+	if m.useVM(input) {
+		matches = m.findVMSubmatches(input, n)
+	} else {
+		matches = m.re.FindAllStringSubmatchIndex(input, n)
+	}
+	if offsets != nil {
+		for _, match := range matches {
+			for i, pos := range match {
+				if pos >= 0 {
+					match[i] = offsets[pos]
+				}
+			}
+		}
+	}
+	return matches
+}
+
+func (m *lineRegexp) findVMSubmatches(input string, n int) [][]int {
 	var all [][]int
 	for pos, prevEnd := 0, -1; (n < 0 || len(all) < n) && pos <= len(input); {
 		caps := m.exec(input, pos, true)
@@ -171,6 +264,7 @@ type vmPosition struct {
 	pos        int
 	prev, next rune
 	flag       syntax.EmptyOp
+	invalid    bool
 }
 
 func runeContext(input string, pos int) vmPosition {
@@ -179,7 +273,9 @@ func runeContext(input string, pos int) vmPosition {
 		at.prev, _ = utf8.DecodeLastRuneInString(input[:pos])
 	}
 	if pos < len(input) {
-		at.next, _ = utf8.DecodeRuneInString(input[pos:])
+		var width int
+		at.next, width = utf8.DecodeRuneInString(input[pos:])
+		at.invalid = at.next == utf8.RuneError && width == 1
 	}
 	at.flag = syntax.EmptyOpContext(at.prev, at.next)
 	return at
@@ -206,8 +302,23 @@ func (m *lineRegexp) add(q *vmQueue, pc uint32, at vmPosition, caps []int) {
 		group := int(inst.Arg / 2)
 		if group < len(m.assert) && m.assert[group] != noAssertion {
 			before, after := at.prev >= 0 && m.isWord(at.prev), at.next >= 0 && m.isWord(at.next)
-			if m.assert[group] == wordStartAssertion && (before || !after) || m.assert[group] == wordEndAssertion && (!before || after) {
-				return
+			switch m.assert[group] {
+			case wordStartAssertion:
+				if before || !after {
+					return
+				}
+			case wordEndAssertion:
+				if !before || after {
+					return
+				}
+			case wordBoundaryAssertion:
+				if before == after {
+					return
+				}
+			case notWordBoundaryAssertion:
+				if before != after {
+					return
+				}
 			}
 			m.add(q, inst.Out, at, caps)
 			return
@@ -273,7 +384,7 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 				}
 				continue
 			}
-			if width == 0 {
+			if width == 0 || at.invalid && m.rejectInvalid {
 				continue
 			}
 			var ok bool
@@ -306,7 +417,13 @@ type posixDialect struct {
 	// inside bracket expressions.
 	sed bool
 	// backreferenceHint completes the diagnostic for \1 through \9.
-	backreferenceHint string
+	backreferenceHint   string
+	byteMode            bool
+	unicodeClasses      bool
+	ignoreCase          bool
+	gnuGrep             bool
+	shellBracketEscapes bool
+	warning             func(string)
 }
 
 var errRegexTrailingBackslash = errors.New("trailing backslash (\\) in regular expression")
@@ -314,6 +431,10 @@ var errRegexTrailingBackslash = errors.New("trailing backslash (\\) in regular e
 // translatePOSIX converts a POSIX basic or extended regular expression,
 // with the GNU extensions both GNU and BSD tools document, into Go syntax.
 func translatePOSIX(pattern string, dialect posixDialect) (string, error) {
+	if dialect.gnuGrep && len(pattern) >= 4 && strings.HasPrefix(pattern, "[:") && strings.HasSuffix(pattern, ":]") &&
+		posixClassNames[pattern[2:len(pattern)-2]] {
+		return "", errors.New("character class syntax is [[:space:]], not [:space:]")
+	}
 	t := posixTranslator{pattern: pattern, dialect: dialect, lastAtom: -1, branchStart: true}
 	if err := t.run(); err != nil {
 		return "", err
@@ -343,7 +464,7 @@ func (t *posixTranslator) assertion(text string) {
 }
 
 func (t *posixTranslator) literal(r rune) {
-	t.atom(regexp.QuoteMeta(string(r)))
+	t.atom(posixRunePattern(r, t.dialect))
 }
 
 // A quantifier applied to a quantified atom repeats the whole expression,
@@ -382,7 +503,7 @@ func (t *posixTranslator) run() error {
 			i = next
 			continue
 		case c == '[':
-			class, next, err := posixBracket(p, i, t.dialect.sed)
+			class, next, err := posixBracketDialect(p, i, t.dialect)
 			if err != nil {
 				return err
 			}
@@ -394,7 +515,13 @@ func (t *posixTranslator) run() error {
 		case c == '*':
 			if t.lastAtom < 0 {
 				if t.dialect.extended {
-					return errors.New("repetition operator * has no preceding expression")
+					if !t.dialect.gnuGrep {
+						return errors.New("repetition operator * has no preceding expression")
+					}
+					if t.dialect.warning != nil {
+						t.dialect.warning("* at start of expression")
+					}
+					break
 				}
 				t.literal('*')
 			} else if err := t.quantify("*"); err != nil {
@@ -443,13 +570,15 @@ func (t *posixTranslator) run() error {
 		case t.dialect.extended && c == '(':
 			t.open()
 		case t.dialect.extended && c == ')':
-			if err := t.close(); err != nil {
+			if len(t.groups) == 0 && t.dialect.gnuGrep {
+				t.literal(')')
+			} else if err := t.close(); err != nil {
 				return err
 			}
 		case t.dialect.extended && c == '|':
 			t.alternate()
 		default:
-			r, width := utf8.DecodeRuneInString(p[i:])
+			r, width := decodePOSIXRune(p[i:], t.dialect.byteMode)
 			t.literal(r)
 			i += width
 			continue
@@ -536,7 +665,16 @@ func (t *posixTranslator) escape(i int) (int, error) {
 		t.assertion(wordMarker(kind, t.markers))
 		return i + 1, nil
 	case 'b', 'B':
-		t.assertion(`\` + string(c))
+		if t.dialect.unicodeClasses {
+			kind := wordBoundaryAssertion
+			if c == 'B' {
+				kind = notWordBoundaryAssertion
+			}
+			t.markers++
+			t.assertion(wordMarker(kind, t.markers))
+		} else {
+			t.assertion(`\` + string(c))
+		}
 		return i + 1, nil
 	case '`':
 		t.assertion(`\A`)
@@ -545,10 +683,18 @@ func (t *posixTranslator) escape(i int) (int, error) {
 		t.assertion(`\z`)
 		return i + 1, nil
 	case 'w':
-		t.atom(`[0-9A-Za-z_]`)
+		if t.dialect.unicodeClasses {
+			t.atom(`[\p{L}\p{Nd}_]`)
+		} else {
+			t.atom(`[0-9A-Za-z_]`)
+		}
 		return i + 1, nil
 	case 'W':
-		t.atom(`[^0-9A-Za-z_]`)
+		if t.dialect.unicodeClasses {
+			t.atom(`[^\p{L}\p{Nd}_]`)
+		} else {
+			t.atom(`[^0-9A-Za-z_]`)
+		}
 		return i + 1, nil
 	case 's':
 		t.atom(`[\t\n\v\f\r ]`)
@@ -557,14 +703,14 @@ func (t *posixTranslator) escape(i int) (int, error) {
 		t.atom(`[^\t\n\v\f\r ]`)
 		return i + 1, nil
 	}
-	if t.dialect.sed {
+	if t.dialect.sed && !strings.ContainsRune("dox", rune(c)) {
 		if r, next, ok := sedCharacterEscape(p, i); ok {
 			t.literal(r)
 			return next, nil
 		}
 	}
 	// Any other escaped character stands for itself.
-	r, width := utf8.DecodeRuneInString(p[i:])
+	r, width := decodePOSIXRune(p[i:], t.dialect.byteMode)
 	t.literal(r)
 	return i + width, nil
 }
@@ -636,6 +782,9 @@ func posixInterval(p string, i int, close string) (string, int, bool, error) {
 		return true
 	}
 	if !(isNumber(low) || comma && low == "") || high != "" && !isNumber(high) || !comma && low == "" {
+		if body == "" || strings.Count(body, ",") > 1 && strings.Trim(body, "0123456789,") == "" {
+			return "", 0, false, errors.New("invalid content of \\{\\}")
+		}
 		return "", 0, false, nil
 	}
 	const maxRepeat = 1000
@@ -707,6 +856,10 @@ func posixBracketEnd(p string, start int) (int, bool) {
 // posixBracket translates a POSIX bracket expression. Backslash is an
 // ordinary member, except for GNU sed's character escapes.
 func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
+	return posixBracketDialect(p, start, posixDialect{sed: sedEscapes})
+}
+
+func posixBracketDialect(p string, start int, dialect posixDialect) (string, int, error) {
 	i := start + 1
 	var class strings.Builder
 	class.WriteByte('[')
@@ -730,9 +883,13 @@ func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
 				if !posixClassNames[name] {
 					return 0, false, fmt.Errorf("invalid character class name %q", name)
 				}
-				class.WriteString("[:")
-				class.WriteString(name)
-				class.WriteString(":]")
+				if translated, ok := unicodePOSIXClasses[name]; ok && dialect.unicodeClasses {
+					class.WriteString(translated)
+				} else {
+					class.WriteString("[:")
+					class.WriteString(name)
+					class.WriteString(":]")
+				}
 				return 0, false, nil
 			}
 			r, width := utf8.DecodeRuneInString(name)
@@ -741,13 +898,18 @@ func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
 			}
 			return r, true, nil
 		}
-		if sedEscapes && p[i] == '\\' && i+1 < len(p) {
+		if dialect.shellBracketEscapes && p[i] == '\\' && i+1 < len(p) {
+			r, width := decodePOSIXRune(p[i+1:], dialect.byteMode)
+			i += 1 + width
+			return r, true, nil
+		}
+		if dialect.sed && p[i] == '\\' && i+1 < len(p) && !strings.ContainsRune("dox", rune(p[i+1])) {
 			if r, next, ok := sedCharacterEscape(p, i+1); ok {
 				i = next
 				return r, true, nil
 			}
 		}
-		r, width := utf8.DecodeRuneInString(p[i:])
+		r, width := decodePOSIXRune(p[i:], dialect.byteMode)
 		i += width
 		return r, true, nil
 	}
@@ -757,13 +919,16 @@ func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
 		}
 		if p[i] == ']' && !first {
 			class.WriteByte(']')
-			return class.String(), i + 1, nil
+			return foldPOSIXBracket(class.String(), dialect), i + 1, nil
 		}
 		low, isChar, err := member()
 		if err != nil {
 			return "", 0, err
 		}
 		if !isChar {
+			if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
+				return "", 0, errors.New("invalid range end")
+			}
 			continue
 		}
 		fmt.Fprintf(&class, `\x{%X}`, low)

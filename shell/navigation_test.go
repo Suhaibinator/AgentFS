@@ -76,13 +76,14 @@ func TestNavigationContinuesAfterFailedOperand(t *testing.T) {
 	for _, test := range []struct {
 		script string
 		want   string
+		status int
 	}{
-		{"ls -1 /project/missing /project/pkg /project/a.txt/", "/project/pkg:\na.go\n"},
-		{"find /project/missing /project/a.txt/ /project/z.go -print", "/project/z.go\n"},
+		{"ls -1 /project/missing /project/pkg /project/a.txt/", "/project/pkg:\na.go\n", 2},
+		{"find /project/missing /project/a.txt/ /project/z.go -print", "/project/z.go\n", 1},
 	} {
 		var stdout, stderr bytes.Buffer
 		status, err := New().Run(context.Background(), filesystem, test.script, &stdout, &stderr)
-		if err != nil || status != 1 || stderr.Len() == 0 {
+		if err != nil || status != test.status || stderr.Len() == 0 {
 			t.Fatalf("%s: status = %d, error = %v, diagnostics = %q", test.script, status, err, stderr.String())
 		}
 		if stdout.String() != test.want {
@@ -101,8 +102,8 @@ func TestFilesystemUsageDiagnostics(t *testing.T) {
 		{"cd / /project", "expected at most one path"},
 		{"ls /project --sort=size", `unsupported option "--sort=size"`},
 		{"tree -L nope", "-L requires a non-negative integer"},
-		{"find . '!' -name '*.go'", `unsupported expression "!"`},
-		{"find . '(' -name '*.go'", `unsupported expression "("`},
+		{"find . '!'", "expected a find expression"},
+		{"find . '(' -name '*.go'", "expected ')'"},
 		{"find . -type p", `unsupported file type "p"`},
 		{"mkdir --mode=700 directory", `unsupported option "--mode=700"`},
 		{"rm /project/a.txt -i", "unsupported option -i"},
@@ -129,7 +130,7 @@ func TestFilesystemUsageDiagnostics(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	status, err := New().Run(context.Background(), filesystem, "ls /project/missing", &stdout, &stderr)
-	if err != nil || status != 1 || stderr.Len() == 0 || strings.Contains(stderr.String(), "supported form:") {
+	if err != nil || status != 2 || stderr.Len() == 0 || strings.Contains(stderr.String(), "supported form:") {
 		t.Fatalf("lookup failure: status = %d, error = %v, stderr = %q", status, err, stderr.String())
 	}
 }

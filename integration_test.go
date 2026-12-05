@@ -63,16 +63,25 @@ func TestWorkersRestoreSessionSnapshot(t *testing.T) {
 }
 
 func TestWorkersRestoreShellFunctionsFromLegacySnapshot(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
+			workersRestoreShellFunctionsFromLegacySnapshot(t, version)
+		})
+	}
+}
+
+func workersRestoreShellFunctionsFromLegacySnapshot(t *testing.T, version int) {
+	t.Helper()
 	store := session.NewMemory()
 	scope := session.Scope{OwnerID: 1, SessionID: 10}
 	ctx := t.Context()
-	// A snapshot written by the original implementation of function persistence.
+	// A snapshot written by an older worker with function persistence.
 	legacyData, err := json.Marshal(struct {
 		Version   int               `json:"version"`
 		Cwd       string            `json:"cwd"`
 		Env       map[string]string `json:"env"`
 		Functions map[string][]byte `json:"functions"`
-	}{1, "/", map[string]string{"GREETING": "hello"}, map[string][]byte{
+	}{version, "/", map[string]string{"GREETING": "hello"}, map[string][]byte{
 		"saved": []byte(`saved() { echo "$GREETING"; }`),
 	}})
 	if err != nil {
@@ -101,37 +110,7 @@ func TestWorkersRestoreShellFunctionsFromLegacySnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	if migratedHead == legacy {
-		t.Fatal("read-only command did not advance the legacy head to version 2")
-	}
-
-	// Apply the version check used by a worker from before this change.
-	// It refuses the snapshot before it can run a command or overwrite it.
-	legacyVersionError := errors.New("unsupported session version")
-	_, err = store.Apply(ctx, scope, "legacy-write", "legacy-write", func(head uint64) (uint64, []byte, error) {
-		data, err := store.Get(ctx, scope, session.StateKind, head, agentfs.DefaultMaxStateBytes)
-		if err != nil {
-			return 0, nil, err
-		}
-		var previousSchema struct{ Version int }
-		if err := json.Unmarshal(data, &previousSchema); err != nil {
-			return 0, nil, err
-		}
-		if previousSchema.Version != 1 {
-			return 0, nil, legacyVersionError
-		}
-		return legacy, nil, nil
-	})
-	if !errors.Is(err, legacyVersionError) {
-		t.Fatalf("legacy worker was not refused: %v", err)
-	}
-	_, err = store.Apply(ctx, scope, "inspect-legacy-attempt", "inspect-legacy-attempt", func(head uint64) (uint64, []byte, error) {
-		if head != migratedHead {
-			return 0, nil, fmt.Errorf("legacy worker changed the head from %d to %d", migratedHead, head)
-		}
-		return head, nil, nil
-	})
-	if err != nil {
-		t.Fatal(err)
+		t.Fatal("read-only command did not advance the legacy snapshot head")
 	}
 
 	const definition = `emit() { cat <<BODY; } > "$1"; echo defined
@@ -144,6 +123,41 @@ BODY
 	if got := execOK(t, reader, scope, "invoke", `saved; emit /out "hello world"; cat /out`); got != "hello\nvalue=hello world\n" {
 		t.Fatalf("restored function output = %q", got)
 	}
+	// A version-2 worker accepts versions 1 and 2. It must reject version 3
+	// before it can run a command or rewrite the head without modification times.
+	legacyVersionError := errors.New("unsupported session version")
+	var currentHead uint64
+	_, err = store.Apply(ctx, scope, "legacy-write", "legacy-write", func(head uint64) (uint64, []byte, error) {
+		currentHead = head
+		data, err := store.Get(ctx, scope, session.StateKind, head, agentfs.DefaultMaxStateBytes)
+		if err != nil {
+			return 0, nil, err
+		}
+		var state vfs.State
+		if err := json.Unmarshal(data, &state); err != nil {
+			return 0, nil, err
+		}
+		if state.Modified["/out"] <= 0 {
+			return 0, nil, errors.New("current worker did not save virtual modification times")
+		}
+		if state.Version != 1 && state.Version != 2 {
+			return 0, nil, legacyVersionError
+		}
+		return legacy, nil, nil
+	})
+	if !errors.Is(err, legacyVersionError) {
+		t.Fatalf("legacy worker was not refused: %v", err)
+	}
+	_, err = store.Apply(ctx, scope, "inspect-legacy-attempt", "inspect-legacy-attempt", func(head uint64) (uint64, []byte, error) {
+		if head != currentHead {
+			return 0, nil, fmt.Errorf("legacy worker changed the head from %d to %d", currentHead, head)
+		}
+		return head, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	other := session.Scope{OwnerID: scope.OwnerID, SessionID: scope.SessionID + 1}
 	missing := execRequest(t, reader, other, "invoke", agentfs.Request{Command: "emit /out hello"})
 	if missing.ExitCode != 127 || !strings.Contains(missing.Output, "emit: command not found") {

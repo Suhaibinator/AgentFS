@@ -8,9 +8,7 @@ import (
 )
 
 // tree rejects a level of 0, and reports an operand that is not a directory
-// on stdout with "[error opening dir]", exiting 2 when it does not exist.
-// AgentFS lists a level-0 tree, prints a file operand as a bare name, and
-// reports a missing operand on stderr with status 1.
+// on stdout with "[error opening dir]", exiting 2 for a missing path.
 func TestAdversarialTreeOperands(t *testing.T) {
 	for _, args := range []string{
 		"-L 0 dir; echo $?",
@@ -18,7 +16,6 @@ func TestAdversarialTreeOperands(t *testing.T) {
 		"missing; echo $?",
 	} {
 		t.Run(args, func(t *testing.T) {
-			knownGap(t)
 			runOracle(t, oracleCase{script: "tree " + args, reference: "tree --noreport --charset UTF-8 -n -N " + args, exactStatus: true})
 		})
 	}
@@ -27,7 +24,7 @@ func TestAdversarialTreeOperands(t *testing.T) {
 // ripgrep gives a .rgignore rule precedence over a .ignore rule wherever
 // either file sits, so a .ignore whitelist in a subdirectory cannot undo a
 // .rgignore exclusion from the root. When filters leave nothing to search,
-// rg warns on stderr. AgentFS applies the deepest rule and stays silent.
+// rg warns on stderr.
 func TestAdversarialRipgrepIgnoreRound3(t *testing.T) {
 	for _, c := range []struct {
 		script string
@@ -38,18 +35,15 @@ func TestAdversarialRipgrepIgnoreRound3(t *testing.T) {
 		{`cd dir && rg -l alpha; echo $?`, []extraFile{{name: ".ignore", data: "dir/a.txt\n"}, {name: "dir/.ignore", data: "a.txt\n"}}},
 	} {
 		t.Run(c.script, func(t *testing.T) {
-			knownGap(t)
 			runOracle(t, oracleCase{script: c.script, files: c.files, exactStatus: true, scratchOnly: true})
 		})
 	}
 }
 
 // git add expands a glob pathspec against the work tree, matching across
-// directories because "*" in a pathspec matches "/". AgentFS treats the
-// pathspec as a literal path.
+// directories because "*" in a pathspec matches "/".
 func TestAdversarialGitAddGlobPathspec(t *testing.T) {
 	t.Run("star", func(t *testing.T) {
-		knownGap(t)
 		g := newGitOracle(t)
 		g.write("x.txt", "x\n", 0o644)
 		g.write("group/y.txt", "y\n", 0o644)
@@ -57,7 +51,6 @@ func TestAdversarialGitAddGlobPathspec(t *testing.T) {
 		g.compare("status", gitExact, "status", "--short")
 	})
 	t.Run("question", func(t *testing.T) {
-		knownGap(t)
 		g := newGitOracle(t)
 		g.write("group/item", "changed\n", 0o644)
 		g.compareExit("add", "add", "group/ite?")
@@ -91,7 +84,7 @@ func TestAdversarialGNUToolStatus(t *testing.T) {
 		`cat -n b.txt b.txt`,
 		`head -n 0 a.txt; echo $?`,
 	} {
-		t.Run(script, func(t *testing.T) { knownGap(t); compareStatus(t, script) })
+		t.Run(script, func(t *testing.T) { compareStatus(t, script) })
 	}
 }
 

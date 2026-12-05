@@ -17,7 +17,7 @@ import (
 
 const (
 	defaultIntermediateBytes = 8 << 20
-	defaultMaxSteps          = 10_000
+	defaultMaxSteps          = 100_000
 	defaultMaxDuration       = 30 * time.Second
 	maxEvaluatorDepth        = 64
 )
@@ -342,6 +342,9 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		}
 	}
 	call.status = expansion.status
+	if command.test != nil {
+		return runExtendedTest(ctx, call, &expansion, command.test)
+	}
 	if command.group != nil || command.conditional != nil || command.loop != nil || command.selection != nil {
 		return r.compound(ctx, command, call, &expansion, ignoreErrexit)
 	}

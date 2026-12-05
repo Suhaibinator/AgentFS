@@ -106,7 +106,7 @@ func TestSed(t *testing.T) {
 	stdout.Reset()
 	var stderr bytes.Buffer
 	call = &Call{FS: filesystem, Args: []string{"-n", "$p", "missing", "second", "missing-again"}, Stdout: &stdout, Stderr: &stderr}
-	if err := sed(ctx, call); err != Exit(1) || stdout.String() != "ab\n" || !strings.Contains(stderr.String(), "missing-again") {
+	if err := sed(ctx, call); err != Exit(2) || stdout.String() != "ab\n" || !strings.Contains(stderr.String(), "missing-again") {
 		t.Fatalf("sed with missing operands = %q, stderr = %q, err = %v", stdout.String(), stderr.String(), err)
 	}
 }

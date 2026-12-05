@@ -45,19 +45,23 @@ func TestNavigationConformance(t *testing.T) {
 }
 
 func TestNavigationDialectConformance(t *testing.T) {
-	for _, tc := range []struct{ name, script, gnuReference string }{
+	for _, tc := range []struct{ name, script, gnuReference, bsdReference string }{
 		// Debian sh folds a missing component followed by ".." in logical
 		// mode. Physical mode checks each component, as the virtual
 		// filesystem and macOS sh do here.
-		{"cd_missing_parent", "cd dir/missing/.. && pwd", "cd -P dir/missing/.. && pwd"},
-		// BSD retains -a behavior when both flags occur. GNU applies the
-		// last flag, so place -a last to compare the same listing.
-		{"ls_all_and_almost_all", "ls -aA", "ls -Aa"},
+		{"cd_missing_parent", "cd dir/missing/.. && pwd", "cd -P dir/missing/.. && pwd", ""},
+		// GNU applies the last of the dot entry flags. BSD always selects
+		// -a when both are present, so give its oracle only the final flag.
+		{"ls_all_and_almost_all", "ls -aA", "", "ls -A"},
+		{"ls_almost_all_and_all", "ls -A -a", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reference := tc.script
-			if runtime.GOOS == "linux" {
-				reference = tc.gnuReference
+			reference := tc.gnuReference
+			if runtime.GOOS == "darwin" {
+				reference = tc.bsdReference
+			}
+			if reference == "" {
+				reference = tc.script
 			}
 			compareWith(t, tc.script, reference, nil)
 		})
@@ -83,7 +87,7 @@ func TestTreeNavigation(t *testing.T) {
 	}
 	for _, tc := range []struct{ script, want string }{
 		{"tree -ad -L 2 dir//sub/../", "dir//sub/../\n├── .secret\n│   └── inner\n└── sub\n"},
-		{"cd dir/sub && tree -L 0 ../.secret", "../.secret\n"},
+		{"cd dir/sub && tree -L 1 ../.secret", "../.secret\n└── inner\n"},
 		{"tree -d dir", "dir\n└── sub\n"},
 	} {
 		t.Run(tc.script, func(t *testing.T) {

@@ -218,7 +218,14 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 	})
 }
 
-func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.Entry, recursive, move bool) error {
+func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.Entry, recursive, move bool) (err error) {
+	if move {
+		defer func() {
+			if err == nil {
+				c.FS.PreserveModTime(source, target)
+			}
+		}()
+	}
 	existing, err := c.FS.Stat(ctx, target)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err

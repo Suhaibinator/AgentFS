@@ -12,10 +12,8 @@ var regexRound3Files = []extraFile{
 	{name: "s.txt", data: "xyz\nabcd\nfoo bar\na.b.c\n\nbaaac\nend\n"},
 }
 
-// POSIX regular expressions that GNU and BSD grep and sed treat the same way
-// and AgentFS does not: an invalid interval or range is an error, and grep
+// Invalid intervals and ranges produce errors in GNU and BSD. Grep
 // reads an unmatched ")" in an extended expression as an ordinary character.
-// (GNU sed rejects that ")", as AgentFS does.)
 func TestAdversarialRegexRound3(t *testing.T) {
 	for _, script := range []string{
 		`grep -E 'a{1,2,3}' r.txt; echo $?`,
@@ -25,36 +23,33 @@ func TestAdversarialRegexRound3(t *testing.T) {
 		`grep -E ')' r.txt; echo $?`,
 		`grep -E 'a)' r.txt; echo $?`,
 	} {
-		t.Run(script, func(t *testing.T) { knownGap(t); compareFiles(t, script, regexRound3Files...) })
+		t.Run(script, func(t *testing.T) { compareFiles(t, script, regexRound3Files...) })
 	}
 }
 
 // GNU sed's \xHH escape names a byte, in the regex and in the replacement.
-// BSD sed agrees. AgentFS converts each byte value to a Unicode code point,
-// so a UTF-8 sequence spelled byte by byte neither matches nor is produced.
+// BSD sed agrees.
 func TestAdversarialSedByteEscapes(t *testing.T) {
 	for _, script := range []string{
 		`echo café | sed 's/\xc3\xa9/e/'`,
 		`echo abc | sed 's/b/\xc3\xa9/'`,
 	} {
-		t.Run(script, func(t *testing.T) { knownGap(t); compareStatus(t, script) })
+		t.Run(script, func(t *testing.T) { compareStatus(t, script) })
 	}
 }
 
-// GNU-only regex behavior. AgentFS follows current GNU where the BSD tools
-// differ: GNU grep rejects a character class written without its outer
-// brackets, which BSD reads as a bracket expression, and reads a leading "*"
-// in an extended expression as a literal, which BSD rejects.
+// GNU grep rejects a character class written without its outer brackets
+// and warns before ignoring a leading "*" in an extended expression.
 func TestAdversarialGNURegexRound3(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("GNU grep behavior; BSD grep accepts [:alpha:] as a bracket expression and rejects a leading *")
+		t.Skip("GNU grep validation and warnings")
 	}
 	for _, script := range []string{
 		`grep '[:alpha:]' r.txt; echo $?`,
 		`grep -E '*a' r.txt; echo $?`,
 		`grep -E 'a|*b' r.txt; echo $?`,
 	} {
-		t.Run(script, func(t *testing.T) { knownGap(t); compareFiles(t, script, regexRound3Files...) })
+		t.Run(script, func(t *testing.T) { compareFiles(t, script, regexRound3Files...) })
 	}
 }
 
