@@ -79,10 +79,12 @@ func TestHeadTailDirectoryOperandAndSortStatus(t *testing.T) {
 		{"head -n 1 pkg a.txt", "==> pkg <==\n\n==> a.txt <==\n/project/a.txt", 1},
 		{"tail -n 1 a.txt pkg", "==> a.txt <==\n/project/a.txt\n==> pkg <==\n", 1},
 		{"echo x | head -n 1 - pkg", "==> standard input <==\nx\n\n==> pkg <==\n", 1},
-		// GNU and BSD reject a count beyond the integer range.
-		{"head -n 99999999999999999999 a.txt", "", 1},
-		{"tail -n 99999999999999999999 a.txt", "", 1},
-		{"tail -n +99999999999999999999 a.txt", "", 1},
+		// A count beyond the integer range means "unlimited", as in current
+		// GNU coreutils. Other malformed counts are still rejected.
+		{"head -n 99999999999999999999 a.txt", "/project/a.txt", 0},
+		{"tail -n 99999999999999999999 a.txt", "/project/a.txt", 0},
+		{"tail -n +99999999999999999999 a.txt", "", 0},
+		{"head -n 99999999999999999999x a.txt", "", 1},
 		{"sort a.txt missing", "", 2},
 		{"sort pkg", "", 2},
 		{"echo b | sort - z.go", "/project/z.go\nb\n", 0},

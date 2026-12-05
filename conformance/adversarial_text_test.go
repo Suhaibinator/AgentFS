@@ -210,17 +210,17 @@ func TestAdversarialTextGuards(t *testing.T) {
 	}
 }
 
-// GNU and BSD reject a line count beyond the integer range, and AgentFS
-// follows them. uutils coreutils (the default on Ubuntu 25.10 and later,
-// including CI's ubuntu-latest) treats it as unlimited, so each case is
-// skipped where the reference accepts the count.
+// Current GNU coreutils (9.7 in the Linux reference image) and uutils treat a
+// line count beyond the integer range as unlimited, and AgentFS follows them.
+// BSD and GNU 9.4 and earlier reject the count, so each case runs only where
+// the reference accepts it.
 func TestAdversarialOversizedLineCount(t *testing.T) {
 	const huge = "99999999999999999999"
 	for _, args := range [][]string{{"head", "-n", huge}, {"tail", "-n", huge}, {"tail", "-n", "+" + huge}} {
 		script := strings.Join(args, " ") + " a.txt"
 		t.Run(script, func(t *testing.T) {
-			if referenceAccepts(t, args[0], append(args[1:], os.DevNull)...) {
-				t.Skipf("reference %s accepts an out-of-range count (uutils coreutils); GNU and BSD reject it", args[0])
+			if !referenceAccepts(t, args[0], append(args[1:], os.DevNull)...) {
+				t.Skipf("reference %s rejects an out-of-range count, as BSD and older GNU releases do", args[0])
 			}
 			compareStatus(t, script)
 		})

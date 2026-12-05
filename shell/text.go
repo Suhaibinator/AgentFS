@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -278,6 +279,11 @@ func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 			digits = digits[1:]
 		}
 		n, err := strconv.Atoi(digits)
+		if errors.Is(err, strconv.ErrRange) && digits != "" && strings.Trim(digits, "0123456789") == "" {
+			// Current GNU coreutils and uutils treat a count beyond the
+			// integer range as unlimited. Nothing here allocates by count.
+			n, err = math.MaxInt, nil
+		}
 		if err != nil || n < 0 || strings.HasPrefix(digits, "-") || strings.HasPrefix(digits, "+") {
 			return 0, false, nil, usageErrorf("invalid line count %q", value)
 		}
