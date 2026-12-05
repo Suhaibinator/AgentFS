@@ -224,8 +224,13 @@ func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.En
 		return err
 	}
 	targetExists := err == nil
+	// Without -R, cp reads a character device such as /dev/null as a file
+	// and writes the data it reads, and it writes into an existing device
+	// as it does into an existing file.
+	contents := entry.Mode.IsRegular() || isCharDevice(entry.Mode) && !recursive
 	if targetExists && existing.Mode.Type() != entry.Mode.Type() {
 		switch {
+		case contents && !move && (existing.Mode.IsRegular() || isCharDevice(existing.Mode)):
 		case move && entry.Mode.IsRegular() && existing.Mode.Type() == fs.ModeSymlink:
 			if err := c.FS.Remove(ctx, target, false); err != nil {
 				return err
@@ -237,7 +242,7 @@ func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.En
 		}
 	}
 	switch {
-	case entry.Mode.IsRegular():
+	case contents:
 		data, err := c.FS.ReadFile(ctx, source)
 		if err != nil {
 			return err
@@ -245,7 +250,12 @@ func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.En
 		if targetExists && !move {
 			return c.FS.WriteFile(ctx, target, data)
 		}
-		return c.FS.WriteFileMode(ctx, target, data, entry.Mode)
+		mode := entry.Mode
+		if !mode.IsRegular() {
+			// A new file takes the device's permissions less the 022 umask.
+			mode = mode.Perm() &^ 0o022
+		}
+		return c.FS.WriteFileMode(ctx, target, data, mode)
 	case entry.Mode.Type() == fs.ModeSymlink && recursive:
 		data, err := c.FS.ReadBlob(ctx, source)
 		if err != nil {
@@ -282,4 +292,8 @@ func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.En
 	default:
 		return fmt.Errorf("unsupported file type at %q", source)
 	}
+}
+
+func isCharDevice(mode fs.FileMode) bool {
+	return mode.Type() == fs.ModeDevice|fs.ModeCharDevice
 }

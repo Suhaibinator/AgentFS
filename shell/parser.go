@@ -27,6 +27,7 @@ type token struct {
 	body     word
 	fd       int  // the descriptor a redirection operator applies to
 	redirect bool // operator is a redirection
+	braces   bool // the word has an unquoted brace expansion
 }
 
 type redirect struct {
@@ -37,11 +38,14 @@ type redirect struct {
 }
 
 // simpleCommand is a simple command, or a brace group when group is non-nil.
-// A group's redirections apply to every command inside it.
+// A group's redirections apply to every command inside it. When the command
+// name is the declaration utility export, declarations marks the operands
+// that are expanded as assignments.
 type simpleCommand struct {
-	words     []word
-	redirects []redirect
-	group     []pipeline
+	words        []word
+	redirects    []redirect
+	group        []pipeline
+	declarations map[int]bool
 }
 
 type pipeline struct {
@@ -122,8 +126,7 @@ func (p *parser) reservedWord(w string) bool {
 	if p.i == len(p.tokens) || p.tokens[p.i].operator != "" {
 		return false
 	}
-	parts := p.tokens[p.i].word
-	return len(parts) == 1 && !parts[0].quoted && !parts[0].variable && !parts[0].tilde && parts[0].value == w
+	return isLiteral(p.tokens[p.i].word, w)
 }
 
 func (p *parser) closingBrace() bool { return p.reservedWord("}") }
@@ -162,21 +165,33 @@ func (p *parser) command() (simpleCommand, error) {
 			return command, err
 		}
 	}
-	assignmentsAllowed := true
+	assignmentsAllowed, declaration := true, false
 	for p.i < len(p.tokens) {
 		item := p.tokens[p.i]
 		switch {
 		case item.operator == "":
-			if assignmentsAllowed {
-				_, _, assigned := assignment(item.word)
-				assignmentsAllowed = assigned
-				if assigned {
-					marked, err := markTildes(item.word, true, item.pos)
-					if err != nil {
-						return command, err
-					}
-					item.word = marked
+			// Assignments, including the assignment operands of export,
+			// get tilde expansion after "=" and ":" but no brace expansion.
+			_, _, assigned := assignment(item.word)
+			operand := declaration && assigned
+			if assignmentsAllowed && !assigned {
+				assignmentsAllowed = false
+				declaration = isLiteral(item.word, "export")
+			}
+			if assignmentsAllowed || operand {
+				marked, err := markTildes(item.word, true, item.pos)
+				if err != nil {
+					return command, err
 				}
+				item.word = marked
+				if operand {
+					if command.declarations == nil {
+						command.declarations = make(map[int]bool)
+					}
+					command.declarations[len(command.words)] = true
+				}
+			} else if item.braces {
+				return command, braceExpansionError(item.pos)
 			}
 			command.words = append(command.words, item.word)
 			p.i++
@@ -203,6 +218,9 @@ func (p *parser) redirection(command *simpleCommand) error {
 		return fmt.Errorf("expected a path after %q at byte %d", item.operator, item.pos+1)
 	}
 	target := p.tokens[p.i+1].word
+	if p.tokens[p.i+1].braces {
+		return braceExpansionError(p.tokens[p.i+1].pos)
+	}
 	if item.operator == ">&" {
 		if len(target) != 1 || target[0].quoted || target[0].variable || (target[0].value != "1" && target[0].value != "2") {
 			return fmt.Errorf("redirection \">&\" at byte %d needs descriptor 1 or 2. Use > FILE 2>&1 to send both streams to a file", item.pos+1)
@@ -302,10 +320,10 @@ func lex(script string) ([]token, error) {
 		if err != nil {
 			return nil, err
 		}
+		braces := false
 		if !delimiter {
-			if hasBraceExpansion(parsed) {
-				return nil, fmt.Errorf("brace expansion is unsupported in the word at byte %d. List the alternatives explicitly or quote the braces for literal text", i+1)
-			}
+			// The parser rejects brace expansion except in assignments.
+			braces = hasBraceExpansion(parsed)
 			if parsed, err = markTildes(parsed, false, i); err != nil {
 				return nil, err
 			}
@@ -317,13 +335,22 @@ func lex(script string) ([]token, error) {
 				}
 			}
 		}
-		tokens = append(tokens, token{word: parsed, pos: i})
+		tokens = append(tokens, token{word: parsed, pos: i, braces: braces})
 		i = next
 	}
 	if len(hereDocuments) > 0 {
 		return nil, fmt.Errorf("expected a newline and a here-document body")
 	}
 	return tokens, nil
+}
+
+func braceExpansionError(pos int) error {
+	return fmt.Errorf("brace expansion is unsupported in the word at byte %d. List the alternatives explicitly or quote the braces for literal text", pos+1)
+}
+
+// isLiteral reports whether w is the unquoted text s.
+func isLiteral(w word, s string) bool {
+	return len(w) == 1 && !w[0].quoted && !w[0].variable && !w[0].tilde && w[0].value == s
 }
 
 // markTildes replaces each unquoted tilde-prefix with a HOME expansion. A

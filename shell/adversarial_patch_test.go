@@ -72,7 +72,6 @@ func requireMissing(t *testing.T, filesystem *vfs.FS, name string) {
 // so a hunk may have no lines. Consecutive @@ headers narrow the context
 // step by step, as when a class and then a method locate a change.
 func TestAdversarialApplyPatchNestedHeaders(t *testing.T) {
-	knownGap(t)
 	filesystem := patchWorkspace(t, map[string]string{
 		"code.py": "class A:\n    def f():\n        return 1\nclass B:\n    def f():\n        return 1\n",
 	}, nil)

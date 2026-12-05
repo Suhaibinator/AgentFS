@@ -135,7 +135,6 @@ func TestAdversarialGitSequences(t *testing.T) {
 		g.compare("text becomes binary", gitPatchText, "diff")
 	})
 	t.Run("nested-new-directories", func(t *testing.T) {
-		knownGap(t)
 		g := newGitOracle(t)
 		g.mkdir("x/y")
 		g.write("x/y/z", "deep\n", 0o644)
@@ -151,7 +150,6 @@ func TestAdversarialGitSequences(t *testing.T) {
 		g.compare("cached", gitPatchText, "diff", "--cached")
 	})
 	t.Run("default-rename-detection", func(t *testing.T) {
-		knownGap(t)
 		g := newGitOracle(t)
 		g.remove("anchor")
 		g.write("renamed", "initial\n", 0o644)
@@ -256,7 +254,6 @@ func TestAdversarialGitSequences(t *testing.T) {
 		g.compareExit("file with slash", "add", "anchor/")
 	})
 	t.Run("commit-message-cleanup", func(t *testing.T) {
-		knownGap(t)
 		g := newGitOracle(t)
 		for i, message := range []string{"\n\nleading blank lines", "subject\ncontinued", "trailing   ", "  indented", "one\n\n\n\nbody\n\n"} {
 			g.write("anchor", strings.Repeat("x", i+1)+"\n", 0o644)
@@ -267,7 +264,6 @@ func TestAdversarialGitSequences(t *testing.T) {
 		}
 	})
 	t.Run("log-and-show-format", func(t *testing.T) {
-		knownGap(t)
 		g := newGitOracle(t)
 		g.compare("published log identity", gitIdentityLines, "log", "-n", "1")
 		g.compare("published log layout", gitWithoutIdentity, "log", "-n", "1")
@@ -406,7 +402,6 @@ func TestAdversarialGitShellSnapshots(t *testing.T) {
 // git status and git add honor .gitignore files, including nested ones and
 // negated patterns. Explicitly adding an ignored path fails.
 func TestAdversarialGitIgnore(t *testing.T) {
-	knownGap(t)
 	setup := func(t *testing.T) *gitOracle {
 		g := newGitOracle(t)
 		g.write(".gitignore", "*.log\nbuild/\n!keep.log\n", 0o644)

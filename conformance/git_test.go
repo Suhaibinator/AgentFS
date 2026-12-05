@@ -83,8 +83,6 @@ func newGitOracle(t *testing.T) *gitOracle {
 		{"core.autocrlf", "false"},
 		{"core.precomposeUnicode", "true"},
 		{"color.ui", "never"},
-		{"status.showUntrackedFiles", "all"},
-		{"diff.renames", "false"},
 		{"core.quotePath", "true"},
 		{"init.defaultBranch", "main"},
 		{"push.default", "simple"},

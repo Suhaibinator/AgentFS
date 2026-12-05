@@ -7,12 +7,16 @@ import "testing"
 // Round 2 shell syntax cases. Each reference result was checked with macOS
 // /bin/sh and Debian dash.
 func TestAdversarialShellSyntaxRound2(t *testing.T) {
+	// These cases follow bash rather than the POSIX sh reference.
+	bashCases := map[string]bool{"braces_in_assignment": true, "braces_in_export_assignment": true}
 	for _, tc := range []struct{ name, script string }{
 		// Braces without a comma or range are literal in every sh, so they
 		// are not brace expansion and must not be rejected as one.
 		{"literal_braces", `echo {a} a{} {} {a}b`},
 		{"literal_braces_in_find_style_argument", `echo x{}y '{}'`},
-		// Assignment values never undergo brace expansion.
+		// Assignment values never undergo brace expansion, but bash
+		// brace-expands export's operands as ordinary words, so the last
+		// word wins (bash 3.2 and 5.2 agree; dash keeps them literal).
 		{"braces_in_assignment", `X={a,b} Y={c}; echo "$X $Y"`},
 		{"braces_in_export_assignment", `export X={a,b}; echo "$X"`},
 		// export arguments are assignments: a tilde after = or : expands.
@@ -32,7 +36,10 @@ func TestAdversarialShellSyntaxRound2(t *testing.T) {
 		{"group_shares_input_offset", `{ head -n 1; cat; } < a.txt`},
 		{"group_two_heads_share_offset", `{ head -n 1; head -n 1; } < a.txt`},
 	} {
-		t.Run(tc.name, func(t *testing.T) { knownGap(t); compareStatus(t, tc.script) })
+		t.Run(tc.name, func(t *testing.T) {
+			knownGap(t)
+			runOracle(t, oracleCase{script: tc.script, exactStatus: true, bash: bashCases[tc.name]})
+		})
 	}
 }
 

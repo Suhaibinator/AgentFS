@@ -526,7 +526,13 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if checkIgnores {
 				readDir = ripgrepIgnoreReadDir(c.FS, target)
 			}
-			searchErr = walkPathWithReadDir(ctx, c.FS, target, func(name string, entry scm.Entry, depth int) error {
+			// ripgrep extends the operand as spelled. GNU grep walks with
+			// fts, which drops trailing slashes from "dir//" first.
+			root := target
+			if trimmed := strings.TrimRight(target, "/"); !ripgrep && trimmed != "" {
+				root = trimmed
+			}
+			searchErr = walkPathWithReadDir(ctx, c.FS, root, func(name string, entry scm.Entry, depth int) error {
 				if skipHidden(name, depth) {
 					if entry.Mode.IsDir() {
 						return fs.SkipDir
@@ -539,8 +545,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				if depth > 0 && !entry.Mode.IsRegular() {
 					return nil
 				}
+				// Without an operand, ripgrep and GNU grep search "." but
+				// name files relative to it.
 				displayName := name
-				if len(options.paths) == 0 && ripgrep {
+				if len(options.paths) == 0 {
 					displayName = strings.TrimPrefix(name, "./")
 				}
 				return readFile(name, displayName, len(paths) > 1 || depth > 0, depth == 0)

@@ -19,6 +19,7 @@ import (
 func (r gitRepo) diff(ctx context.Context, cached bool) error {
 	if cached {
 		index := r.index()
+		var deltas []gitDelta
 		for _, p := range gitPaths(index) {
 			base, err := r.base(ctx, p)
 			if err != nil {
@@ -28,9 +29,9 @@ func (r gitRepo) diff(ctx context.Context, cached bool) error {
 			if err != nil {
 				return err
 			}
-			gitPatch(r.call.Stdout, r.relative(p), base, staged)
+			deltas = append(deltas, gitDelta{path: r.relative(p), old: base, new: staged})
 		}
-		return nil
+		return r.printPatches(ctx, r.call.Stdout, deltas)
 	}
 	for _, p := range gitPaths(r.candidates(r.root)) {
 		_, index, work, err := r.files(ctx, p)
@@ -122,9 +123,10 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 			}
 			return r.printTreeObject(spec, entries)
 		}
-		if err := r.printCommit(commit.ID, commit.Message, false); err != nil {
+		if err := r.printCommit(commit.ID, commit.Message, r.localAuthor(commit), false); err != nil {
 			return err
 		}
+		var deltas []gitDelta
 		for _, p := range gitPaths(commit.Changes) {
 			old, err := r.localFile(ctx, pending[:localIndex], p)
 			if err != nil {
@@ -134,9 +136,9 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			gitPatch(r.call.Stdout, r.relative(p), old, new)
+			deltas = append(deltas, gitDelta{path: r.relative(p), old: old, new: new})
 		}
-		return nil
+		return r.showPatches(ctx, deltas)
 	}
 	id := r.mount.Commit
 	if ref != "HEAD" {
@@ -192,14 +194,36 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 		return fmt.Errorf("commit %q not found", ref)
 	}
 	commit := commits[0]
-	if err := r.printCommit(commit.ID, commit.Message, false); err != nil {
+	if err := r.printCommit(commit.ID, commit.Message, commit.Author, false); err != nil {
 		return err
 	}
 	parent := ""
 	if len(commit.Parents) > 0 {
 		parent = commit.Parents[0]
 	}
-	return r.showTree(ctx, parent, id, "")
+	var deltas []gitDelta
+	if err := r.treeDeltas(ctx, parent, id, "", &deltas); err != nil {
+		return err
+	}
+	slices.SortFunc(deltas, func(a, b gitDelta) int { return strings.Compare(a.path, b.path) })
+	return r.showPatches(ctx, deltas)
+}
+
+// showPatches prints a commit's patches after the blank line that ends its
+// message, as git show does when the commit changes files.
+func (r gitRepo) showPatches(ctx context.Context, deltas []gitDelta) error {
+	var patches bytes.Buffer
+	if err := r.printPatches(ctx, &patches, deltas); err != nil {
+		return err
+	}
+	if patches.Len() == 0 {
+		return nil
+	}
+	if err := writeText(r.call.Stdout, "\n"); err != nil {
+		return err
+	}
+	_, err := r.call.Stdout.Write(patches.Bytes())
+	return err
 }
 
 // printTreeObject lists a tree as git show does: the object name, a blank
@@ -311,7 +335,8 @@ func (r gitRepo) remoteFile(ctx context.Context, commit, p string, entry scm.Ent
 	return gitFile{data, entry.Mode, true}, err
 }
 
-func (r gitRepo) showTree(ctx context.Context, parent, commit, dir string) error {
+// treeDeltas collects the file changes between two commits below dir.
+func (r gitRepo) treeDeltas(ctx context.Context, parent, commit, dir string, deltas *[]gitDelta) error {
 	list := func(ref string) (map[string]scm.Entry, error) {
 		out := make(map[string]scm.Entry)
 		if ref == "" {
@@ -355,7 +380,9 @@ func (r gitRepo) showTree(ctx context.Context, parent, commit, dir string) error
 		if err != nil {
 			return err
 		}
-		gitPatch(r.call.Stdout, p, old, new)
+		if gitChange(old, new) != ' ' {
+			*deltas = append(*deltas, gitDelta{path: p, old: old, new: new})
+		}
 		if oldEntry.Mode.IsDir() || newEntry.Mode.IsDir() {
 			oldRef, newRef := parent, commit
 			if !oldEntry.Mode.IsDir() {
@@ -364,7 +391,7 @@ func (r gitRepo) showTree(ctx context.Context, parent, commit, dir string) error
 			if !newEntry.Mode.IsDir() {
 				newRef = ""
 			}
-			if err := r.showTree(ctx, oldRef, newRef, p); err != nil {
+			if err := r.treeDeltas(ctx, oldRef, newRef, p, deltas); err != nil {
 				return err
 			}
 		}
@@ -373,7 +400,28 @@ func (r gitRepo) showTree(ctx context.Context, parent, commit, dir string) error
 }
 
 func gitPatch(out io.Writer, p string, old, new gitFile) {
+	gitPatchDelta(out, gitDelta{path: p, old: old, new: new})
+}
+
+// printPatches prints the changes between two snapshots, given as deltas
+// ordered by repository-relative path, with git's default rename detection.
+func (r gitRepo) printPatches(ctx context.Context, out io.Writer, deltas []gitDelta) error {
+	deltas, err := r.renames(ctx, deltas)
+	if err != nil {
+		return err
+	}
+	for _, delta := range deltas {
+		gitPatchDelta(out, delta)
+	}
+	return nil
+}
+
+func gitPatchDelta(out io.Writer, delta gitDelta) {
+	p, old, new := delta.path, delta.old, delta.new
 	change := gitChange(old, new)
+	if delta.from != "" {
+		change = 'R'
+	}
 	if change == ' ' {
 		return
 	}
@@ -382,7 +430,11 @@ func gitPatch(out io.Writer, p string, old, new gitFile) {
 		gitPatch(out, p, gitFile{}, new)
 		return
 	}
-	a, b := gitQuotePath("a/"+p), gitQuotePath("b/"+p)
+	from := p
+	if delta.from != "" {
+		from = delta.from
+	}
+	a, b := gitQuotePath("a/"+from), gitQuotePath("b/"+p)
 	fmt.Fprintf(out, "diff --git %s %s\n", a, b)
 	switch change {
 	case 'A':
@@ -391,10 +443,13 @@ func gitPatch(out io.Writer, p string, old, new gitFile) {
 	case 'D':
 		fmt.Fprintf(out, "deleted file mode %s\n", gitMode(old.mode))
 		b = "/dev/null"
-	case 'M':
+	case 'M', 'R':
 		if gitMode(old.mode) != gitMode(new.mode) {
 			fmt.Fprintf(out, "old mode %s\nnew mode %s\n", gitMode(old.mode), gitMode(new.mode))
 		}
+	}
+	if change == 'R' {
+		fmt.Fprintf(out, "similarity index %d%%\nrename from %s\nrename to %s\n", delta.score*100/gitMaxScore, gitQuotePath(from), gitQuotePath(p))
 	}
 	if bytes.Equal(old.data, new.data) {
 		return

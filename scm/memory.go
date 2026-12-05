@@ -25,6 +25,16 @@ type Memory struct {
 
 func NewMemory() *Memory { return &Memory{} }
 
+// The in-memory provider records this identity as every commit's author.
+const (
+	MemoryAuthorName  = "AgentFS"
+	MemoryAuthorEmail = "agentfs@localhost"
+)
+
+func (m *Memory) PublishAuthor(string) (string, string, bool) {
+	return MemoryAuthorName, MemoryAuthorEmail, true
+}
+
 type memoryRepo struct {
 	head     string
 	branches map[string]string
@@ -80,7 +90,12 @@ func (s *snapshot) identify(parent, message string, timestamp time.Time) {
 	_ = enc.Encode(message)
 	_ = enc.Encode(timestamp.Unix())
 	_ = enc.Encode(s.files)
-	s.commit = Commit{ID: hex.EncodeToString(h.Sum(nil)), Message: message}
+	// A commit without a supplied time is dated at the Unix epoch.
+	if timestamp.IsZero() {
+		timestamp = time.Unix(0, 0)
+	}
+	author := Signature{Name: MemoryAuthorName, Email: MemoryAuthorEmail, When: timestamp.UTC()}
+	s.commit = Commit{ID: hex.EncodeToString(h.Sum(nil)), Message: message, Author: author}
 	if parent != "" {
 		s.commit.Parents = []string{parent}
 	}

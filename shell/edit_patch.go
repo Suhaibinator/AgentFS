@@ -188,6 +188,11 @@ func applyPatchHunks(data string, patch []string) (string, error) {
 			}
 		}
 		if hunkLines == 0 {
+			// Consecutive @@ headers narrow the context step by step, as
+			// a class and then one of its methods locate a change.
+			if !eof && len(patch) > 0 {
+				continue
+			}
 			return "", errors.New("empty update hunk")
 		}
 		start := cursor

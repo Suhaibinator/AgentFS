@@ -72,6 +72,11 @@ func New(config Config) (*Publisher, error) {
 // A retry carrying the same scm.WithCommitTime timestamp can recognize an
 // already-published commit when it is the branch tip or IsAncestor verifies
 // that the current tip includes it.
+// Author returns the identity recorded as each published commit's author.
+func (p *Publisher) Author() (name, email string) {
+	return p.config.AuthorName, p.config.AuthorEmail
+}
+
 func (p *Publisher) Publish(ctx context.Context, ref, expected string, changes []scm.Change, message string) (string, error) {
 	if !strings.HasPrefix(ref, "refs/heads/") {
 		ref = "refs/heads/" + ref
@@ -323,4 +328,21 @@ func validBranch(ref string) bool {
 		}
 	}
 	return true
+}
+
+// Person is a commit author as REST APIs report it, with an RFC 3339 date.
+type Person struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+	Date  string `json:"date"`
+}
+
+// Signature converts the author, leaving the time zero when the date is
+// missing or malformed.
+func (p Person) Signature() scm.Signature {
+	when, err := time.Parse(time.RFC3339, p.Date)
+	if err != nil {
+		when = time.Time{}
+	}
+	return scm.Signature{Name: p.Name, Email: p.Email, When: when}
 }

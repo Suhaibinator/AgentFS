@@ -15,6 +15,10 @@ func builtinCommands() map[string]Command {
 	return map[string]Command{"exit": exitBuiltin, "set": setBuiltin, "export": exportBuiltin}
 }
 
+// specialBuiltins are the POSIX special builtins AgentFS provides. Variable
+// assignments before them persist in the shell.
+var specialBuiltins = map[string]bool{"exit": true, "set": true, "export": true}
+
 // exitBuiltin stops the script, or the pipeline element running it, with the
 // given status or, without an operand, the status of the previous command.
 func exitBuiltin(_ context.Context, c *Call) error {
