@@ -104,6 +104,7 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		signal.Notify(interrupts, os.Interrupt)
 		defer signal.Stop(interrupts)
 		s.interactive, s.interrupts, s.prompts = true, interrupts, promptWriter(stdout, stderr)
+		ws.engine.Stdin = emptyStdinNote
 		fmt.Fprintln(stderr, banner(ws))
 	}
 	return s.loop(ctx, stdin)

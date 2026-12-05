@@ -155,6 +155,14 @@ func (w *workspace) providers(ctx context.Context, r *remote, state *vfs.State) 
 	return providers, nil
 }
 
+// emptyStdinNote explains, in interactive mode, why a command that reads
+// standard input, such as grep without a file, finds nothing: the shell's
+// standard input is empty, where bash would wait for typed input.
+func emptyStdinNote(command string, stderr io.Writer) io.Reader {
+	fmt.Fprintf(stderr, "%s: reading standard input, which is empty in agentfs-shell; pass a file or use a pipe\n", command)
+	return nil
+}
+
 // openWorkspace checks that the state file can be written, then opens the
 // session it holds. Without a state file, it starts a fresh workspace on the
 // repositories of an existing remote file. --mount and --github flags mount
