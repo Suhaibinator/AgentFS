@@ -86,8 +86,10 @@ func TestTextSearchUTF8ByteOrderMark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := filesystem.Mkdir(ctx, "dir", false); err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{"dir", "early"} {
+		if err := filesystem.Mkdir(ctx, dir, false); err != nil {
+			t.Fatal(err)
+		}
 	}
 	const bom = "\xef\xbb\xbf"
 	for name, content := range map[string]string{
@@ -96,6 +98,8 @@ func TestTextSearchUTF8ByteOrderMark(t *testing.T) {
 		"dir/bom.txt":    bom + "alpha\n",
 		"dir/binary.txt": bom + "alpha\nb\x00\nalpha\n",
 		"twice.txt":      bom + bom + "alpha\n",
+		// The first line after the mark fits in the three sniffed bytes.
+		"early/early.txt": bom + "a\nb\x00\n",
 	} {
 		if err := filesystem.WriteFile(ctx, name, []byte(content)); err != nil {
 			t.Fatal(err)
@@ -121,6 +125,10 @@ func TestTextSearchUTF8ByteOrderMark(t *testing.T) {
 		{command: "rg", args: []string{"alpha", "binary.txt"}, want: "binary file matches (found \"\\0\" byte around offset 7)\n"},
 		{command: "rg", args: []string{"alpha"}, stdin: bom + "alpha\nb\x00\n", want: "binary file matches (found \"\\0\" byte around offset 7)\n"},
 		{command: "rg", args: []string{"^alpha", "dir"}, want: "dir/bom.txt:alpha\n"},
+		// A line that would fit in the sniffed bytes is not searched early
+		// either, because those bytes were the mark.
+		{command: "rg", args: []string{"a"}, stdin: bom + "a\nb\x00\n", want: "binary file matches (found \"\\0\" byte around offset 3)\n"},
+		{command: "rg", args: []string{"a", "early"}, status: 1},
 		{command: "grep", args: []string{"-x", "alpha", "bom.txt"}, status: 1},
 		{command: "grep", args: []string{"-c", "alpha"}, stdin: bom + "alpha\n", want: "1\n"},
 	} {

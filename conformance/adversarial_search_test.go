@@ -97,6 +97,9 @@ func TestAdversarialRipgrepUTF8ByteOrderMark(t *testing.T) {
 		{"bom/bom.txt", bom + "alpha\n", 0o644},
 		{"bom/binary.txt", bom + "alpha\nb\x00\nalpha\n", 0o644},
 		{"twice.txt", bom + bom + "alpha\n", 0o644},
+		// The first line after the mark fits in the three bytes ripgrep
+		// sniffs, which were the mark, so it is not searched early.
+		{"early/early.txt", bom + "a\nb\x00\n", 0o644},
 	}
 	for _, script := range []string{
 		`rg -n '^using System;' Program.cs`,
@@ -109,6 +112,8 @@ func TestAdversarialRipgrepUTF8ByteOrderMark(t *testing.T) {
 		`rg alpha bom/binary.txt`,
 		`rg -a -n '^alpha$' bom/binary.txt`,
 		`rg -n '^alpha' bom`,
+		`printf '\357\273\277a\nb\000\n' | rg a`,
+		`rg a early`,
 		`grep -c '^alpha' bom/bom.txt`,
 	} {
 		t.Run(script, func(t *testing.T) { compareFiles(t, script, files...) })
