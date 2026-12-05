@@ -5,11 +5,13 @@
 //
 // Usage:
 //
-//	agentfs-shell [--state FILE] [--mount PATH=DIR]... [-c SCRIPT]
+//	agentfs-shell [--state FILE] [--mount PATH=DIR]... [--github PATH=OWNER/REPO[@REF]]...
+//	              [--allow-writes] [--max-import MiB] [-c SCRIPT]
 package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -26,8 +28,9 @@ import (
 const helpText = `AgentFS shell: commands run in a virtual workspace and never touch host files.
 
   :help    show this help
-  :reset   start a fresh workspace, importing this run's --mount directories,
-           or else the directories the session came from
+  :reset   start a fresh workspace from this run's --mount and --github
+           flags, or else from the directories and repositories the
+           session came from
   :quit    exit (or Ctrl-D, or exit [N])
 
 Type help for the supported commands and help syntax for the shell syntax.
@@ -44,6 +47,16 @@ yet. Imports are capped at --max-import MiB (default 64). git commit and
 git push persist between runs. Without the state file, the next run starts a
 fresh workspace on the saved repositories.
 
+--github PATH=OWNER/REPO[@REF] mounts a GitHub repository at PATH, at a
+branch, tag or commit, or by default at its default branch. Files are read
+from GitHub as commands need them, and gh pr, issue, run and api commands
+work inside the mount. GitHub mounts are read-only: you can edit, git add,
+git commit and git diff, but git push and gh commands that change GitHub are
+refused unless agentfs-shell runs with --allow-writes. The token comes from
+GITHUB_TOKEN, GH_TOKEN or gh auth token and is never saved. A GitHub mount
+stays at the commit it started on, across runs; :reset mounts the latest
+commit of its branch.
+
 There is no history or arrow-key editing. For both, run: rlwrap agentfs-shell
 A macOS terminal accepts at most 1024 bytes in a typed or pasted line; use
 rlwrap, pipe commands to agentfs-shell, or put them in a script file instead.
@@ -59,8 +72,10 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	flags.SetOutput(stderr)
 	statePath := flags.String("state", "agentfs-state.json", "workspace state `file`")
 	script := flags.String("c", "", "run `script` and exit with its status")
-	var mounts mountFlags
-	flags.Var(&mounts, "mount", "import host directory DIR as a Git repository at PATH (`PATH=DIR`, repeatable)")
+	var mounts []mountSpec
+	flags.Var(mountFlag{specs: &mounts}, "mount", "import host directory DIR as a Git repository at PATH (`PATH=DIR`, repeatable)")
+	flags.Var(mountFlag{specs: &mounts, github: true}, "github", "mount GitHub repository OWNER/REPO at PATH, at branch, tag or commit REF or the default branch (`PATH=OWNER/REPO[@REF]`, repeatable)")
+	allowWrites := flags.Bool("allow-writes", false, "allow git push and gh commands that change GitHub repositories")
 	maxImport := flags.Int64("max-import", defaultMaxImportBytes>>20, "import at most `MiB` of files at once")
 	if err := flags.Parse(args); err != nil {
 		return 2
@@ -73,7 +88,7 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		fmt.Fprintln(stderr, "agentfs-shell: --max-import must be between 1 and 1048576 MiB")
 		return 2
 	}
-	ws, err := openWorkspace(*statePath, mounts, *maxImport<<20, stderr)
+	ws, err := openWorkspace(ctx, *statePath, mounts, *maxImport<<20, *allowWrites, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "agentfs-shell: %v\n", err)
 		return 1
@@ -94,6 +109,8 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	return s.loop(ctx, stdin)
 }
 
+func shortCommit(id string) string { return id[:min(len(id), 12)] }
+
 func isSet(flags *flag.FlagSet, name string) bool {
 	set := false
 	flags.Visit(func(f *flag.Flag) { set = set || f.Name == name })
@@ -102,8 +119,18 @@ func isSet(flags *flag.FlagSet, name string) bool {
 
 func banner(ws *workspace) string {
 	var mounted []string
-	for _, p := range slices.Sorted(maps.Keys(ws.sources)) {
-		mounted = append(mounted, fmt.Sprintf("%s (from %s)", p, ws.sources[p]))
+	for _, p := range slices.Sorted(maps.Keys(ws.mounts)) {
+		m := ws.mounts[p]
+		if m.Provider != gitHubProviderName {
+			mounted = append(mounted, fmt.Sprintf("%s (from %s)", p, cmp.Or(ws.sources[p], "?")))
+			continue
+		}
+		access := "read-only"
+		if ws.allowWrites {
+			access = "writable"
+		}
+		ref := cmp.Or(m.Branch, m.DetachedAt, shortCommit(m.Commit))
+		mounted = append(mounted, fmt.Sprintf("%s -> github.com/%s@%s (%s)", p, m.Repository, ref, access))
 	}
 	what := "no repositories mounted"
 	if len(mounted) > 0 {
@@ -198,10 +225,15 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 				fmt.Fprintf(s.stdout, helpText, s.ws.statePath)
 				continue
 			case ":reset":
-				if err := s.ws.reset(s.stderr); err != nil {
+				err := s.cancellable(ctx, func(ctx context.Context) error { return s.ws.reset(ctx, s.stderr) })
+				switch {
+				case s.interrupted:
+					fmt.Fprintln(s.stderr, "\ninterrupted; the workspace is unchanged")
+					s.status = 130
+				case err != nil:
 					fmt.Fprintf(s.stderr, "agentfs-shell: %v\n", err)
 					s.status = 1
-				} else {
+				default:
 					fmt.Fprintln(s.stderr, "Started a fresh workspace.")
 					s.status = 0
 				}
@@ -243,8 +275,9 @@ func (s *session) prompt() string {
 	return fmt.Sprintf("agentfs:%s$ ", s.ws.cwd)
 }
 
-// execute runs one script. An interrupt cancels it.
-func (s *session) execute(ctx context.Context, script string) {
+// cancellable runs f with a context that an interrupt cancels, and records
+// whether it was interrupted.
+func (s *session) cancellable(ctx context.Context, f func(context.Context) error) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	finished := make(chan struct{})
@@ -256,8 +289,19 @@ func (s *session) execute(ctx context.Context, script string) {
 		case <-finished:
 		}
 	}()
-	status, exited, err := s.ws.run(runCtx, script, s.status, s.stdout, s.stderr)
+	err := f(runCtx)
 	s.interrupted = runCtx.Err() != nil && ctx.Err() == nil
+	return err
+}
+
+// execute runs one script. An interrupt cancels it.
+func (s *session) execute(ctx context.Context, script string) {
+	var status int
+	var exited bool
+	err := s.cancellable(ctx, func(ctx context.Context) (err error) {
+		status, exited, err = s.ws.run(ctx, script, s.status, s.stdout, s.stderr)
+		return err
+	})
 	switch {
 	case s.interrupted:
 		fmt.Fprintln(s.stderr, "\ninterrupted; the workspace is unchanged")

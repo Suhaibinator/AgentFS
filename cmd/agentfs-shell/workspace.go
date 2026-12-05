@@ -19,6 +19,7 @@ import (
 	agentfs "github.com/Suhaibinator/AgentFS"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/shell"
+	"github.com/Suhaibinator/AgentFS/shell/gh"
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
@@ -35,38 +36,59 @@ const (
 	remoteSuffix = ".remote.json"
 )
 
-// mountSpec is one --mount PATH=DIR flag.
-type mountSpec struct{ path, dir string }
+// mountSpec is one --mount PATH=DIR or --github PATH=OWNER/REPO[@REF] flag.
+// source is the absolute host directory, or github:OWNER/REPO[@REF].
+type mountSpec struct{ path, source string }
 
-// mountFlags collects repeated --mount flags.
-type mountFlags []mountSpec
+// mountFlag collects repeated --mount flags, or --github flags when github
+// is set, into one list.
+type mountFlag struct {
+	specs  *[]mountSpec
+	github bool
+}
 
-func (m *mountFlags) String() string {
-	parts := make([]string, len(*m))
-	for i, spec := range *m {
-		parts[i] = spec.path + "=" + spec.dir
+func (f mountFlag) String() string {
+	if f.specs == nil {
+		return ""
+	}
+	var parts []string
+	for _, spec := range *f.specs {
+		if repo, ok := strings.CutPrefix(spec.source, gitHubPrefix); ok && f.github {
+			parts = append(parts, spec.path+"="+repo)
+		} else if !ok && !f.github {
+			parts = append(parts, spec.path+"="+spec.source)
+		}
 	}
 	return strings.Join(parts, ",")
 }
 
-func (m *mountFlags) Set(value string) error {
-	p, dir, ok := strings.Cut(value, "=")
-	if !ok || p == "" || dir == "" {
-		return errors.New("want PATH=DIR")
+func (f mountFlag) Set(value string) error {
+	want := "want PATH=DIR"
+	if f.github {
+		want = "want PATH=OWNER/REPO[@REF]"
+	}
+	p, arg, ok := strings.Cut(value, "=")
+	if !ok || p == "" || arg == "" {
+		return errors.New(want)
 	}
 	if !path.IsAbs(p) || path.Clean(p) != p || p == "/" {
 		return fmt.Errorf("mount path %q must be a clean absolute path other than /", p)
 	}
-	for _, spec := range *m {
+	for _, spec := range *f.specs {
 		if spec.path == p {
 			return fmt.Errorf("%s is mounted twice", p)
 		}
 	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
+	source := gitHubPrefix + arg
+	var err error
+	if f.github {
+		if _, _, err := parseGitHubRepo(arg); err != nil {
+			return err
+		}
+	} else if source, err = filepath.Abs(arg); err != nil {
 		return err
 	}
-	*m = append(*m, mountSpec{path: p, dir: abs})
+	*f.specs = append(*f.specs, mountSpec{path: p, source: source})
 	return nil
 }
 
@@ -88,7 +110,8 @@ func (r *remote) Publish(ctx context.Context, repo, branch, parent string, chang
 // remoteFile is the saved form of the session's repositories.
 type remoteFile struct {
 	// Sources maps each mount path to the host directory it was imported
-	// from, for the banner and :reset.
+	// from, or to github:OWNER/REPO[@REF] for a GitHub repository, for the
+	// banner and :reset.
 	Sources      map[string]string `json:"sources"`
 	Repositories *scm.Memory       `json:"repositories"`
 }
@@ -98,32 +121,50 @@ type remoteFile struct {
 // The repositories are saved in a second file when an import or push changes
 // them, so the session no longer depends on the host directories.
 type workspace struct {
-	statePath string
-	stateDir  string            // the state file's directory, symlinks resolved
-	sources   map[string]string // mount path -> host directory
-	flags     []mountSpec       // this run's --mount flags, for :reset
-	maxImport int64
-	engine    *shell.Engine
-	remote    *remote
-	loaded    fileStamp // the remote file as last read or written
-	cwd       string    // working directory for the prompt
-	startOver string    // how to start over, for error messages
+	statePath   string
+	stateDir    string            // the state file's directory, symlinks resolved
+	sources     map[string]string // mount path -> host directory or GitHub source
+	flags       []mountSpec       // this run's --mount and --github flags, for :reset
+	maxImport   int64
+	allowWrites bool // allow git push and gh writes to GitHub
+	engine      *shell.Engine
+	remote      *remote
+	github      *gitHubRemote // nil until a GitHub mount needs it
+	notes       io.Writer     // where warnings go
+	loaded      fileStamp     // the remote file as last read or written
+	mounts      map[string]vfs.Mount
+	cwd         string // working directory for the prompt
+	startOver   string // how to start over, for error messages
 }
 
 func (w *workspace) remotePath() string { return w.statePath + remoteSuffix }
 
-func (w *workspace) providers() map[string]scm.Provider {
-	return map[string]scm.Provider{providerName: w.remote}
+// providers returns the providers for state's mounts, with r as the
+// in-memory provider, connecting to GitHub if state mounts a repository
+// from there.
+func (w *workspace) providers(ctx context.Context, r *remote, state *vfs.State) (map[string]scm.Provider, error) {
+	providers := map[string]scm.Provider{providerName: r}
+	if w.github == nil && len(gitHubRepos(state)) == 0 {
+		return providers, nil
+	}
+	g, err := w.gitHub(ctx)
+	if err != nil {
+		return nil, err
+	}
+	providers[gitHubProviderName] = g
+	return providers, nil
 }
 
 // openWorkspace checks that the state file can be written, then opens the
 // session it holds. Without a state file, it starts a fresh workspace on the
-// repositories of an existing remote file. --mount flags import directories
-// for paths that are not mounted yet; a flag for a path the session mounts
-// from another directory is ignored with a warning.
-func openWorkspace(statePath string, mounts []mountSpec, maxImport int64, notes io.Writer) (*workspace, error) {
-	w := &workspace{statePath: statePath, flags: mounts, maxImport: maxImport, engine: shell.New(), cwd: "/",
-		startOver: "Run :reset to start over"}
+// repositories of an existing remote file. --mount and --github flags mount
+// directories and repositories at paths that are not mounted yet; a flag for
+// a path the session mounts from another source is ignored with a warning.
+func openWorkspace(ctx context.Context, statePath string, mounts []mountSpec, maxImport int64, allowWrites bool, notes io.Writer) (*workspace, error) {
+	engine := shell.New()
+	gh.Register(engine, gh.Config{ReadOnly: !allowWrites})
+	w := &workspace{statePath: statePath, flags: mounts, maxImport: maxImport, allowWrites: allowWrites, engine: engine,
+		notes: notes, cwd: "/", startOver: "Run :reset to start over"}
 	if err := checkWritable(statePath); err != nil {
 		return nil, err
 	}
@@ -143,10 +184,17 @@ func openWorkspace(statePath string, mounts []mountSpec, maxImport int64, notes 
 	}
 	created := state == nil
 	if created {
-		// Keep the repositories, including pushes, and mount each branch tip.
+		// Keep the repositories, including pushes, and mount each branch
+		// tip. A GitHub repository is mounted again from its source.
 		state = freshState()
 		for _, p := range slices.Sorted(maps.Keys(w.sources)) {
-			tip, err := w.remote.Resolve(context.Background(), p, mountBranch)
+			if source := w.sources[p]; strings.HasPrefix(source, gitHubPrefix) {
+				if err := w.mountGitHub(ctx, state, p, source); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			tip, err := w.remote.Resolve(ctx, p, mountBranch)
 			if err != nil {
 				return nil, fmt.Errorf("%s has no branch %s for %s: %w", w.remotePath(), mountBranch, p, err)
 			}
@@ -158,23 +206,36 @@ func openWorkspace(statePath string, mounts []mountSpec, maxImport int64, notes 
 	budget := w.maxImport
 	for _, m := range mounts {
 		if _, ok := state.Mounts[m.path]; ok {
-			if source := w.sources[m.path]; source != m.dir {
-				fmt.Fprintf(notes, "agentfs-shell: ignoring --mount %s=%s: the session mounts %s from %s. Run :reset to import the new directory\n", m.path, m.dir, m.path, source)
+			if source := w.sources[m.path]; source != m.source {
+				flag, todo := "mount", "import the new directory"
+				if repo, ok := strings.CutPrefix(m.source, gitHubPrefix); ok {
+					flag, todo = "github", "mount the new repository"
+					m.source = repo
+				}
+				fmt.Fprintf(notes, "agentfs-shell: ignoring --%s %s=%s: the session mounts %s from %s. Run :reset to %s\n",
+					flag, m.path, m.source, m.path, describeSource(source), todo)
 			}
 			continue
 		}
-		if err := w.mount(w.remote, state, m.path, m.dir, &budget); err != nil {
+		if err := w.mount(ctx, w.remote, state, m.path, m.source, &budget); err != nil {
 			return nil, err
 		}
-		w.sources[m.path] = m.dir
+		w.sources[m.path] = m.source
 	}
 	if err := w.checkMounts(state, "Remove "+statePath+" to start a fresh workspace on the saved repositories"); err != nil {
 		return nil, err
 	}
-	if _, err := vfs.Open(state, w.providers()); err != nil {
+	providers, err := w.providers(ctx, w.remote, state)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := vfs.Open(state, providers); err != nil {
 		return nil, fmt.Errorf("%s: %w", statePath, err)
 	}
-	w.cwd = state.Cwd
+	if repos := gitHubRepos(state); allowWrites && len(repos) > 0 {
+		fmt.Fprintf(notes, "agentfs-shell: --allow-writes: git push and gh commands can change %s on GitHub\n", strings.Join(repos, ", "))
+	}
+	w.cwd, w.mounts = state.Cwd, state.Mounts
 	if created || w.remote.changed {
 		return w, w.save(state)
 	}
@@ -213,10 +274,14 @@ func (w *workspace) reloadRemote() error {
 	return nil
 }
 
-// checkMounts fails unless the remote file holds every mounted commit.
+// checkMounts fails unless the remote file holds every commit mounted from
+// it. GitHub mounts read their commits from GitHub.
 func (w *workspace) checkMounts(state *vfs.State, startOver string) error {
 	for _, root := range slices.Sorted(maps.Keys(state.Mounts)) {
 		m := state.Mounts[root]
+		if m.Provider == gitHubProviderName {
+			continue
+		}
 		if m.Provider == providerName {
 			if _, err := w.remote.Resolve(context.Background(), m.Repository, m.Commit); err == nil {
 				continue
@@ -227,13 +292,13 @@ func (w *workspace) checkMounts(state *vfs.State, startOver string) error {
 	return nil
 }
 
-// reset starts a fresh workspace by importing this run's --mount
-// directories, or without flags, the directories the session came from.
-// It names each directory before importing it.
-func (w *workspace) reset(notes io.Writer) error {
+// reset starts a fresh workspace from this run's --mount and --github
+// flags, or without flags, from the sources the session came from. It names
+// each source before mounting it.
+func (w *workspace) reset(ctx context.Context, notes io.Writer) error {
 	sources := make(map[string]string)
 	for _, m := range w.flags {
-		sources[m.path] = m.dir
+		sources[m.path] = m.source
 	}
 	if len(sources) == 0 {
 		if err := w.reloadRemote(); err != nil {
@@ -242,15 +307,19 @@ func (w *workspace) reset(notes io.Writer) error {
 		maps.Copy(sources, w.sources)
 	}
 	for _, p := range slices.Sorted(maps.Keys(sources)) {
-		fmt.Fprintf(notes, "importing %s from %s\n", p, sources[p])
+		verb := "importing"
+		if strings.HasPrefix(sources[p], gitHubPrefix) {
+			verb = "mounting"
+		}
+		fmt.Fprintf(notes, "%s %s from %s\n", verb, p, describeSource(sources[p]))
 	}
-	return w.create(sources)
+	return w.create(ctx, sources)
 }
 
-// create imports sources into a fresh session and saves it. It changes
-// nothing unless the import and the new workspace succeed, and it never
-// replaces a file that is not a state or remote file.
-func (w *workspace) create(sources map[string]string) error {
+// create mounts sources in a fresh session and saves it. It changes nothing
+// unless the mounts and the new workspace succeed, and it never replaces a
+// file that is not a state or remote file.
+func (w *workspace) create(ctx context.Context, sources map[string]string) error {
 	if _, err := readState(w.statePath); err != nil {
 		return err
 	}
@@ -261,11 +330,15 @@ func (w *workspace) create(sources map[string]string) error {
 	state := freshState()
 	budget := w.maxImport
 	for _, p := range slices.Sorted(maps.Keys(sources)) {
-		if err := w.mount(fresh, state, p, sources[p], &budget); err != nil {
+		if err := w.mount(ctx, fresh, state, p, sources[p], &budget); err != nil {
 			return err
 		}
 	}
-	if _, err := vfs.Open(state, map[string]scm.Provider{providerName: fresh}); err != nil {
+	providers, err := w.providers(ctx, fresh, state)
+	if err != nil {
+		return err
+	}
+	if _, err := vfs.Open(state, providers); err != nil {
 		return err
 	}
 	previousRemote, previousSources := w.remote, w.sources
@@ -274,16 +347,22 @@ func (w *workspace) create(sources map[string]string) error {
 		w.remote, w.sources = previousRemote, previousSources
 		return err
 	}
-	w.cwd = state.Cwd
+	w.cwd, w.mounts = state.Cwd, state.Mounts
 	return nil
 }
 
 // errTooLarge reports that an import would exceed the --max-import limit.
 var errTooLarge = errors.New("import too large")
 
-// mount imports dir into r as a new repository and mounts it at p in state.
-func (w *workspace) mount(r *remote, state *vfs.State, p, dir string, budget *int64) error {
-	files, size, err := readTree(dir, *budget, w.ownFile)
+// mount mounts source at p in state: a GitHub repository, or a host
+// directory imported into r as a new repository.
+func (w *workspace) mount(ctx context.Context, r *remote, state *vfs.State, p, source string, budget *int64) error {
+	// The remote file records the source.
+	r.changed = true
+	if strings.HasPrefix(source, gitHubPrefix) {
+		return w.mountGitHub(ctx, state, p, source)
+	}
+	files, size, err := readTree(source, *budget, w.ownFile)
 	if errors.Is(err, errTooLarge) {
 		return fmt.Errorf("mount %s: the imported directories hold more than the %d MiB limit; mount a smaller directory or raise --max-import", p, w.maxImport>>20)
 	}
@@ -295,7 +374,6 @@ func (w *workspace) mount(r *remote, state *vfs.State, p, dir string, budget *in
 	if err != nil {
 		return fmt.Errorf("mount %s: %w", p, err)
 	}
-	r.changed = true
 	state.Mounts[p] = vfs.Mount{Provider: providerName, Repository: p, Commit: id, Branch: mountBranch}
 	return nil
 }
@@ -483,9 +561,13 @@ func (w *workspace) run(ctx context.Context, script string, status int, stdout, 
 	if err == nil {
 		err = w.checkMounts(state, w.startOver)
 	}
+	var providers map[string]scm.Provider
+	if err == nil {
+		providers, err = w.providers(ctx, w.remote, state)
+	}
 	var fsys *vfs.FS
 	if err == nil {
-		fsys, err = vfs.Open(state, w.providers())
+		fsys, err = vfs.Open(state, providers)
 	}
 	if err != nil {
 		w.cwd = "?"
@@ -513,7 +595,7 @@ func (w *workspace) run(ctx context.Context, script string, status int, stdout, 
 	} else if err != nil {
 		return 1, false, err
 	}
-	w.cwd = state.Cwd
+	w.cwd, w.mounts = state.Cwd, state.Mounts
 	return status, exited, nil
 }
 

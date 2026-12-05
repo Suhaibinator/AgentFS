@@ -120,14 +120,14 @@ func TestStateFileChecks(t *testing.T) {
 	// :reset refuses to replace a file that stopped being a state file.
 	state := filepath.Join(dir, "state.json")
 	want(t, shellRun(t, "", "--state", state, "-c", "true"), "", 0)
-	ws, err := openWorkspace(state, nil, defaultMaxImportBytes, os.Stderr)
+	ws, err := openWorkspace(context.Background(), state, nil, defaultMaxImportBytes, false, os.Stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(state, []byte("not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := ws.reset(io.Discard); err == nil || !strings.Contains(err.Error(), state+" is not an AgentFS state file") {
+	if err := ws.reset(context.Background(), io.Discard); err == nil || !strings.Contains(err.Error(), state+" is not an AgentFS state file") {
 		t.Fatalf("reset over a foreign file: %v", err)
 	}
 	if _, _, err := ws.run(context.Background(), "true", 0, os.Stdout, os.Stderr); err == nil || ws.cwd != "?" {
@@ -163,7 +163,7 @@ func TestStateFileChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	want(t, shellRun(t, "", "--state", state, "-c", "true"), "", 0)
-	ws, err = openWorkspace(state, nil, defaultMaxImportBytes, os.Stderr)
+	ws, err = openWorkspace(context.Background(), state, nil, defaultMaxImportBytes, false, os.Stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestInteractivePrompt(t *testing.T) {
 }
 
 func TestInterruptDiscardsChangesAndTypeahead(t *testing.T) {
-	ws, err := openWorkspace(statePath(t), nil, defaultMaxImportBytes, os.Stderr)
+	ws, err := openWorkspace(context.Background(), statePath(t), nil, defaultMaxImportBytes, false, os.Stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +464,7 @@ func TestPromptsOnTerminalStdout(t *testing.T) {
 
 	// With prompts on stdout, as for a terminal, the banner and
 	// diagnostics stay on stderr.
-	ws, err := openWorkspace(statePath(t), nil, defaultMaxImportBytes, &stderr)
+	ws, err := openWorkspace(context.Background(), statePath(t), nil, defaultMaxImportBytes, false, &stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,11 +515,11 @@ func TestSessionsShareRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := openWorkspace(state, nil, defaultMaxImportBytes, io.Discard)
+	a, err := openWorkspace(context.Background(), state, nil, defaultMaxImportBytes, false, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := openWorkspace(state, nil, defaultMaxImportBytes, io.Discard)
+	b, err := openWorkspace(context.Background(), state, nil, defaultMaxImportBytes, false, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
