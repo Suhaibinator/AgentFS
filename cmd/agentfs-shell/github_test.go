@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/Suhaibinator/AgentFS/internal/fakegithub"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/github"
+	"github.com/Suhaibinator/AgentFS/scm/snapshot"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -108,6 +110,29 @@ func TestGitHubMount(t *testing.T) {
 	realMain(context.Background(), []string{"--state", state, "--mount", "/local=" + dir}, strings.NewReader(""), &stdout, &stderr, true)
 	if want := "AgentFS shell: mounted /hello -> github.com/octo/hello@trunk (read-only), /local (from " + dir + "); state in "; !strings.HasPrefix(stderr.String(), want) {
 		t.Fatalf("banner %q, want prefix %q", stderr.String(), want)
+	}
+}
+
+// A recursive search that cannot use the repository's archive still works,
+// and says why it is slow.
+func TestGitHubArchiveRejectionIsReported(t *testing.T) {
+	f := useFakeGitHub(t)
+	connect := connectGitHub
+	connectGitHub = func(token string) (*gitHubConn, error) {
+		conn, err := connect(token)
+		if err == nil {
+			conn.fetchArchive = func(context.Context, string, string) (snapshot.Archive, error) {
+				return snapshot.Archive{}, errors.New("archive server unavailable")
+			}
+		}
+		return conn, err
+	}
+	got := shellRun(t, "", "--state", statePath(t), "--github", "/hello="+helloRepo, "-c", "grep -rn 'func main' /hello; cat /hello/README.md")
+	want(t, got, "/hello/cmd/hello/main.go:3:func main() {}\n# hello\n", 0)
+	note := "agentfs-shell: searching github.com/octo/hello at " + f.tip(t, "trunk")[:12] +
+		" one file at a time, which is slow, because its archive could not be used: fetching the archive: archive server unavailable\n"
+	if got.stderr != note {
+		t.Fatalf("stderr %q, want %q", got.stderr, note)
 	}
 }
 
