@@ -4,6 +4,7 @@ package conformance
 
 import (
 	"runtime"
+	"strconv"
 	"testing"
 )
 
@@ -20,6 +21,28 @@ func TestAdversarialRipgrepGitignoreOutsideRepository(t *testing.T) {
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{script: script, reference: script, files: files, exactStatus: true, scratchOnly: true})
+		})
+	}
+}
+
+// ripgrep 15 skips any number of UTF-8 byte order marks at the start of an
+// ignore file, but not one at the start of a later line. ripgrep 14 keeps
+// them in the first pattern; AgentFS follows the current release.
+func TestAdversarialRipgrepIgnoreByteOrderMark(t *testing.T) {
+	if referenceRGMajor(t) < 15 {
+		t.Skip("reference ripgrep predates skipping a byte order mark in ignore files")
+	}
+	for _, c := range []struct {
+		script string
+		files  []extraFile
+	}{
+		{`rg -l alpha | sort`, []extraFile{{name: ".ignore", data: "\ufeff/a.txt\n"}}},
+		{`rg -l alpha | sort`, []extraFile{{name: ".rgignore", data: "\ufeff\ufeff/a.txt\n"}}},
+		{`rg -l alpha | sort`, []extraFile{{name: ".ignore", data: "x\n\ufeff/a.txt\n"}}},
+		{`mkdir .git && rg -l alpha | sort`, []extraFile{{name: ".gitignore", data: "\ufeff\ufeff/a.txt\n"}}},
+	} {
+		t.Run(c.script+" "+c.files[0].name+" "+strconv.Quote(c.files[0].data), func(t *testing.T) {
+			runOracle(t, oracleCase{script: c.script, files: c.files, exactStatus: true, scratchOnly: true})
 		})
 	}
 }
