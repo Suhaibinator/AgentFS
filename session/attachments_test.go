@@ -11,7 +11,7 @@ func TestPrivateAttachmentsRoundTrip(t *testing.T) {
 	scope := Scope{OwnerID: 7, SessionID: 11}
 	data := []byte(`{"version":1}`)
 	for kind, want := range map[string]struct{ filename, contentType string }{
-		StateKind:  {"state.pb.gz", "application/gzip"},
+		StateKind:  {"state.pb.zst", "application/zstd"},
 		OutputKind: {"output.json", "application/json"},
 	} {
 		t.Run(kind, func(t *testing.T) {
@@ -154,7 +154,7 @@ func privateAttachmentFixture() (Scope, []byte, PrivateAttachmentMetadata) {
 		OwnerUserID:   scope.OwnerID,
 		ObjectType:    StateKind,
 		EntityID:      attachmentEntity(scope, digest),
-		Filename:      "state.pb.gz",
+		Filename:      "state.pb.zst",
 		ContentType:   StateContentType,
 		ContentSHA256: digest,
 		SizeBytes:     uint64(len(data)),

@@ -76,7 +76,7 @@ func (s *Service) validate() error {
 	// Output attachments contain base64 data and at most one stream bit
 	// per byte. Allow space for the JSON bookkeeping when reading them.
 	if s.outputLimit() < MinMaxOutputBytes || s.captureLimit() < 1 ||
-		s.captureLimit() > (math.MaxInt-1024)/2 || s.stateLimit() < 1 {
+		s.captureLimit() > (math.MaxInt-1024)/2 || s.stateLimit() < 1 || s.stateLimit() > vfs.MaxStateLimit {
 		return errors.New("invalid AgentFS byte limits")
 	}
 	return nil

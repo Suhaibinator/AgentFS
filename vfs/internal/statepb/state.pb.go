@@ -1,5 +1,5 @@
-// Session state of an AgentFS workspace. A state attachment holds the gzip
-// compression of the deterministic protobuf encoding of one State message.
+// Session state of an AgentFS workspace. A state attachment holds one
+// Zstandard frame of the deterministic protobuf encoding of a State message.
 // Package vfs converts between this message and vfs.State, the in-memory
 // form, and validates every decoded state.
 //

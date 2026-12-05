@@ -1,16 +1,14 @@
 package vfs
 
 import (
-	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"sync"
 
+	"github.com/klauspost/compress/zstd"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -21,21 +19,45 @@ import (
 // ErrStateTooLarge reports a snapshot over the state byte limit.
 var ErrStateTooLarge = errors.New("workspace snapshot exceeds state byte limit")
 
-var errSnapshotLimit = errors.New("invalid workspace snapshot byte limit")
+// MaxStateLimit is the largest byte limit EncodeState and DecodeState accept.
+const MaxStateLimit = 1 << 30
 
-// gzipWriters reuses compressors, which allocate about a megabyte each.
-var gzipWriters = sync.Pool{New: func() any {
-	z, _ := gzip.NewWriterLevel(nil, gzip.BestSpeed)
-	return z
-}}
+var errSnapshotLimit = fmt.Errorf("workspace snapshot byte limit must be from 1 to %d", MaxStateLimit)
+
+// The encoder and decoder are safe for concurrent EncodeAll and DecodeAll
+// calls. Each keeps one set of buffers per concurrent call.
+var (
+	zstdEncoder = sync.OnceValue(func() *zstd.Encoder {
+		e, err := zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderCRC(true),
+			// A single-segment frame always records its content size.
+			zstd.WithSingleSegment(true))
+		if err != nil {
+			panic(err)
+		}
+		return e
+	})
+	zstdDecoder = sync.OnceValue(func() *zstd.Decoder {
+		d, err := zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(0),
+			zstd.WithDecoderMaxMemory(MaxStateLimit),
+			zstd.WithDecoderMaxWindow(MaxStateLimit),
+			zstd.WithDecodeAllCapLimit(true))
+		if err != nil {
+			panic(err)
+		}
+		return d
+	})
+)
 
 // EncodeState validates s and returns its snapshot: the deterministic
 // encoding of s as an agentfs.state.v1 State message (vfs/internal/statepb),
-// compressed as a single gzip member at gzip.BestSpeed with an empty header.
-// Equal states have identical snapshots. It returns ErrStateTooLarge if the
-// message or the snapshot exceeds maxBytes.
+// compressed as a single Zstandard frame at the fastest level with its
+// content size and checksum. Equal states have identical snapshots. It
+// returns ErrStateTooLarge if the message or the snapshot exceeds maxBytes.
 func EncodeState(s *State, maxBytes int) ([]byte, error) {
-	if maxBytes < 1 {
+	if maxBytes < 1 || maxBytes > MaxStateLimit {
 		return nil, errSnapshotLimit
 	}
 	if err := s.Validate(); err != nil {
@@ -48,21 +70,11 @@ func EncodeState(s *State, maxBytes int) ([]byte, error) {
 	if len(encoded) > maxBytes {
 		return nil, ErrStateTooLarge
 	}
-	var out bytes.Buffer
-	out.Grow(len(encoded)/4 + 64)
-	z := gzipWriters.Get().(*gzip.Writer)
-	defer gzipWriters.Put(z)
-	z.Reset(&out)
-	if _, err := z.Write(encoded); err != nil {
-		return nil, err
-	}
-	if err := z.Close(); err != nil {
-		return nil, err
-	}
-	if out.Len() > maxBytes {
+	snapshot := zstdEncoder().EncodeAll(encoded, make([]byte, 0, len(encoded)/4+64))
+	if len(snapshot) > maxBytes {
 		return nil, ErrStateTooLarge
 	}
-	return out.Bytes(), nil
+	return snapshot, nil
 }
 
 // StateDigest returns the SHA-256 digest of the message that EncodeState
@@ -92,16 +104,17 @@ func marshalState(s *State) ([]byte, error) {
 // DecodeState returns the validated state in a snapshot written by
 // EncodeState. It returns ErrStateTooLarge if the snapshot or its
 // decompressed message exceeds maxBytes, and stops decompressing at that
-// limit. It rejects any other input: data after the gzip member, fields that
-// the schema does not define, and states that fail Validate.
+// limit. It rejects any other input: anything but one checksummed frame with
+// its content size and no dictionary, fields that the schema does not
+// define, and states that fail Validate.
 func DecodeState(snapshot []byte, maxBytes int) (*State, error) {
-	if maxBytes < 1 {
+	if maxBytes < 1 || maxBytes > MaxStateLimit {
 		return nil, errSnapshotLimit
 	}
 	if len(snapshot) > maxBytes {
 		return nil, ErrStateTooLarge
 	}
-	encoded, err := gunzipSnapshot(snapshot, maxBytes)
+	encoded, err := decompressSnapshot(snapshot, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -122,36 +135,75 @@ func DecodeState(snapshot []byte, maxBytes int) (*State, error) {
 	return s, nil
 }
 
-// gunzipSnapshot decompresses exactly one gzip member, reading at most one
-// byte more than maxBytes from it.
-func gunzipSnapshot(snapshot []byte, maxBytes int) ([]byte, error) {
-	source := bytes.NewReader(snapshot)
-	z, err := gzip.NewReader(source)
-	if errors.Is(err, io.EOF) {
-		return nil, errors.New("decode workspace snapshot: empty snapshot")
+// decompressSnapshot decompresses exactly one frame. Its header must declare
+// a content size within maxBytes, which sizes the only output buffer.
+func decompressSnapshot(snapshot []byte, maxBytes int) ([]byte, error) {
+	var header zstd.Header
+	if err := header.Decode(snapshot); err != nil {
+		return nil, fmt.Errorf("decode workspace snapshot: %w", err)
 	}
+	switch {
+	case header.Skippable:
+		return nil, errors.New("decode workspace snapshot: skippable frame")
+	case header.DictionaryID != 0:
+		return nil, errors.New("decode workspace snapshot: frame uses a dictionary")
+	case !header.HasFCS:
+		return nil, errors.New("decode workspace snapshot: frame has no content size")
+	case !header.HasCheckSum:
+		return nil, errors.New("decode workspace snapshot: frame has no checksum")
+	case header.FrameContentSize > uint64(maxBytes) || header.WindowSize > uint64(maxBytes):
+		return nil, ErrStateTooLarge
+	}
+	if size, err := frameSize(snapshot, header); err != nil {
+		return nil, fmt.Errorf("decode workspace snapshot: %w", err)
+	} else if size != len(snapshot) {
+		return nil, errors.New("decode workspace snapshot: data after the frame")
+	}
+	// The decoder stops at the buffer's capacity, so a frame that holds more
+	// than its declared size fails without allocating more.
+	out, err := zstdDecoder().DecodeAll(snapshot, make([]byte, 0, header.FrameContentSize))
 	if err != nil {
 		return nil, fmt.Errorf("decode workspace snapshot: %w", err)
 	}
-	z.Multistream(false)
-	// The gzip trailer records the decompressed size modulo 2^32. Trust it
-	// only to size the buffer, never beyond the limit.
-	size := uint64(binary.LittleEndian.Uint32(snapshot[len(snapshot)-4:]))
-	size = min(size, uint64(maxBytes))
-	var out bytes.Buffer
-	out.Grow(int(size) + bytes.MinRead)
-	if _, err := out.ReadFrom(io.LimitReader(z, int64(maxBytes)+1)); err != nil {
-		return nil, fmt.Errorf("decode workspace snapshot: %w", err)
+	if uint64(len(out)) != header.FrameContentSize {
+		return nil, errors.New("decode workspace snapshot: content size mismatch")
 	}
-	if out.Len() > maxBytes {
-		return nil, ErrStateTooLarge
+	return out, nil
+}
+
+// frameSize returns the length of the frame at the start of data by walking
+// its block headers (RFC 8878, section 3.1.1.2).
+func frameSize(data []byte, header zstd.Header) (int, error) {
+	n := header.HeaderSize
+	for {
+		if len(data)-n < 3 {
+			return 0, io.ErrUnexpectedEOF
+		}
+		block := uint32(data[n]) | uint32(data[n+1])<<8 | uint32(data[n+2])<<16
+		n += 3
+		size := int(block >> 3)
+		switch block >> 1 & 3 {
+		case 0, 2: // raw, compressed
+		case 1: // run of one repeated byte
+			size = 1
+		default:
+			return 0, errors.New("reserved block type")
+		}
+		if len(data)-n < size {
+			return 0, io.ErrUnexpectedEOF
+		}
+		n += size
+		if block&1 != 0 {
+			break
+		}
 	}
-	// gzip.Reader reads a bytes.Reader byte by byte, so the member ends
-	// exactly where the source position is now.
-	if source.Len() != 0 {
-		return nil, errors.New("decode workspace snapshot: data after the gzip member")
+	if header.HasCheckSum {
+		n += 4
 	}
-	return out.Bytes(), nil
+	if n > len(data) {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return n, nil
 }
 
 // rejectUnknownFields fails if m or a message within it holds fields the

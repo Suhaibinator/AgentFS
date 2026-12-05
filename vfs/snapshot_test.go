@@ -5,18 +5,22 @@ import (
 	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -127,7 +131,7 @@ func TestSnapshotIsDeterministic(t *testing.T) {
 		t.Fatalf("equal states encoded differently: %v", err)
 	}
 	// The digest identifies the message inside the snapshot.
-	message, err := gunzipSnapshot(first, testLimit)
+	message, err := decompressSnapshot(first, testLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,14 +144,46 @@ func TestSnapshotIsDeterministic(t *testing.T) {
 	if other, err := StateDigest(changed); err != nil || other == digest {
 		t.Fatalf("a changed state kept its digest: %v", err)
 	}
-	// The gzip header records no name, comment or time.
-	z, err := gzip.NewReader(bytes.NewReader(first))
+	// One frame with its content size and checksum, and no dictionary.
+	var header zstd.Header
+	if err := header.Decode(first); err != nil {
+		t.Fatal(err)
+	}
+	if header.Skippable || !header.HasFCS || header.FrameContentSize != uint64(len(message)) ||
+		!header.HasCheckSum || header.DictionaryID != 0 {
+		t.Fatalf("frame header = %+v", header)
+	}
+	if size, err := frameSize(first, header); err != nil || size != len(first) {
+		t.Fatalf("frame is %d of %d bytes: %v", size, len(first), err)
+	}
+	// Another encoder with the same options writes the same frame.
+	if other := zstdBytes(t, message); !bytes.Equal(other, first) {
+		t.Fatal("a new encoder wrote a different frame")
+	}
+}
+
+func TestSnapshotsEncodeAndDecodeConcurrently(t *testing.T) {
+	want, err := EncodeState(richState(), testLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if z.Header.Name != "" || z.Header.Comment != "" || !z.Header.ModTime.IsZero() || z.Header.Extra != nil {
-		t.Fatalf("gzip header = %+v", z.Header)
+	var wg sync.WaitGroup
+	for range 4 * runtime.GOMAXPROCS(0) {
+		wg.Go(func() {
+			for range 20 {
+				got, err := EncodeState(richState(), testLimit)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Errorf("concurrent encode differs: %v", err)
+					return
+				}
+				if _, err := DecodeState(got, testLimit); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
 	}
+	wg.Wait()
 }
 
 // encodeMessage compresses a hand-built message as EncodeState would.
@@ -157,9 +193,22 @@ func encodeMessage(t *testing.T, m *statepb.State) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return gzipBytes(t, data)
+	return zstdBytes(t, data)
 }
 
+// zstdBytes compresses data with EncodeState's options and any others.
+func zstdBytes(t testing.TB, data []byte, options ...zstd.EOption) []byte {
+	t.Helper()
+	options = append([]zstd.EOption{zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderCRC(true), zstd.WithSingleSegment(true)}, options...)
+	e, err := zstd.NewWriter(nil, options...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	return e.EncodeAll(data, nil)
+}
+
+// gzipBytes compresses data as gzip at BestSpeed, for comparison.
 func gzipBytes(t testing.TB, data []byte) []byte {
 	t.Helper()
 	var out bytes.Buffer
@@ -199,20 +248,46 @@ func TestDecodeRejectsInvalidSnapshots(t *testing.T) {
 		data[i] ^= 0x40
 		return data
 	}
+	var header zstd.Header
+	if err := header.Decode(valid); err != nil {
+		t.Fatal(err)
+	}
+	skippable := []byte{0x50, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 'h', 'i'}
+	reserved := bytes.Clone(valid)
+	reserved[header.HeaderSize] |= 3 << 1
+	message := must(proto.MarshalOptions{Deterministic: true}.Marshal(validMessage(t)))
+	// The same frame with a 1 MiB window and no content size: the frame
+	// header descriptor sets only the checksum flag.
+	noSize := append([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x04, 10 << 3}, valid[header.HeaderSize:]...)
+	plain, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	if decoded, err := plain.DecodeAll(noSize, nil); err != nil || !bytes.Equal(decoded, message) {
+		t.Fatalf("frame without a content size does not decode: %v", err)
+	}
 	cases := map[string][]byte{
-		"empty":              nil,
-		"JSON":               []byte(`{"cwd":"/"}`),
-		"header only":        valid[:10],
-		"truncated trailer":  valid[:len(valid)-1],
-		"truncated data":     valid[:len(valid)/2],
-		"corrupt data":       flip(len(valid) / 2),
-		"corrupt checksum":   flip(len(valid) - 6),
-		"corrupt size":       flip(len(valid) - 2),
-		"trailing garbage":   append(bytes.Clone(valid), 'x'),
-		"trailing zeros":     append(bytes.Clone(valid), make([]byte, 16)...),
-		"two members":        append(bytes.Clone(valid), valid...),
-		"not a message":      gzipBytes(t, []byte{0xff, 0xff, 0xff}),
-		"compressed nothing": gzipBytes(t, nil),
+		"empty":                 nil,
+		"JSON":                  []byte(`{"cwd":"/"}`),
+		"gzip":                  gzipBytes(t, message),
+		"header only":           valid[:header.HeaderSize],
+		"truncated checksum":    valid[:len(valid)-1],
+		"truncated data":        valid[:len(valid)/2],
+		"corrupt data":          flip(len(valid) / 2),
+		"corrupt checksum":      flip(len(valid) - 1),
+		"reserved block type":   reserved,
+		"trailing garbage":      append(bytes.Clone(valid), 'x'),
+		"trailing zeros":        append(bytes.Clone(valid), make([]byte, 16)...),
+		"two frames":            append(bytes.Clone(valid), valid...),
+		"skippable frame first": append(bytes.Clone(skippable), valid...),
+		"skippable frame after": append(bytes.Clone(valid), skippable...),
+		"skippable frame only":  skippable,
+		"no content size":       noSize,
+		"no checksum":           zstdBytes(t, message, zstd.WithEncoderCRC(false)),
+		"dictionary":            zstdBytes(t, message, zstd.WithEncoderDictRaw(7, []byte("dictionary content"))),
+		"not a message":         zstdBytes(t, []byte{0xff, 0xff, 0xff}),
+		"empty frame":           zstdBytes(t, nil, zstd.WithZeroFrames(true)),
 	}
 	mutations := map[string]func(*statepb.State){
 		"unknown field": func(m *statepb.State) { m.ProtoReflect().SetUnknown(unknownField()) },
@@ -308,24 +383,35 @@ func must[T any](v T, err error) T {
 	return v
 }
 
-func TestDecodeStopsAGzipBombAtTheLimit(t *testing.T) {
-	bomb := gzipBytes(t, make([]byte, 64<<20))
-	// The trailer claims the true size, and then one that understates it.
+func TestDecodeStopsABombAtTheLimit(t *testing.T) {
+	// 64 MiB of zeros in a frame with a 128 KiB window. Its header declares
+	// the true content size, and then one within the limit.
+	bomb := zstdBytes(t, make([]byte, 64<<20), zstd.WithWindowSize(128<<10), zstd.WithSingleSegment(false))
+	var header zstd.Header
+	if err := header.Decode(bomb); err != nil || header.SingleSegment || header.FrameContentSize != 64<<20 {
+		t.Fatalf("bomb header = %+v, %v", header, err)
+	}
+	// After the magic number, the descriptor and the window byte comes the
+	// four-byte content size.
 	understated := bytes.Clone(bomb)
-	copy(understated[len(understated)-4:], []byte{1, 0, 0, 0})
+	binary.LittleEndian.PutUint32(understated[6:], testLimit/2)
+	if err := header.Decode(understated); err != nil || header.FrameContentSize != testLimit/2 {
+		t.Fatalf("understated header = %+v, %v", header, err)
+	}
 	for name, data := range map[string][]byte{"true size": bomb, "understated size": understated} {
 		t.Run(name, func(t *testing.T) {
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			_, err := DecodeState(data, testLimit)
 			runtime.ReadMemStats(&after)
-			if !errors.Is(err, ErrStateTooLarge) {
-				t.Fatalf("bomb decoded with %v", err)
+			if err == nil {
+				t.Fatal("bomb decoded")
 			}
-			// The output buffer grows to the limit, from the start when the
-			// trailer is right and by doubling when it understates the size.
-			// Without the limit, decoding would allocate the bomb's 64 MiB.
-			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 8*testLimit {
+			t.Log(err)
+			// The output buffer holds at most the declared size, which is
+			// within the limit, plus the window. Without these bounds,
+			// decoding would allocate the bomb's 64 MiB.
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 2*testLimit {
 				t.Fatalf("decoding a bomb allocated %d bytes for a %d byte limit", allocated, testLimit)
 			}
 		})
@@ -372,8 +458,8 @@ func BenchmarkStateSnapshot(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	b.Logf("%d files, %d blob bytes; protobuf %d, snapshot %d, JSON %d, JSON with gzip %d bytes",
-		len(s.Blobs), blobBytes(s), len(encoded), len(snapshot), len(asJSON), len(gzipBytes(b, asJSON)))
+	b.Logf("%d files, %d blob bytes; protobuf %d, snapshot %d, protobuf with gzip %d, JSON %d, JSON with gzip %d bytes",
+		len(s.Blobs), blobBytes(s), len(encoded), len(snapshot), len(gzipBytes(b, encoded)), len(asJSON), len(gzipBytes(b, asJSON)))
 	b.Run("Encode", func(b *testing.B) {
 		b.SetBytes(int64(len(encoded)))
 		for b.Loop() {
@@ -398,7 +484,8 @@ func BenchmarkStateSnapshot(b *testing.B) {
 			}
 		}
 	})
-	// The parts of Encode and Decode: the message alone, and gzip alone.
+	// The parts of Encode and Decode: the message alone and the compression
+	// alone, with gzip at BestSpeed for comparison.
 	b.Run("Marshal", func(b *testing.B) {
 		b.SetBytes(int64(len(encoded)))
 		for b.Loop() {
@@ -419,6 +506,21 @@ func BenchmarkStateSnapshot(b *testing.B) {
 			}
 		}
 	})
+	b.Run("Compress", func(b *testing.B) {
+		b.SetBytes(int64(len(encoded)))
+		for b.Loop() {
+			zstdEncoder().EncodeAll(encoded, nil)
+		}
+	})
+	b.Run("Decompress", func(b *testing.B) {
+		b.SetBytes(int64(len(encoded)))
+		for b.Loop() {
+			if _, err := decompressSnapshot(snapshot, limit); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	gzipped := gzipBytes(b, encoded)
 	b.Run("Gzip", func(b *testing.B) {
 		b.SetBytes(int64(len(encoded)))
 		for b.Loop() {
@@ -428,7 +530,11 @@ func BenchmarkStateSnapshot(b *testing.B) {
 	b.Run("Gunzip", func(b *testing.B) {
 		b.SetBytes(int64(len(encoded)))
 		for b.Loop() {
-			if _, err := gunzipSnapshot(snapshot, limit); err != nil {
+			z, err := gzip.NewReader(bytes.NewReader(gzipped))
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := io.ReadAll(z); err != nil {
 				b.Fatal(err)
 			}
 		}

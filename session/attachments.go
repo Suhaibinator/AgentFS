@@ -9,10 +9,10 @@ import (
 )
 
 // Content types hosts should allow when registering the StateKind and
-// OutputKind private object types. A state attachment is a gzip-compressed
+// OutputKind private object types. A state attachment is a Zstandard-compressed
 // protobuf message (see vfs.EncodeState). An output attachment is JSON.
 const (
-	StateContentType  = "application/gzip"
+	StateContentType  = "application/zstd"
 	OutputContentType = "application/json"
 )
 
@@ -137,7 +137,7 @@ func matchesAttachment(meta PrivateAttachmentMetadata, scope Scope, kind string)
 
 func attachmentFilename(kind string) string {
 	if kind == StateKind {
-		return "state.pb.gz"
+		return "state.pb.zst"
 	}
 	return "output.json"
 }
