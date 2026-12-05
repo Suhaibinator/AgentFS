@@ -115,6 +115,7 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			}
 			return hist
 		})
+		ws.engine.Stdin = emptyStdinNote
 		fmt.Fprintln(stderr, banner(ws))
 	}
 	return s.loop(ctx, stdin)

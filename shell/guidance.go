@@ -57,6 +57,8 @@ var commandForms = map[string]string{
 	"break":       "break [N]",
 	"continue":    "continue [N]",
 	"return":      "return [STATUS]",
+	".":           ". FILE [ARG ...]",
+	"source":      "source FILE [ARG ...]",
 }
 
 func (e *Engine) help(_ context.Context, c *Call) error {

@@ -18,6 +18,7 @@ func builtinCommands() map[string]Command {
 		"exit": exitBuiltin, "set": setBuiltin, "export": exportBuiltin,
 		"test": testBuiltin, "[": bracketBuiltin, "printf": printfBuiltin,
 		"read": readBuiltin, "local": localBuiltin,
+		".": sourceBuiltin("."), "source": sourceBuiltin("source"),
 	}
 }
 
@@ -25,7 +26,7 @@ func builtinCommands() map[string]Command {
 // assignments before them persist in the shell.
 var specialBuiltins = map[string]bool{
 	":": true, "break": true, "continue": true, "return": true,
-	"exit": true, "set": true, "export": true,
+	"exit": true, "set": true, "export": true, ".": true,
 }
 
 // exitBuiltin stops the script, or the pipeline element running it, with the
