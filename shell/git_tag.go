@@ -145,7 +145,21 @@ func (r gitRepo) tag(ctx context.Context, args []string) error {
 // Names compare byte by byte up to their first difference. When that
 // difference is not inside a run of digits, the byte values decide (a name
 // that ends first is smaller). When it is, the whole digit runs that hold it
-// are compared as numbers instead; see compareDigitRuns.
+// are compared as numbers instead.
+//
+// A run with no leading zero is an integer. Integers compare by value: the
+// longer is bigger, and between two of one length the first differing digit
+// decides. A run with a leading zero is a fraction ("012" is like .012), and
+// every fraction sorts before every integer. Of two fractions, the one with
+// more leading zeros is smaller; with as many leading zeros, the first
+// differing byte decides, as in plain text, even when it is the byte after
+// one of the runs. The last digit of a run is never counted as a leading
+// zero, so "0" is the integer zero and "00" is a fraction with one leading
+// zero. This gives the documented example order
+// 000 < 00 < 01 < 010 < 09 < 0 < 1 < 9 < 10.
+//
+// The work is bounded by the first difference plus the shorter of the two
+// digit runs, so a very long run on one side costs no more than a short one.
 func gitVersionCompare(l, r string) int {
 	i := 0
 	for i < len(l) && i < len(r) && l[i] == r[i] {
@@ -154,63 +168,83 @@ func gitVersionCompare(l, r string) int {
 	if i == len(l) && i == len(r) {
 		return 0
 	}
-	// start is where the digit run that the shared prefix ends with begins,
-	// or i if the prefix does not end with a digit.
-	start := i
-	for start > 0 && isASCIIDigit(l[start-1]) {
-		start--
-	}
 	lDigit, rDigit := i < len(l) && isASCIIDigit(l[i]), i < len(r) && isASCIIDigit(r[i])
-	// The difference lies in digit runs when both names have a digit there,
-	// or when one name's run continues past the shared digits and the
-	// other's stops.
-	if (lDigit && rDigit) || ((lDigit || rDigit) && start < i) {
-		if c := compareDigitRuns(digitRun(l, start), digitRun(r, start)); c != 0 {
-			return c
+	if lDigit || rDigit {
+		// start is where the digit run that the shared prefix ends with
+		// begins, or i if the prefix does not end with a digit.
+		start := i
+		for start > 0 && isASCIIDigit(l[start-1]) {
+			start--
+		}
+		// The difference lies in digit runs when both names have a digit
+		// there, or when one name's run continues past the shared digits and
+		// the other's stops. Both runs then have a digit at start.
+		if (lDigit && rDigit) || start < i {
+			if l[start] != '0' && r[start] != '0' {
+				// Two integers: the longer is bigger. Stop where the shorter
+				// one ends; if both end there, the digit at i decides.
+				j := i
+				for j < len(l) && j < len(r) && isASCIIDigit(l[j]) && isASCIIDigit(r[j]) {
+					j++
+				}
+				if j < len(l) && isASCIIDigit(l[j]) {
+					return 1
+				}
+				if j < len(r) && isASCIIDigit(r[j]) {
+					return -1
+				}
+			} else if c := compareZeroLedRuns(l, r, start, i); c != 0 {
+				return c
+			}
 		}
 	}
 	return byteAt(l, i) - byteAt(r, i)
 }
 
-// compareDigitRuns compares two digit runs that start at the same place and
-// differ, or returns 0 when the byte at the first difference decides. A run
-// with no leading zero is an integer. Integers compare by value: the longer is
-// bigger, and between two of one length the first differing digit decides. A
-// run with a leading zero is a fraction ("012" is like .012), and every fraction
-// sorts before every integer. Of two fractions, the one with more leading
-// zeros is smaller; with as many leading zeros, the first differing byte
-// decides, as in plain text, even when it is the byte after one of the runs.
-// The last digit of a run is never counted as a leading zero, so "0" is the
-// integer zero and "00" is a fraction with one leading zero. This gives the
-// documented example order 000 < 00 < 01 < 010 < 09 < 0 < 1 < 9 < 10.
-func compareDigitRuns(a, b string) int {
-	za, zb := leadingZeros(a), leadingZeros(b)
-	switch {
-	case za != zb:
-		return zb - za
-	case za == 0 && len(a) != len(b):
-		return len(a) - len(b)
+// compareZeroLedRuns compares the digit runs of l and r that start at start
+// and first differ at i, when at least one of them starts with a zero. It
+// returns 0 when the byte at i decides.
+func compareZeroLedRuns(l, r string, start, i int) int {
+	// Any shared digits start with a zero. If they also hold a nonzero digit,
+	// both runs are fractions with the leading zeros before it.
+	for j := start; j < i; j++ {
+		if l[j] != '0' {
+			return 0
+		}
 	}
-	return 0
-}
-
-// leadingZeros counts the zeros that start the digit run s, not counting its
-// last digit.
-func leadingZeros(s string) int {
-	n := 0
-	for n < len(s)-1 && s[n] == '0' {
+	// Every shared zero but the last is a leading zero of both runs. The
+	// counts can first part at the last shared zero, which counts only in a
+	// run that continues, and at i, where at most one run has a zero; so this
+	// loop runs at most twice.
+	n := max(start, i-1)
+	for {
+		lz, rz := leadingZeroAt(l, n), leadingZeroAt(r, n)
+		if lz != rz {
+			if lz {
+				return -1
+			}
+			return 1
+		}
+		if !lz {
+			break
+		}
 		n++
 	}
-	return n
+	if n > start {
+		return 0 // two fractions with n-start leading zeros each
+	}
+	// Neither run has a leading zero, so the one that starts with a zero is
+	// the integer 0, and the other is a larger integer.
+	if l[start] == '0' {
+		return -1
+	}
+	return 1
 }
 
-// digitRun returns the run of digits in s that starts at start.
-func digitRun(s string, start int) string {
-	end := start
-	for end < len(s) && isASCIIDigit(s[end]) {
-		end++
-	}
-	return s[start:end]
+// leadingZeroAt reports whether s[n] is a zero followed by another digit,
+// which makes it a leading zero when every digit before it in its run is one.
+func leadingZeroAt(s string, n int) bool {
+	return n+1 < len(s) && s[n] == '0' && isASCIIDigit(s[n+1])
 }
 
 // byteAt returns s[i], or -1 past the end of s, so that a name sorts before
