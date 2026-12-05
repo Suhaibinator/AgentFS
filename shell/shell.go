@@ -38,6 +38,7 @@ func New() *Engine {
 	for _, commands := range []map[string]Command{navigationCommands(), textCommands(), editCommands(), gitCommands()} {
 		maps.Copy(engine.Commands, commands)
 	}
+	engine.Commands["help"] = engine.help
 	return engine
 }
 
@@ -107,7 +108,7 @@ func (e *Engine) runPipeline(ctx context.Context, fsys *vfs.FS, p pipeline, stat
 	return status, nil
 }
 
-func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Call, status, limit int, isolated bool) (int, error) {
+func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Call, status, limit int, isolated bool) (code int, runErr error) {
 	fsys := call.FS
 	cwd, env := fsys.State.Cwd, fsys.State.Env
 	if isolated {
@@ -138,44 +139,76 @@ func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Ca
 		call.Args = append(call.Args, args...)
 	}
 
-	redirections := make([]outputRedirect, 0, len(command.redirects))
+	var redirections []*redirectFile
+	var redirectWriters []*checkedWriter
+	files := make(map[string]*redirectFile)
+	diagnostics := call.Stderr
+	defer func() {
+		if runErr == nil {
+			for _, writer := range redirectWriters {
+				if writer.err != nil {
+					code, runErr = 1, writer.err
+					return
+				}
+			}
+			for _, file := range redirections {
+				if file.dirty {
+					if err := fsys.WriteFile(ctx, file.path, file.data); err != nil {
+						code, runErr = report(diagnostics, "", err)
+						return
+					}
+				}
+			}
+		}
+	}()
+	var inputPath string
 	for _, redirect := range command.redirects {
-		if redirect.operator == "<<" {
-			body, err := expansion.hereDocument(redirect)
+		if isHereDocument(redirect.operator) {
+			body, err := expansion.fields(redirect.body, false)
 			if err != nil {
 				return report(call.Stderr, "", err)
 			}
-			call.Stdin, call.HasStdin = strings.NewReader(body), true
+			call.Stdin, call.HasStdin = strings.NewReader(body[0].value), true
+			inputPath = ""
 			continue
 		}
-		paths, err := expansion.words(ctx, redirect.target)
+		fields, err := expansion.fields(redirect.target, false)
 		if err != nil {
 			return report(call.Stderr, "", err)
 		}
-		if len(paths) != 1 {
-			return report(call.Stderr, "", fmt.Errorf("ambiguous redirect"))
-		}
-		if paths[0] == "" {
+		target := fields[0].value
+		if target == "" {
 			return report(call.Stderr, "", fmt.Errorf("empty redirect path"))
 		}
-		target := fsys.Abs(paths[0])
 		if redirect.operator == "<" {
 			contents, err := fsys.ReadFile(ctx, target)
 			if err != nil {
 				return report(call.Stderr, target, err)
 			}
 			call.Stdin, call.HasStdin = bytes.NewReader(contents), true
+			inputPath = fsys.Abs(target)
 			continue
 		}
-		out, err := openRedirect(ctx, fsys, target, strings.HasSuffix(redirect.operator, ">>"), limit)
-		if err != nil {
+		appendOutput := strings.HasSuffix(redirect.operator, ">>")
+		if err := openRedirect(ctx, fsys, target, appendOutput); err != nil {
 			return report(call.Stderr, target, err)
 		}
-		redirections = append(redirections, out)
+		filePath := fsys.Abs(target)
+		file := files[filePath]
+		if file == nil {
+			file = &redirectFile{ctx: ctx, fs: fsys, path: filePath, limit: limit}
+			files[filePath] = file
+			redirections = append(redirections, file)
+		}
+		if !appendOutput && inputPath == filePath {
+			call.Stdin = strings.NewReader("")
+		}
+		writer := &checkedWriter{writer: &redirectWriter{file: file, append: appendOutput}}
+		redirectWriters = append(redirectWriters, writer)
 		if strings.HasPrefix(redirect.operator, "2") {
-			call.Stderr = out.writer
+			call.Stderr = writer
 		} else {
-			call.Stdout = out.writer
+			call.Stdout = writer
 		}
 	}
 	if len(assignments) > 0 {
@@ -188,30 +221,9 @@ func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Ca
 		}
 		maps.Copy(fsys.State.Env, assignments)
 	}
-	code, err := e.invoke(ctx, call)
-	if err != nil {
-		return code, err
-	}
-	for _, output := range redirections {
-		if output.writer.err != nil {
-			return 1, output.writer.err
-		}
-		if output.contents.Len() > 0 {
-			data := output.contents.Bytes()
-			if output.append {
-				previous, err := fsys.ReadFile(ctx, output.path)
-				if err != nil {
-					return report(call.Stderr, output.path, err)
-				}
-				if len(previous) > limit-len(data) {
-					return 1, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, limit)
-				}
-				data = append(previous, data...)
-			}
-			if err := fsys.WriteFile(ctx, output.path, data); err != nil {
-				return report(call.Stderr, output.path, err)
-			}
-		}
+	code, runErr = e.invoke(ctx, call)
+	if runErr != nil {
+		return code, runErr
 	}
 	return code, ctx.Err()
 }
@@ -224,7 +236,7 @@ func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 	call.Args = call.Args[1:]
 	handler, ok := e.Commands[name]
 	if !ok {
-		_, err := fmt.Fprintf(call.Stderr, "%s: command not found\n", name)
+		_, err := fmt.Fprintf(call.Stderr, "%s: command not found (%s)\n", name, e.commandHint(name))
 		return 127, err
 	}
 	err := handler(ctx, call)
@@ -234,6 +246,12 @@ func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 	var exit exitError
 	if errors.As(err, &exit) {
 		return int(exit), nil
+	}
+	var usage usageError
+	if errors.As(err, &usage) {
+		if form := commandForms[name]; form != "" {
+			err = fmt.Errorf("%w (supported form: %s)", err, form)
+		}
 	}
 	return report(call.Stderr, name, err)
 }
@@ -283,30 +301,63 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
-type outputRedirect struct {
-	path     string
-	append   bool
-	contents *limitedBuffer
-	writer   *checkedWriter
+type redirectFile struct {
+	ctx   context.Context
+	fs    *vfs.FS
+	path  string
+	limit int
+	data  []byte
+	dirty bool
 }
 
-func openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput bool, limit int) (outputRedirect, error) {
+type redirectWriter struct {
+	file   *redirectFile
+	append bool
+	offset int
+}
+
+func (w *redirectWriter) Write(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	file := w.file
+	if w.append {
+		if !file.dirty {
+			previous, err := file.fs.ReadFile(file.ctx, file.path)
+			if err != nil {
+				return 0, err
+			}
+			file.data = previous
+		}
+		w.offset = len(file.data)
+	}
+	if len(data) > file.limit-w.offset {
+		return 0, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, file.limit)
+	}
+	end := w.offset + len(data)
+	if end > len(file.data) {
+		file.data = append(file.data, make([]byte, end-len(file.data))...)
+	}
+	copy(file.data[w.offset:end], data)
+	w.offset = end
+	file.dirty = true
+	return len(data), nil
+}
+
+func openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput bool) error {
 	create := true
 	if appendOutput {
 		entry, err := fsys.Stat(ctx, target)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return outputRedirect{}, err
+			return err
 		}
 		if err == nil && !entry.Mode.IsRegular() {
-			return outputRedirect{}, fmt.Errorf("not a regular file")
+			return fmt.Errorf("not a regular file")
 		}
 		create = err != nil
 	}
-	buffer := &limitedBuffer{limit: limit}
 	if create {
-		if err := fsys.WriteFile(ctx, target, nil); err != nil {
-			return outputRedirect{}, err
-		}
+		return fsys.WriteFile(ctx, target, nil)
 	}
-	return outputRedirect{target, appendOutput, buffer, &checkedWriter{writer: buffer}}, nil
+	return nil
 }

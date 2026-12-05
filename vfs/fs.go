@@ -50,7 +50,7 @@ func (f *FS) MountFor(p string) (string, Mount, bool) {
 	return root, f.State.Mounts[root], ok
 }
 
-func (f *FS) checkedPath(ctx context.Context, p string) (string, error) {
+func (f *FS) absolutePath(ctx context.Context, p string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -59,6 +59,41 @@ func (f *FS) checkedPath(ctx context.Context, p string) (string, error) {
 		return "", &fs.PathError{Op: "resolve", Path: p, Err: fs.ErrInvalid}
 	}
 	return a, nil
+}
+
+func (f *FS) checkedPath(ctx context.Context, p string, working bool) (string, error) {
+	a, err := f.absolutePath(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	err = f.checkParentTraversal(p, func(dir string) error {
+		return f.requireDirectory(ctx, dir, working)
+	})
+	return a, err
+}
+
+// checkParentTraversal checks directories that disappear when cleaning "..".
+func (f *FS) checkParentTraversal(p string, check func(string) error) error {
+	if !strings.Contains(p, "..") {
+		return nil
+	}
+	current := f.State.Cwd
+	if path.IsAbs(p) {
+		current = "/"
+	}
+	for part := range strings.SplitSeq(p, "/") {
+		if part == ".." {
+			if err := check(current); err != nil {
+				return err
+			}
+		}
+		current = path.Join(current, part)
+	}
+	return nil
+}
+
+func directoryOperand(p string) bool {
+	return strings.HasSuffix(p, "/") || path.Base(p) == "."
 }
 
 func pathErr(op, p string, err error) error { return &fs.PathError{Op: op, Path: p, Err: err} }
@@ -216,11 +251,14 @@ func (v view) lookup(ctx context.Context, p string) (scm.Entry, string, error) {
 }
 
 func (f *FS) stat(ctx context.Context, p string, working bool) (scm.Entry, error) {
-	a, err := f.checkedPath(ctx, p)
+	a, err := f.checkedPath(ctx, p, working)
 	if err != nil {
 		return scm.Entry{}, err
 	}
 	e, _, err := f.view(a, working).lookup(ctx, a)
+	if err == nil && directoryOperand(p) && !e.Mode.IsDir() {
+		return scm.Entry{}, pathErr("stat", p, errors.New("not a directory"))
+	}
 	return e, err
 }
 
@@ -234,7 +272,7 @@ func (f *FS) BaseStat(ctx context.Context, p string) (scm.Entry, error) {
 }
 
 func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([]byte, error) {
-	a, err := f.checkedPath(ctx, p)
+	a, err := f.checkedPath(ctx, p, working)
 	if err != nil {
 		return nil, err
 	}
@@ -242,6 +280,9 @@ func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([
 	e, ref, err := v.lookup(ctx, a)
 	if err != nil {
 		return nil, err
+	}
+	if directoryOperand(p) && !e.Mode.IsDir() {
+		return nil, pathErr("read", p, errors.New("not a directory"))
 	}
 	if !e.Mode.IsRegular() && !(allowLink && e.Mode.Type() == fs.ModeSymlink) {
 		return nil, pathErr("read", a, errors.New("not a regular file"))
@@ -297,7 +338,7 @@ func applyChildren(out map[string]scm.Entry, nodes map[string]Node, prefix strin
 }
 
 func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, error) {
-	a, err := f.checkedPath(ctx, p)
+	a, err := f.checkedPath(ctx, p, working)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +399,11 @@ func (f *FS) BaseDir(ctx context.Context, p string) ([]scm.Entry, error) {
 }
 
 func (f *FS) requireDir(ctx context.Context, p string) error {
-	e, err := f.Stat(ctx, p)
+	return f.requireDirectory(ctx, p, true)
+}
+
+func (f *FS) requireDirectory(ctx context.Context, p string, working bool) error {
+	e, err := f.stat(ctx, p, working)
 	if err != nil {
 		return err
 	}

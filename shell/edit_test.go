@@ -103,7 +103,84 @@ func TestSed(t *testing.T) {
 	if err := sed(ctx, call); err != nil || stdout.String() != "[foo]foo [foo]foo\nX\n" {
 		t.Fatalf("sed across file boundaries = %q, err = %v", stdout.String(), err)
 	}
+	stdout.Reset()
+	var stderr bytes.Buffer
+	call = &Call{FS: filesystem, Args: []string{"-n", "$p", "missing", "second", "missing-again"}, Stdout: &stdout, Stderr: &stderr}
+	if err := sed(ctx, call); err != Exit(1) || stdout.String() != "ab\n" || !strings.Contains(stderr.String(), "missing-again") {
+		t.Fatalf("sed with missing operands = %q, stderr = %q, err = %v", stdout.String(), stderr.String(), err)
+	}
+}
 
+func TestEditPathOperandsAndCopyPermissions(t *testing.T) {
+	ctx := context.Background()
+	filesystem := navigationFixture(t)
+	if err := filesystem.WriteFileMode(ctx, "/project/script", []byte("executable"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(command string, args ...string) error {
+		return editCommands()[command](ctx, &Call{FS: filesystem, Args: args})
+	}
+	if err := run("cp", "/project/script", "/project/a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := filesystem.Stat(ctx, "/project/a.txt")
+	if err != nil || entry.Mode.Perm() != 0644 {
+		t.Fatalf("overwritten mode = %v, error = %v", entry.Mode, err)
+	}
+	for _, test := range []struct {
+		command string
+		args    []string
+	}{
+		{"cp", []string{"/project/a.txt/", "/project/copied"}},
+		{"cp", []string{"/project/a.txt", "/project/missing/../copied"}},
+		{"mv", []string{"/project/a.txt/", "/project/moved"}},
+		{"rm", []string{"-f", "/project/a.txt/"}},
+		{"rm", []string{"-f", "/project/a.txt/missing"}},
+		{"mkdir", []string{"-p", "/project/a.txt/../new"}},
+		{"apply_patch", []string{"*** Begin Patch\n*** Add File: /project/a.txt/../new\n+new\n*** End Patch"}},
+	} {
+		if err := run(test.command, test.args...); err == nil {
+			t.Errorf("%s %q succeeded", test.command, test.args)
+		}
+	}
+	if contents, err := filesystem.ReadFile(ctx, "/project/a.txt"); err != nil || string(contents) != "executable" {
+		t.Fatalf("copy contents after failed commands = %q, error = %v", contents, err)
+	}
+	if err := run("mkdir", "-p", "/project/first/../second"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"/project/first", "/project/second"} {
+		entry, err := filesystem.Stat(ctx, name)
+		if err != nil || !entry.Mode.IsDir() {
+			t.Errorf("%s: entry = %v, error = %v", name, entry, err)
+		}
+	}
+}
+
+func TestSedReusesRegularExpressions(t *testing.T) {
+	for _, test := range []struct {
+		script string
+		input  string
+		want   string
+	}{
+		{`/\(a\)/s//[\1]/; //p`, "a\nb\n", "[a]\n[a]\nb\n"},
+		{`/a/,//p`, "a\nb\na\nc\n", "a\na\nb\nb\na\na\nc\n"},
+		{`s&x&\&&`, "x\n", "&\n"},
+		{`s/x/\t\r\n/`, "x\n", "\t\r\n\n"},
+	} {
+		var stdout bytes.Buffer
+		call := &Call{Args: []string{test.script}, Stdin: strings.NewReader(test.input), Stdout: &stdout}
+		if err := sed(context.Background(), call); err != nil || stdout.String() != test.want {
+			t.Errorf("sed %q output = %q, err = %v, want %q", test.script, stdout.String(), err, test.want)
+		}
+	}
+	for _, script := range []string{`s//x/`, `s/a/\1/`, `/a/s//\1/`} {
+		var stdout bytes.Buffer
+		call := &Call{Args: []string{script}, Stdin: strings.NewReader("a\n"), Stdout: &stdout}
+		if err := sed(context.Background(), call); err == nil || stdout.Len() != 0 {
+			t.Errorf("sed %q output = %q, err = %v, want an error before output", script, stdout.String(), err)
+		}
+	}
 }
 
 func TestShellEditingWorkflow(t *testing.T) {

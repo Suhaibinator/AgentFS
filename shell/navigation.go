@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
@@ -24,26 +25,39 @@ func navigationCommands() map[string]Command {
 }
 
 func pwd(_ context.Context, call *Call) error {
-	for _, arg := range call.Args {
-		if arg != "-L" && arg != "-P" && arg != "--" {
-			return fmt.Errorf("unexpected argument %q", arg)
-		}
+	_, args, err := editOptions(call.Args, "LP")
+	if err != nil {
+		return err
 	}
-	_, err := fmt.Fprintln(call.Stdout, call.FS.State.Cwd)
+	if len(args) > 0 {
+		return usageErrorf("unexpected argument %q", args[0])
+	}
+	_, err = fmt.Fprintln(call.Stdout, call.FS.State.Cwd)
 	return err
 }
 
 func cd(ctx context.Context, call *Call) error {
 	args := call.Args
-	if len(args) != 0 && args[0] == "--" {
+	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && args[0] != "--" {
+		if strings.Trim(args[0][1:], "LP") != "" {
+			return usageErrorf("unsupported option %q", args[0])
+		}
 		args = args[1:]
 	}
+	if len(args) != 0 && args[0] == "--" {
+		args = args[1:]
+	} else if len(args) > 0 && args[0] == "-" {
+		return usageErrorf("previous-directory operand %q is unsupported", args[0])
+	}
 	if len(args) > 1 {
-		return fmt.Errorf("expected at most one path")
+		return usageErrorf("expected at most one path")
 	}
 	target := "/"
 	if len(args) == 1 {
 		target = args[0]
+		if target == "" {
+			return nil
+		}
 	}
 	return call.FS.Chdir(ctx, target)
 }
@@ -53,34 +67,55 @@ func ls(ctx context.Context, call *Call) error {
 	if err != nil {
 		return err
 	}
-	for i, target := range targets {
+	slices.Sort(targets)
+	type operand struct {
+		name  string
+		entry scm.Entry
+	}
+	var dirs []operand
+	var operandErrors []error
+	printed := false
+	for _, target := range targets {
 		entry, err := call.FS.Stat(ctx, target)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			operandErrors = append(operandErrors, err)
+			continue
+		}
+		if entry.Mode.IsDir() && !options.flags['d'] {
+			dirs = append(dirs, operand{name: target, entry: entry})
+			continue
+		}
+		if err := printListEntry(call, target, entry, options.flags['l']); err != nil {
 			return err
 		}
-		if !entry.Mode.IsDir() || options.flags['d'] {
-			if err := printListEntry(call, target, entry, options.flags['l']); err != nil {
-				return err
+		printed = true
+	}
+	for _, dir := range dirs {
+		entries, err := visibleEntries(ctx, call.FS, dir.name, options.flags['a'] || options.flags['A'])
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			operandErrors = append(operandErrors, err)
 			continue
 		}
 		if len(targets) > 1 {
-			if i > 0 {
+			if printed {
 				if _, err := fmt.Fprintln(call.Stdout); err != nil {
 					return err
 				}
 			}
-			if _, err := fmt.Fprintf(call.Stdout, "%s:\n", target); err != nil {
+			if _, err := fmt.Fprintf(call.Stdout, "%s:\n", dir.name); err != nil {
 				return err
 			}
 		}
-		entries, err := visibleEntries(ctx, call.FS, target, options.flags['a'] || options.flags['A'])
-		if err != nil {
-			return err
-		}
+		printed = true
 		if options.flags['a'] {
 			for _, name := range []string{".", ".."} {
-				if err := printListEntry(call, name, entry, options.flags['l']); err != nil {
+				if err := printListEntry(call, name, dir.entry, options.flags['l']); err != nil {
 					return err
 				}
 			}
@@ -91,7 +126,7 @@ func ls(ctx context.Context, call *Call) error {
 			}
 		}
 	}
-	return nil
+	return errors.Join(operandErrors...)
 }
 
 func printListEntry(call *Call, name string, entry scm.Entry, long bool) error {
@@ -176,17 +211,19 @@ func parseListingArgs(args []string, allowed string, allowDepth bool) (listingOp
 		case allowDepth && arg == "-L":
 			i++
 			if i == len(args) {
-				return options, nil, fmt.Errorf("-L requires a depth")
+				return options, nil, usageErrorf("-L requires a depth")
 			}
 			depth, err := parseDepth("-L", args[i])
 			if err != nil {
 				return options, nil, err
 			}
 			options.maxDepth = depth
+		case strings.HasPrefix(arg, "--"):
+			return options, nil, usageErrorf("unsupported option %q", arg)
 		case len(arg) > 1 && strings.HasPrefix(arg, "-"):
 			for _, flag := range arg[1:] {
 				if !strings.ContainsRune(allowed, flag) {
-					return options, nil, fmt.Errorf("unsupported option -%c", flag)
+					return options, nil, usageErrorf("unsupported option -%c", flag)
 				}
 				options.flags[flag] = true
 			}
@@ -206,7 +243,7 @@ func find(ctx context.Context, call *Call) error {
 		args = args[1:]
 	}
 	var roots []string
-	for len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+	for len(args) > 0 && !strings.HasPrefix(args[0], "-") && args[0] != "!" && args[0] != "(" {
 		roots = append(roots, args[0])
 		args = args[1:]
 	}
@@ -214,30 +251,42 @@ func find(ctx context.Context, call *Call) error {
 		roots = []string{"."}
 	}
 	var predicates []func(string, scm.Entry) bool
+	var writeErr error
+	printPath := func(target string, _ scm.Entry) bool {
+		_, writeErr = fmt.Fprintln(call.Stdout, target)
+		return writeErr == nil
+	}
+	explicitPrint := false
 	minDepth, maxDepth := 0, -1
 	for len(args) > 0 {
 		option := args[0]
 		args = args[1:]
 		switch option {
 		case "-print":
+			predicates = append(predicates, printPath)
+			explicitPrint = true
 			continue
 		case "-name", "-type", "-mindepth", "-maxdepth":
 		default:
-			return fmt.Errorf("unsupported expression %q", option)
+			return usageErrorf("unsupported expression %q", option)
 		}
 		if len(args) == 0 {
-			return fmt.Errorf("%s requires an argument", option)
+			return usageErrorf("%s requires an argument", option)
 		}
 		value := args[0]
 		args = args[1:]
 		switch option {
 		case "-name":
 			value = findNamePattern(value)
-			if _, err := path.Match(value, ""); err != nil {
-				return fmt.Errorf("invalid pattern %q: %w", value, err)
-			}
+			withoutStars := strings.Trim(value, "*")
+			matchRoot := withoutStars == "?" || (withoutStars == "" && value != "")
 			predicates = append(predicates, func(target string, _ scm.Entry) bool {
-				matched, _ := path.Match(value, path.Base(target))
+				name := path.Base(target)
+				// Unlike path.Match, find's basename pattern can match "/" with a wildcard.
+				if name == "/" && matchRoot {
+					return true
+				}
+				matched, _ := path.Match(value, name)
 				return matched
 			})
 		case "-type":
@@ -260,54 +309,60 @@ func find(ctx context.Context, call *Call) error {
 			}
 		}
 	}
+	if !explicitPrint {
+		predicates = append(predicates, printPath)
+	}
+	var operandErrors []error
 	for _, root := range roots {
 		err := walkPath(ctx, call.FS, root, func(target string, entry scm.Entry, depth int) error {
-			matched := depth >= minDepth
-			for _, predicate := range predicates {
-				if !predicate(target, entry) {
-					matched = false
-					break
+			if depth >= minDepth {
+				for _, predicate := range predicates {
+					if !predicate(target, entry) {
+						break
+					}
 				}
 			}
-			if matched {
-				if _, err := fmt.Fprintln(call.Stdout, target); err != nil {
-					return err
-				}
+			if writeErr != nil {
+				return writeErr
 			}
 			if maxDepth == depth && entry.Mode.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		})
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if writeErr != nil {
+			return writeErr
+		}
 		if err != nil {
-			return err
+			operandErrors = append(operandErrors, err)
 		}
 	}
-	return nil
+	return errors.Join(operandErrors...)
 }
 
-// find uses shell-style [!...] for a negated character class.
+// find treats an unclosed "[" as a literal, including in wildcard patterns.
 func findNamePattern(pattern string) string {
+	converted := shellPattern(pattern)
+	if _, err := path.Match(converted, ""); err == nil {
+		return converted
+	}
 	var translated strings.Builder
-	inClass := false
+	lastClose := strings.LastIndexByte(pattern, ']')
 	for i := 0; i < len(pattern); i++ {
 		char := pattern[i]
+		if char == '[' && i > lastClose {
+			translated.WriteByte('\\')
+		}
 		translated.WriteByte(char)
-		switch {
-		case char == '\\' && i+1 < len(pattern):
+		if char == '\\' && i+1 < len(pattern) {
 			i++
 			translated.WriteByte(pattern[i])
-		case !inClass && char == '[':
-			inClass = true
-			if i+1 < len(pattern) && pattern[i+1] == '!' {
-				i++
-				translated.WriteByte('^')
-			}
-		case char == ']':
-			inClass = false
 		}
 	}
-	return translated.String()
+	return shellPattern(translated.String())
 }
 
 func findType(value string) (fs.FileMode, error) {
@@ -319,14 +374,14 @@ func findType(value string) (fs.FileMode, error) {
 	case "l":
 		return fs.ModeSymlink, nil
 	default:
-		return 0, fmt.Errorf("unsupported file type %q", value)
+		return 0, usageErrorf("unsupported file type %q", value)
 	}
 }
 
 func parseDepth(option, value string) (int, error) {
 	depth, err := strconv.Atoi(value)
 	if err != nil || depth < 0 {
-		return 0, fmt.Errorf("%s requires a non-negative integer, got %q", option, value)
+		return 0, usageErrorf("%s requires a non-negative integer, got %q", option, value)
 	}
 	return depth, nil
 }
@@ -344,6 +399,10 @@ func visibleEntries(ctx context.Context, filesystem *vfs.FS, target string, incl
 // walkPath visits the root and descendants in lexical order without following links.
 // Returning fs.SkipDir prunes the current subtree.
 func walkPath(ctx context.Context, filesystem *vfs.FS, root string, visit func(string, scm.Entry, int) error) error {
+	return walkPathWithReadDir(ctx, filesystem, root, visit, filesystem.ReadDir)
+}
+
+func walkPathWithReadDir(ctx context.Context, filesystem *vfs.FS, root string, visit func(string, scm.Entry, int) error, readDir func(context.Context, string) ([]scm.Entry, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -366,7 +425,7 @@ func walkPath(ctx context.Context, filesystem *vfs.FS, root string, visit func(s
 		if err != nil || !entry.Mode.IsDir() {
 			return err
 		}
-		children, err := filesystem.ReadDir(ctx, target)
+		children, err := readDir(ctx, target)
 		if err != nil {
 			return err
 		}

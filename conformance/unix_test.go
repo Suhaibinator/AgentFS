@@ -1,0 +1,409 @@
+//go:build darwin || linux
+
+// Package conformance compares reviewed, bounded command sequences with the
+// native Unix utilities. Reference scripts are test source constants or use
+// closed token catalogs. Never pass user input or fuzz bytes to the host shell.
+package conformance
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/Suhaibinator/AgentFS/scm"
+	"github.com/Suhaibinator/AgentFS/shell"
+	"github.com/Suhaibinator/AgentFS/vfs"
+)
+
+const maxFixtureBytes = 128 << 10
+
+type fixtureFile struct {
+	name, data string
+	mode       fs.FileMode
+}
+
+var fixtureFiles = []fixtureFile{
+	{"a.txt", "alpha\nbeta\nalpha\n", 0644},
+	{"b.txt", "beta\ngamma", 0644},
+	{"empty", "", 0644},
+	{"dir/a.txt", "delta\nalpha\n", 0644},
+	{".hidden", "hidden\n", 0644},
+	{"two words", "two words\n", 0644},
+	{"bin/exe", "executable fixture\n", 0755},
+}
+
+var unixTools string
+
+// Only the programs used by the reference cases appear on the shell's PATH.
+// The shell receives its HOME and TMPDIR inside each case's private directory.
+func TestMain(m *testing.M) {
+	var err error
+	unixTools, err = os.MkdirTemp("", "agentfs-oracle-tools-")
+	if err != nil {
+		panic(err)
+	}
+	for _, tool := range strings.Fields("ls find tree cat head tail grep rg wc sort uniq mkdir rm mv cp sed") {
+		exe, err := exec.LookPath(tool)
+		if err != nil {
+			if tool == "tree" || tool == "rg" {
+				continue
+			}
+			panic(err)
+		}
+		if !filepath.IsAbs(exe) {
+			panic("reference utility must have an absolute path")
+		}
+		if err := os.Symlink(exe, filepath.Join(unixTools, tool)); err != nil {
+			panic(err)
+		}
+	}
+	code := m.Run()
+	if err := os.RemoveAll(unixTools); err != nil {
+		panic(err)
+	}
+	os.Exit(code)
+}
+
+type fileState struct {
+	Mode fs.FileMode
+	Data string
+}
+
+type capture struct {
+	data     bytes.Buffer
+	overflow bool
+}
+
+func (b *capture) Write(p []byte) (int, error) {
+	if len(p) > maxFixtureBytes-b.data.Len() {
+		b.overflow = true
+		return 0, errors.New("test output exceeded 128 KiB")
+	}
+	return b.data.Write(p)
+}
+
+// boundOracleProcess lets the command deadline stop descendants as well as
+// the parent. WaitDelay also bounds cleanup of inherited output pipes.
+func boundOracleProcess(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = time.Second
+}
+
+func compare(t *testing.T, script string) {
+	t.Helper()
+	compareWith(t, script, script, nil)
+}
+
+// compareWith permits an explicit platform spelling or a presentation-only
+// normalizer at a case's call site. All other observations use the same oracle.
+func compareWith(t *testing.T, script, reference string, normalize func(string) string) {
+	t.Helper()
+	compareFixtures(t, script, reference, normalize, false)
+}
+
+func compareLinks(t *testing.T, script string) {
+	t.Helper()
+	compareFixtures(t, script, script, nil, true)
+}
+
+var fixtureDirs = []string{"", "dir", "dir/sub", "bin", "emptydir"}
+var fixtureLinks = map[string]string{"dir/link": "../a.txt", "dir/dangling": "none"}
+
+func compareFixtures(t *testing.T, script, reference string, normalize func(string) string, links bool, extraFiles ...fixtureFile) {
+	t.Helper()
+	for _, tool := range []string{"rg", "tree"} {
+		for _, token := range strings.Fields(reference) {
+			if token == tool {
+				if _, err := os.Stat(filepath.Join(unixTools, tool)); os.IsNotExist(err) {
+					t.Skipf("optional reference utility %s is unavailable", tool)
+				}
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	base := t.TempDir()
+	root := filepath.Join(base, "work")
+	for _, dir := range fixtureDirs {
+		p := filepath.Join(root, dir)
+		if err := os.MkdirAll(p, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range append(fixtureFiles, extraFiles...) {
+		p := filepath.Join(root, f.name)
+		if err := os.WriteFile(p, []byte(f.data), f.mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, f.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if links {
+		for name, target := range fixtureLinks {
+			if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	var wantOut, wantErr capture
+	cwd, err := os.Create(filepath.Join(base, "final-cwd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cwd.Close()
+	// Limit a reference process's output files to at most 256 KiB (the
+	// shell's -f unit is 512 or 1024 bytes). A fresh process group lets the
+	// deadline stop pipeline children as well as the parent.
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
+		"ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125\numask 022\n"+reference+"\n_afs_status=$?\ncommand pwd >&3\nexit \"$_afs_status\"")
+	cmd.Dir = root
+	cmd.Env = []string{"PATH=" + unixTools, "HOME=" + base, "TMPDIR=" + base, "LC_ALL=C", "TZ=UTC", "TERM=dumb", "RIPGREP_CONFIG_PATH="}
+	cmd.ExtraFiles = []*os.File{cwd}
+	cmd.Stdout, cmd.Stderr = &wantOut, &wantErr
+	boundOracleProcess(cmd)
+	err = cmd.Run()
+	wantStatus := 0
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() < 0 || ctx.Err() != nil {
+			t.Fatalf("reference execution failed: %v", err)
+		}
+		wantStatus = exit.ExitCode()
+	}
+	if wantStatus == 125 || wantOut.overflow || wantErr.overflow {
+		t.Fatal("reference exceeded limits or could not initialize")
+	}
+	cwdData, err := os.ReadFile(cwd.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewrite := func(s string) string {
+		s = strings.ReplaceAll(s, resolvedRoot, "/work")
+		return strings.ReplaceAll(s, root, "/work")
+	}
+	wantCwd := rewrite(strings.TrimSuffix(string(cwdData), "\n"))
+	if wantCwd != "/work" && !strings.HasPrefix(wantCwd, "/work/") {
+		t.Fatalf("reference left the fixture or failed to report its cwd: %q", wantCwd)
+	}
+	wantTree := make(map[string]fileState)
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == root {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		node := fileState{Mode: info.Mode()}
+		if len(wantTree) >= 128 || info.Size() > maxFixtureBytes {
+			return errors.New("fixture exceeded its size limit")
+		}
+		if info.Mode().IsRegular() {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			node.Data = string(data)
+		} else if info.Mode().Type() == fs.ModeSymlink {
+			node.Mode = fs.ModeSymlink
+			node.Data, err = os.Readlink(p)
+			if err != nil {
+				return err
+			}
+		} else if !info.IsDir() {
+			return fmt.Errorf("unexpected fixture type at %s", rel)
+		}
+		wantTree[filepath.ToSlash(rel)] = node
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reuse the same independent Unix observation for a scratch filesystem and a
+	// pinned repository with an overlay. Reopen each resulting JSON snapshot
+	// before walking, so a passing case also checks worker-to-worker recovery.
+	for _, mounted := range []bool{false, true} {
+		virtual, providers := virtualFixture(t, ctx, mounted, links, extraFiles...)
+		var gotOut, gotErr capture
+		gotStatus, err := shell.New().Run(ctx, virtual, script, &gotOut, &gotErr)
+		if err != nil || gotOut.overflow || gotErr.overflow {
+			t.Fatalf("virtual execution failed: %v", err)
+		}
+		want, got := rewrite(wantOut.data.String()), gotOut.data.String()
+		if normalize != nil {
+			want, got = normalize(want), normalize(got)
+		}
+		if got != want || (gotStatus == 0) != (wantStatus == 0) || (wantErr.data.Len() > 0) != (gotErr.data.Len() > 0) || virtual.State.Cwd != wantCwd {
+			t.Errorf("mounted=%v %q\nUnix:    status=%d stdout=%q stderr=%q cwd=%q\nAgentFS: status=%d stdout=%q stderr=%q cwd=%q", mounted, script, wantStatus, want, wantErr.data.String(), wantCwd, gotStatus, got, gotErr.data.String(), virtual.State.Cwd)
+		}
+		virtual.State.Prune()
+		encoded, err := json.Marshal(virtual.State)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var restored vfs.State
+		if err = json.Unmarshal(encoded, &restored); err != nil {
+			t.Fatal(err)
+		}
+		fsys, err := vfs.Open(&restored, providers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkTree(t, ctx, fsys, script, wantTree)
+	}
+}
+
+func virtualFixture(t *testing.T, ctx context.Context, mounted, links bool, extraFiles ...fixtureFile) (*vfs.FS, map[string]scm.Provider) {
+	t.Helper()
+	state := vfs.NewState()
+	initialFiles := append(fixtureFiles, extraFiles...)
+	var providers map[string]scm.Provider
+	if mounted {
+		repo := scm.NewMemory()
+		files := make(map[string][]byte)
+		for _, f := range initialFiles {
+			files[f.name] = []byte(f.data)
+		}
+		id, err := repo.Seed("fixture", "main", files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes := []scm.Change{{Path: "bin/exe", Data: []byte("executable fixture\n"), Mode: 0755}}
+		if links {
+			for name, target := range fixtureLinks {
+				changes = append(changes, scm.Change{Path: name, Data: []byte(target), Mode: fs.ModeSymlink | 0777})
+			}
+		}
+		id, err = repo.Publish(ctx, "fixture", "main", id, changes, "Set fixture modes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		providers = map[string]scm.Provider{"fixture": repo}
+		state.Mounts["/work"] = vfs.Mount{Provider: "fixture", Repository: "fixture", Commit: id, Branch: "main"}
+	}
+	fsys, err := vfs.Open(state, providers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range fixtureDirs {
+		if err := fsys.Mkdir(ctx, path.Join("/work", dir), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !mounted {
+		for _, f := range initialFiles {
+			if err := fsys.WriteFileMode(ctx, path.Join("/work", f.name), []byte(f.data), f.mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if links {
+			for name, target := range fixtureLinks {
+				if err := fsys.WriteLink(ctx, path.Join("/work", name), []byte(target), fs.ModeSymlink|0777); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	if err := fsys.Chdir(ctx, "/work"); err != nil {
+		t.Fatal(err)
+	}
+	return fsys, providers
+}
+
+// requireUnchangedFailure checks an intentional virtual contract directly
+// when a native utility supports different semantics for the same operation.
+func requireUnchangedFailure(t *testing.T, script string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, mounted := range []bool{false, true} {
+		fsys, _ := virtualFixture(t, ctx, mounted, false)
+		before := fsys.State.Clone()
+		var out, diag capture
+		status, err := shell.New().Run(ctx, fsys, script, &out, &diag)
+		if err != nil || status == 0 || out.data.Len() != 0 || diag.data.Len() == 0 || !reflect.DeepEqual(before, fsys.State) {
+			t.Fatalf("%q mounted=%v: want a diagnostic and unchanged state, got status %d, error %v, stdout %q, stderr %q", script, mounted, status, err, out.data.String(), diag.data.String())
+		}
+	}
+}
+
+func checkTree(t *testing.T, ctx context.Context, virtual *vfs.FS, script string, wantTree map[string]fileState) {
+	t.Helper()
+	gotTree := make(map[string]fileState)
+	var walk func(string)
+	walk = func(rel string) {
+		children, err := virtual.ReadDir(ctx, path.Join("/work", rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range children {
+			child := path.Join(rel, entry.Name)
+			node := fileState{Mode: entry.Mode}
+			if len(gotTree) >= 128 {
+				t.Fatal("virtual fixture exceeded entry limit")
+			}
+			if entry.Mode.IsRegular() || entry.Mode.Type() == fs.ModeSymlink {
+				data, err := virtual.ReadBlob(ctx, path.Join("/work", child))
+				if err != nil {
+					t.Fatal(err)
+				}
+				node.Data = string(data)
+				if entry.Mode.Type() == fs.ModeSymlink {
+					node.Mode = fs.ModeSymlink
+				}
+			}
+			gotTree[child] = node
+			if entry.Mode.IsDir() {
+				walk(child)
+			}
+		}
+	}
+	walk("")
+	if !reflect.DeepEqual(gotTree, wantTree) {
+		for p, want := range wantTree {
+			if got, ok := gotTree[p]; !ok || got != want {
+				t.Errorf("%q: path %q Unix=%+v AgentFS=%+v present=%v", script, p, want, got, ok)
+			}
+		}
+		for p, got := range gotTree {
+			if _, ok := wantTree[p]; !ok {
+				t.Errorf("%q: unexpected AgentFS path %q %+v", script, p, got)
+			}
+		}
+	}
+}

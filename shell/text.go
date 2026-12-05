@@ -27,10 +27,16 @@ func textCommands() map[string]Command {
 
 // textInputs opens each operand in order, using stdin for "-" or an empty list.
 func textInputs(ctx context.Context, c *Call, paths []string, read func(string, io.Reader) error) error {
+	return readTextInputs(ctx, c, paths, "", read)
+}
+
+// Commands that supply their name report operand errors and keep reading.
+func readTextInputs(ctx context.Context, c *Call, paths []string, command string, read func(string, io.Reader) error) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
 	stdin := c.Stdin
+	var status error
 	for _, name := range paths {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -47,13 +53,22 @@ func textInputs(ctx context.Context, c *Call, paths []string, read func(string, 
 		}
 		data, err := c.FS.ReadFile(ctx, name)
 		if err != nil {
-			return err
+			if command == "" || ctx.Err() != nil {
+				return err
+			}
+			if c.Stderr != nil {
+				if err := writeText(c.Stderr, fmt.Sprintf("%s: %v\n", command, err)); err != nil {
+					return err
+				}
+			}
+			status = Exit(1)
+			continue
 		}
 		if err := read(name, bytes.NewReader(data)); err != nil {
 			return err
 		}
 	}
-	return nil
+	return status
 }
 
 func textLines(ctx context.Context, r io.Reader, visit func(string) error) error {
@@ -95,34 +110,36 @@ func echoCommand(ctx context.Context, c *Call) error {
 		args = args[1:]
 		suffix = ""
 	}
+	if len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		flags := args[0][1:]
+		if strings.ContainsAny(flags, "eE") && strings.Trim(flags, "neE") == "" {
+			return usageErrorf("unsupported option %q. Use plain echo or a quoted heredoc for literal backslashes", args[0])
+		}
+	}
 	return writeText(c.Stdout, strings.Join(args, " ")+suffix)
 }
 
 func catCommand(ctx context.Context, c *Call) error {
-	args := c.Args
-	number := false
-	for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
-		arg := args[0]
-		args = args[1:]
-		if arg == "--" {
-			break
-		}
-		if arg != "-n" {
-			return fmt.Errorf("cat: unsupported option %s", arg)
-		}
-		number = true
+	flags, args, err := textFlags(c.Args, "n")
+	if err != nil {
+		return err
 	}
-	if !number {
-		return textInputs(ctx, c, args, func(_ string, r io.Reader) error {
+	if flags == "" {
+		return readTextInputs(ctx, c, args, "cat", func(_ string, r io.Reader) error {
 			_, err := io.Copy(c.Stdout, textContextReader{ctx, r})
 			return err
 		})
 	}
 	lineNumber := 0
-	return textInputs(ctx, c, args, func(_ string, r io.Reader) error {
+	atLineStart := true
+	return readTextInputs(ctx, c, args, "cat", func(_ string, r io.Reader) error {
 		return textLines(ctx, r, func(line string) error {
-			lineNumber++
-			return writeText(c.Stdout, fmt.Sprintf("%6d\t%s", lineNumber, line))
+			if atLineStart {
+				lineNumber++
+				line = fmt.Sprintf("%6d\t%s", lineNumber, line)
+			}
+			atLineStart = strings.HasSuffix(line, "\n")
+			return writeText(c.Stdout, line)
 		})
 	})
 }
@@ -139,19 +156,27 @@ func (r textContextReader) Read(p []byte) (int, error) {
 	return r.Reader.Read(p)
 }
 
-func lineCountArgs(args []string) (int, []string, error) {
+func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 	count := 10
-	for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
+	fromStart := false
+	var paths []string
+	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
 		if arg == "--" {
+			paths = append(paths, args...)
 			break
 		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			paths = append(paths, arg)
+			continue
+		}
 		value := strings.TrimPrefix(arg, "-")
+		explicit := true
 		switch {
 		case arg == "-n" || arg == "--lines":
 			if len(args) == 0 {
-				return 0, nil, fmt.Errorf("%s requires a line count", arg)
+				return 0, false, nil, usageErrorf("%s requires a line count", arg)
 			}
 			value = args[0]
 			args = args[1:]
@@ -159,14 +184,24 @@ func lineCountArgs(args []string) (int, []string, error) {
 			value = strings.TrimPrefix(arg, "--lines=")
 		case strings.HasPrefix(arg, "-n"):
 			value = strings.TrimPrefix(arg, "-n")
+		default:
+			if arg[1] < '0' || arg[1] > '9' {
+				return 0, false, nil, usageErrorf("unsupported option %q", arg)
+			}
+			explicit = false
 		}
-		n, err := strconv.Atoi(value)
-		if err != nil || n < 0 || strings.HasPrefix(value, "+") {
-			return 0, nil, fmt.Errorf("invalid line count %q", value)
+		digits := value
+		fromStart = explicit && tail && strings.HasPrefix(value, "+")
+		if explicit && (strings.HasPrefix(value, "+") || (tail && strings.HasPrefix(value, "-"))) {
+			digits = digits[1:]
+		}
+		n, err := strconv.Atoi(digits)
+		if err != nil || n < 0 || strings.HasPrefix(digits, "-") || strings.HasPrefix(digits, "+") {
+			return 0, false, nil, usageErrorf("invalid line count %q", value)
 		}
 		count = n
 	}
-	return count, args, nil
+	return count, fromStart, paths, nil
 }
 
 func lineFileHeader(c *Call, name string, paths []string, index int) error {
@@ -185,13 +220,13 @@ func lineFileHeader(c *Call, name string, paths []string, index int) error {
 }
 
 func headCommand(ctx context.Context, c *Call) error {
-	count, paths, err := lineCountArgs(c.Args)
+	count, _, paths, err := lineCountArgs(c.Args, false)
 	if err != nil {
 		return err
 	}
 	done := errors.New("line limit reached")
 	index := 0
-	return textInputs(ctx, c, paths, func(name string, r io.Reader) error {
+	return readTextInputs(ctx, c, paths, "head", func(name string, r io.Reader) error {
 		if err := lineFileHeader(c, name, paths, index); err != nil {
 			return err
 		}
@@ -218,16 +253,26 @@ func headCommand(ctx context.Context, c *Call) error {
 }
 
 func tailCommand(ctx context.Context, c *Call) error {
-	count, paths, err := lineCountArgs(c.Args)
+	count, fromStart, paths, err := lineCountArgs(c.Args, true)
 	if err != nil {
 		return err
 	}
 	index := 0
-	return textInputs(ctx, c, paths, func(name string, r io.Reader) error {
+	return readTextInputs(ctx, c, paths, "tail", func(name string, r io.Reader) error {
 		if err := lineFileHeader(c, name, paths, index); err != nil {
 			return err
 		}
 		index++
+		if fromStart {
+			skip := max(0, count-1)
+			return textLines(ctx, r, func(line string) error {
+				if skip > 0 {
+					skip--
+					return nil
+				}
+				return writeText(c.Stdout, line)
+			})
+		}
 		if count == 0 {
 			return nil
 		}
@@ -270,7 +315,7 @@ func (counts *wordCounts) add(other wordCounts) {
 func wcCommand(ctx context.Context, c *Call) error {
 	flags, paths, err := textFlags(c.Args, "lwcm")
 	if err != nil {
-		return fmt.Errorf("wc: %w", err)
+		return err
 	}
 	if len(flags) == 0 {
 		flags = "lwc"
@@ -291,7 +336,7 @@ func wcCommand(ctx context.Context, c *Call) error {
 		return writeText(c.Stdout, strings.Join(fields, " ")+"\n")
 	}
 	var total wordCounts
-	if err := textInputs(ctx, c, paths, func(name string, r io.Reader) error {
+	err = readTextInputs(ctx, c, paths, "wc", func(name string, r io.Reader) error {
 		counts, err := countText(ctx, r, strings.ContainsRune(flags, 'w'), strings.ContainsRune(flags, 'm'))
 		if err != nil {
 			return err
@@ -301,13 +346,16 @@ func wcCommand(ctx context.Context, c *Call) error {
 			name = ""
 		}
 		return printCounts(name, counts)
-	}); err != nil {
+	})
+	if err != nil && err != Exit(1) {
 		return err
 	}
 	if len(paths) > 1 {
-		return printCounts("total", total)
+		if writeErr := printCounts("total", total); writeErr != nil {
+			return writeErr
+		}
 	}
-	return nil
+	return err
 }
 
 func countText(ctx context.Context, r io.Reader, countWords, countChars bool) (wordCounts, error) {
@@ -352,26 +400,30 @@ func countText(ctx context.Context, r io.Reader, countWords, countChars bool) (w
 
 func textFlags(args []string, allowed string) (string, []string, error) {
 	var flags strings.Builder
-	for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
-		arg := args[0]
-		args = args[1:]
+	var paths []string
+	for i, arg := range args {
 		if arg == "--" {
+			paths = append(paths, args[i+1:]...)
 			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			paths = append(paths, arg)
+			continue
 		}
 		for _, flag := range arg[1:] {
 			if !strings.ContainsRune(allowed, flag) {
-				return "", nil, fmt.Errorf("unsupported option %s", arg)
+				return "", nil, usageErrorf("unsupported option %q", arg)
 			}
 			flags.WriteRune(flag)
 		}
 	}
-	return flags.String(), args, nil
+	return flags.String(), paths, nil
 }
 
 func sortCommand(ctx context.Context, c *Call) error {
 	flags, paths, err := textFlags(c.Args, "rnu")
 	if err != nil {
-		return fmt.Errorf("sort: %w", err)
+		return err
 	}
 	type sortLine struct {
 		line string
@@ -467,10 +519,10 @@ func compareDecimalSortKey(a, b decimalSortKey) int {
 func uniqCommand(ctx context.Context, c *Call) error {
 	flags, paths, err := textFlags(c.Args, "cdu")
 	if err != nil {
-		return fmt.Errorf("uniq: %w", err)
+		return err
 	}
 	if len(paths) > 1 {
-		return errors.New("uniq: expected at most one input file")
+		return usageErrorf("expected at most one input file")
 	}
 	var previous string
 	count := 0

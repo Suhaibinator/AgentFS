@@ -69,7 +69,8 @@ func TestWorkersReadOutputWithoutExecutingAgain(t *testing.T) {
 	line := strings.Repeat("<&", 500)
 	command := "echo ran >> /runs; echo '" + line + "'; unknown-command; echo done"
 	first := execRequest(t, writer, scope, "execute", agentfs.Request{Command: command})
-	combined := line + "\nunknown-command: command not found\ndone\n"
+	const unknownDiagnostic = "unknown-command: command not found (use help to list available commands)\n"
+	combined := line + "\n" + unknownDiagnostic + "done\n"
 	encoded, err := json.Marshal(first)
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +91,7 @@ func TestWorkersReadOutputWithoutExecutingAgain(t *testing.T) {
 	}{
 		{"next-page", agentfs.OutputOptions{Offset: first.NextOffset, Limit: 4}, first.NextOffset, combined[first.NextOffset : first.NextOffset+4], true},
 		{"tail", agentfs.OutputOptions{Tail: true, Limit: 5}, int64(len(combined) - 5), "done\n", false},
-		{"stderr", agentfs.OutputOptions{Stream: "stderr"}, 0, "unknown-command: command not found\n", false},
+		{"stderr", agentfs.OutputOptions{Stream: "stderr"}, 0, unknownDiagnostic, false},
 		{"stdout", agentfs.OutputOptions{Stream: "stdout", Offset: int64(len(line) + 1)}, int64(len(line) + 1), "done\n", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {

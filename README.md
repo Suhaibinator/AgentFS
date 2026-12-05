@@ -107,16 +107,25 @@ Keep URLs, credentials, repository names, and mount config under host control. A
 
 | Commands | Examples and behavior |
 | --- | --- |
+| `help` | List registered commands. Use `help NAME` to see a command's supported form. |
 | `pwd`, `cd`, `ls`, `tree`, `find` | `ls -la /backend`, `tree -L 2`, `find . -name '*.go'` |
-| `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `sort`, `uniq` | `rg -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
+| `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `sort`, `uniq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
 | `echo`, `true`, `false` | Write text and control conditional execution. |
 | `mkdir`, `rm`, `cp`, `mv`, `sed`, `apply_patch` | `mkdir -p /scratch`, `sed -i 's/old/new/g' file.txt`, `apply_patch < /scratch/edit.patch` |
 | `git status`, `git diff`, `git log`, `git show`, `git branch` | Inspect the mount from any directory within it. `git diff` compares the working tree with the index. `git diff --cached` compares the index with HEAD. `git log --oneline -n 5` includes pending commits. `git show HEAD:path/to/file` reads the committed version. |
 | `git checkout`, `git add`, `git commit`, `git push` | Checkout an existing branch from a clean workspace. Stage snapshots with `git add <path>` or `git add -A`. Save staged content locally with `git commit -m 'Update docs'`. Publish pending commits to the checked-out branch with `git push`. |
 
-Shell syntax includes quoting, session variable assignment, variable expansion including `$?` and `$PWD`, filename globs, pipelines, `&&`, `||`, command separators, redirection, and here-documents. Quote the here-document delimiter to preserve its body verbatim. For example, `cd /backend && rg -n TODO . | head -20` returns the first twenty lines of the search output and persists the directory change. Pipeline stages buffer their output up to an intermediate byte limit. The last stage provides the pipeline's exit status. Directory and environment changes in pipeline stages are scoped to that stage.
+Shell syntax includes quoting, session variable assignment, variable expansion including `$?` and `$PWD`, filename globs, pipelines, `&&`, `||`, command separators, redirection, and here-documents. Quote the here-document delimiter to preserve its body verbatim. For example, `cd /backend && rg --no-ignore -n TODO . | head -20` returns the first twenty lines of the search output and persists the directory change. Pipeline stages buffer their output up to an intermediate byte limit. The last stage provides the pipeline's exit status. Directory and environment changes in pipeline stages are scoped to that stage.
 
-Each command implements a subset of the corresponding Unix utility's options. Search uses Go regular expressions or fixed strings and reports status 1 for no matches. `rg` skips hidden paths during recursive traversal by default. Ignore-file rules and regex backreferences are outside the supported search syntax. `apply_patch` accepts the `*** Begin Patch` and `*** End Patch` format with add, update, and delete directives. The shell supports registered Go commands and has no facility to run arbitrary binaries, command substitutions, shell functions, or loops. Git supports the subcommands above with restricted options. There is no merge, rebase, force push, or branch creation via the shell. To switch branches, finish or clear outstanding working changes, staged changes, and unpublished commits first.
+Each command implements a subset of the corresponding Unix utility's options. `rg` and `grep` use Go regular expressions or fixed strings. They return status 1 for no matches and status 2 for errors such as an invalid pattern. Regex backreferences are unsupported. The `rg` command also rejects Unicode word boundary assertions (`\b` and `\B`), nested character classes, and character class set operations. Use `rg -w PATTERN` for whole-word matching.
+
+`grep` and `rg` report status 2 when a searched input contains a NUL byte. Use `-a` or `--text` to search those inputs as text and retain NUL bytes in matching output. For pipelines and other streams, matches written before the error can still appear in the output.
+
+By default, recursive `rg` stops with status 2 if it encounters applicable ignore rules. This includes a nonempty or symlinked `.ignore`, `.rgignore`, or repository `.gitignore`. A `.gitignore` at the mount root can affect a search started in a subdirectory. Output may contain matches from paths visited before the error. Use `rg --no-ignore -n TODO .` to search the directory without ignore rules. Use `rg -n TODO README.md` to search an explicit file, which bypasses ignore processing. Recursive searches still skip hidden paths unless you pass `--hidden`.
+
+Use explicit commands or pipelines for repeated operations. For example, use `find` to list matching paths, then pass them to a command that accepts several file arguments. For common `awk` and `cut` tasks, use `grep` or `rg` to filter lines and `sed` substitutions to extract delimited fields. Use `git diff` to review changes in a mounted repository. AgentFS rejects unsupported compound shell syntax such as loops and function definitions before executing the script.
+
+`apply_patch` accepts the `*** Begin Patch` and `*** End Patch` format with add, update, and delete directives. The shell supports registered Go commands. Git supports the subcommands above with restricted options. To switch branches, finish or clear outstanding working changes, staged changes, and unpublished commits first.
 
 For example, edit a file and save a local commit in one tool call.
 
@@ -128,6 +137,14 @@ git commit -m 'Update docs'
 ```
 
 Run `git push` in a subsequent call when the host grants publication. Unstaged changes remain in the workspace.
+
+### Unix compatibility tests
+
+Run `go test -race -count=1 ./...` with Git, ripgrep, and tree available on `PATH`. The conformance suite runs reviewed commands in temporary directories using the native noninteractive shell. It compares command output, success or failure, diagnostics presence, the final working directory, file contents, types, permissions, and link targets. The same native observation checks a scratch workspace and a repository mount reopened from serialized state. Git tests use disposable local repositories and file-only pushes.
+
+The suite includes all one-, two-, and three-operation sequences over seven file and directory edits, plus seeded search, pipeline, staging, and diff cases. CI runs the suite on Linux and macOS. Individual cases identify platform-specific reference spellings and presentation comparisons, such as padding in `wc`, tree summary lines, and native Git object IDs.
+
+Multi-operand edits roll back on failure. Recursive copy and move preserve symlinks as entries, including dangling links. Reads and writes through a symlink are refused. Long listings expose virtual modes and names. Ownership and timestamps, arbitrary executable files, and the full GNU or BSD option sets are outside the virtual workspace model.
 
 ## Register the tool and bind session storage
 
@@ -144,7 +161,7 @@ Register `agentfs.ToolName` with `agentfs.ToolDescription`, `agentfs.InputSchema
 Send one command to get an exit code, `output_id`, and the first page of output.
 
 ```json
-{"command":"cd /backend && rg -n TODO .","limit":256}
+{"command":"cd /backend && rg --no-ignore -n TODO .","limit":256}
 ```
 
 When `has_more` is true, use the returned ID to continue reading the same stream. Use `continue_at` if it is present, or use `next_offset`. This example assumes the first page returned offset 256 as its next position.

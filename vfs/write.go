@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
 	"path"
 	"strings"
 )
@@ -20,10 +21,21 @@ func (f *FS) WriteFileMode(ctx context.Context, p string, data []byte, mode fs.F
 	return f.writeFile(ctx, p, data, mode.Perm(), false)
 }
 
+// WriteLink stores the link target as a Git blob without resolving it.
+func (f *FS) WriteLink(ctx context.Context, p string, data []byte, mode fs.FileMode) error {
+	if mode.Type() != fs.ModeSymlink {
+		return pathErr("write link", p, fs.ErrInvalid)
+	}
+	return f.writeFile(ctx, p, data, fs.ModeSymlink|mode.Perm(), false)
+}
+
 func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileMode, preserve bool) error {
-	a, err := f.checkedPath(ctx, p)
+	a, err := f.checkedPath(ctx, p, true)
 	if err != nil {
 		return err
+	}
+	if directoryOperand(p) {
+		return pathErr("write", p, errors.New("not a regular file path"))
 	}
 	if err := f.requireDir(ctx, path.Dir(a)); err != nil {
 		return err
@@ -31,8 +43,8 @@ func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileM
 	current, err := f.Stat(ctx, a)
 	switch {
 	case err == nil:
-		if !current.Mode.IsRegular() {
-			return pathErr("write", a, errors.New("not a regular file"))
+		if !current.Mode.IsRegular() && !(mode.Type() == fs.ModeSymlink && current.Mode.Type() == fs.ModeSymlink) {
+			return pathErr("write", a, errors.New("unsupported destination file type"))
 		}
 		if preserve {
 			mode = current.Mode.Perm()
@@ -45,10 +57,40 @@ func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileM
 }
 
 func (f *FS) Mkdir(ctx context.Context, p string, parents bool) error {
-	a, err := f.checkedPath(ctx, p)
+	if !parents || !strings.Contains(p, "..") {
+		a, err := f.checkedPath(ctx, p, true)
+		if err != nil {
+			return err
+		}
+		if !parents && path.Base(p) == "." {
+			if err := f.requireDir(ctx, p); err != nil {
+				return err
+			}
+			return pathErr("mkdir", p, fs.ErrExist)
+		}
+		return f.mkdirPath(ctx, a, parents)
+	}
+	a, err := f.absolutePath(ctx, p)
 	if err != nil {
 		return err
 	}
+	staged := *f
+	state := *f.State
+	state.Overlay = maps.Clone(state.Overlay)
+	staged.State = &state
+	if err := f.checkParentTraversal(p, func(dir string) error {
+		return staged.mkdirPath(ctx, dir, true)
+	}); err != nil {
+		return err
+	}
+	if err := staged.mkdirPath(ctx, a, true); err != nil {
+		return err
+	}
+	f.State.Overlay = state.Overlay
+	return nil
+}
+
+func (f *FS) mkdirPath(ctx context.Context, a string, parents bool) error {
 	var missing []string
 	for dir := a; ; dir = path.Dir(dir) {
 		e, err := f.Stat(ctx, dir)
@@ -77,7 +119,7 @@ func (f *FS) Mkdir(ctx context.Context, p string, parents bool) error {
 // tracked path, allowing later mkdir to recreate an empty directory and git
 // add to stage the underlying file removals independently.
 func (f *FS) Remove(ctx context.Context, p string, recursive bool) error {
-	a, err := f.checkedPath(ctx, p)
+	a, err := f.checkedPath(ctx, p, true)
 	if err != nil {
 		return err
 	}
@@ -86,6 +128,11 @@ func (f *FS) Remove(ctx context.Context, p string, recursive bool) error {
 	}
 	if a == f.State.Cwd || strings.HasPrefix(f.State.Cwd, dirPrefix(a)) {
 		return pathErr("remove", a, errors.New("directory contains the working directory"))
+	}
+	if directoryOperand(p) {
+		if err := f.requireDir(ctx, p); err != nil {
+			return err
+		}
 	}
 	stack := []string{a}
 	tracked := make(map[string]bool)

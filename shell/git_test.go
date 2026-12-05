@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"strings"
 	"testing"
@@ -156,6 +157,166 @@ func TestGitPreservesRemovalOfStagedAddition(t *testing.T) {
 	}
 	if got := gitRun(t, ctx, filesystem, "status", "--short"); got != " D new.txt\n" {
 		t.Fatalf("status = %q", got)
+	}
+}
+
+func TestGitStatusReportsRecreatedPathAfterStagedDeletion(t *testing.T) {
+	ctx := context.Background()
+	filesystem, _, _ := gitFixture(t)
+	if err := filesystem.Remove(ctx, "file.txt", false); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ctx, filesystem, "add", "file.txt")
+	var out bytes.Buffer
+	if err := runGit(ctx, &Call{FS: filesystem, Args: []string{"add", "file.txt"}, Stdout: &out}); err == nil {
+		t.Fatal("missing path that was removed from the index matched again")
+	}
+	for _, name := range []string{"file.txt", "a b", "with\ttab"} {
+		if err := filesystem.WriteFile(ctx, name, []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := "D  file.txt\n?? \"a b\"\n?? file.txt\n?? \"with\\ttab\"\n"
+	if got := gitRun(t, ctx, filesystem, "status", "--short"); got != want {
+		t.Errorf("status = %q, want %q", got, want)
+	}
+	if got := gitRun(t, ctx, filesystem, "diff"); got != "" {
+		t.Errorf("working diff includes an untracked file: %q", got)
+	}
+	gitRun(t, ctx, filesystem, "add", "--all", "file.txt")
+	if got := gitRun(t, ctx, filesystem, "status", "--porcelain"); got != "M  file.txt\n?? \"a b\"\n?? \"with\\ttab\"\n" {
+		t.Errorf("status after restaging = %q", got)
+	}
+}
+
+func TestGitReportsFileTypeChange(t *testing.T) {
+	ctx := context.Background()
+	filesystem, provider, initial := gitFixture(t)
+	tip, err := provider.Publish(ctx, "project", "main", initial, []scm.Change{
+		{Path: "link", Mode: fs.ModeSymlink, Data: []byte("file.txt")},
+	}, "add link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := filesystem.State.Mounts["/project"]
+	mount.Commit = tip
+	filesystem.State.Mounts["/project"] = mount
+	if err := filesystem.Remove(ctx, "link", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := filesystem.WriteFile(ctx, "link", []byte("file.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitRun(t, ctx, filesystem, "status", "--short"); got != " T link\n" {
+		t.Errorf("working status = %q", got)
+	}
+	gitRun(t, ctx, filesystem, "add", "link")
+	if got := gitRun(t, ctx, filesystem, "status", "--short"); got != "T  link\n" {
+		t.Errorf("staged status = %q", got)
+	}
+	diff := gitRun(t, ctx, filesystem, "diff", "--cached")
+	if !strings.Contains(diff, "deleted file mode 120000") || !strings.Contains(diff, "new file mode 100644") {
+		t.Errorf("staged diff = %q", diff)
+	}
+}
+
+func TestGitDiffSeparatesDistantEdits(t *testing.T) {
+	ctx := context.Background()
+	filesystem, _, _ := gitFixture(t)
+	var initial strings.Builder
+	for i := 1; i <= 24; i++ {
+		fmt.Fprintf(&initial, "line %d\n", i)
+	}
+	if err := filesystem.WriteFile(ctx, "file.txt", []byte(initial.String())); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ctx, filesystem, "add", "file.txt")
+	info := gitRun(t, ctx, filesystem, "commit", "-m", "First subject line\nSecond subject line\n\nBody")
+	if !strings.Contains(info, "First subject line Second subject line\n") {
+		t.Errorf("commit output = %q", info)
+	}
+	if got := gitRun(t, ctx, filesystem, "log", "--oneline", "-1"); !strings.Contains(got, "First subject line Second subject line\n") {
+		t.Errorf("log output = %q", got)
+	}
+	changed := strings.NewReplacer("line 2\n", "second\n", "line 23\n", "second to last\n").Replace(initial.String())
+	if err := filesystem.WriteFile(ctx, "file.txt", []byte(changed)); err != nil {
+		t.Fatal(err)
+	}
+	want := "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n" +
+		"@@ -1,5 +1,5 @@\n line 1\n-line 2\n+second\n line 3\n line 4\n line 5\n" +
+		"@@ -20,5 +20,5 @@\n line 20\n line 21\n line 22\n-line 23\n+second to last\n line 24\n"
+	if got := gitRun(t, ctx, filesystem, "diff"); got != want {
+		t.Errorf("diff = %q, want %q", got, want)
+	}
+}
+
+func TestGitPathFormsFromSubdirectory(t *testing.T) {
+	ctx := context.Background()
+	filesystem, _, _ := gitFixture(t)
+	filesystem.State.Cwd = "/project/dir"
+	for ref, want := range map[string]string{
+		"HEAD:file.txt":    "base\n",
+		"HEAD:./file.txt":  "old\n",
+		"HEAD:../file.txt": "base\n",
+	} {
+		if got := gitRun(t, ctx, filesystem, "show", ref); got != want {
+			t.Errorf("show %s = %q, want %q", ref, got, want)
+		}
+	}
+	if err := filesystem.WriteFile(ctx, "file.txt", []byte("changed")); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "file.txt/"},
+		{"add", "file.txt", "file.txt/."},
+		{"show", "HEAD:./file.txt/"},
+		{"show", "HEAD:dir/../file.txt"},
+	} {
+		var out bytes.Buffer
+		if err := runGit(ctx, &Call{FS: filesystem, Args: args, Stdout: &out}); err == nil {
+			t.Errorf("git %v unexpectedly succeeded", args)
+		}
+	}
+	if got := gitRun(t, ctx, filesystem, "status", "--porcelain"); got != " M dir/file.txt\n" {
+		t.Errorf("status = %q", got)
+	}
+}
+
+func TestGitRejectsUnsupportedArgumentsWithUsage(t *testing.T) {
+	ctx := context.Background()
+	filesystem, _, _ := gitFixture(t)
+	if err := filesystem.WriteFile(ctx, "file.txt", []byte("working")); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ctx, filesystem, "add", "file.txt")
+	for _, tc := range []struct {
+		args     []string
+		rejected string
+		want     string
+	}{
+		{[]string{"--no-pager", "status"}, "--no-pager", "git status --short"},
+		{[]string{"reset", "--hard"}, "reset", "git status --short"},
+		{[]string{"status", "--ignored"}, "--ignored", "git status --short"},
+		{[]string{"diff", "--name-only"}, "--name-only", "git diff --cached"},
+		{[]string{"log", "--all"}, "--all", "git log --oneline -n 5"},
+		{[]string{"show", "--stat"}, "--stat", "git show HEAD"},
+		{[]string{"show", ":file.txt"}, ":file.txt", "git diff --cached"},
+		{[]string{"show", "HEAD~1"}, "HEAD~1", "git log -n 5"},
+		{[]string{"branch", "-a"}, "-a", "git branch --list"},
+		{[]string{"checkout", "-b", "new"}, "-b", "git checkout branch"},
+		{[]string{"add", "-u"}, "-u", "git add <path>"},
+		{[]string{"add", "--", ":(glob)file.txt"}, ":(glob)file.txt", "git add <path>"},
+		{[]string{"commit", "--amend"}, "--amend", "git commit -m message"},
+		{[]string{"push", "--force"}, "--force", "git push"},
+	} {
+		var out bytes.Buffer
+		err := runGit(ctx, &Call{FS: filesystem, Args: tc.args, Stdout: &out})
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), tc.rejected) || out.Len() != 0 {
+			t.Errorf("git %v returned output %q and error %v, want error with %q and %q", tc.args, out.String(), err, tc.rejected, tc.want)
+		}
+	}
+	if got := gitRun(t, ctx, filesystem, "status", "--short"); got != "M  file.txt\n" {
+		t.Errorf("status after rejected commands = %q", got)
 	}
 }
 
