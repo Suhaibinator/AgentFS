@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,14 +119,14 @@ func TestStateFileChecks(t *testing.T) {
 	// :reset refuses to replace a file that stopped being a state file.
 	state := filepath.Join(dir, "state.json")
 	want(t, shellRun(t, "", "--state", state, "-c", "true"), "", 0)
-	ws, err := openWorkspace(state, nil, os.Stderr)
+	ws, err := openWorkspace(state, nil, defaultMaxImportBytes, os.Stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(state, []byte("not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := ws.reset(); err == nil || !strings.Contains(err.Error(), state+" is not an AgentFS state file") {
+	if err := ws.reset(io.Discard); err == nil || !strings.Contains(err.Error(), state+" is not an AgentFS state file") {
 		t.Fatalf("reset over a foreign file: %v", err)
 	}
 	if _, _, err := ws.run(context.Background(), "true", 0, os.Stdout, os.Stderr); err == nil || ws.cwd != "?" {
@@ -161,7 +162,7 @@ func TestStateFileChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	want(t, shellRun(t, "", "--state", state, "-c", "true"), "", 0)
-	ws, err = openWorkspace(state, nil, os.Stderr)
+	ws, err = openWorkspace(state, nil, defaultMaxImportBytes, os.Stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +264,7 @@ func TestInteractivePrompt(t *testing.T) {
 }
 
 func TestInterruptDiscardsChangesAndTypeahead(t *testing.T) {
-	ws, err := openWorkspace(statePath(t), nil, os.Stderr)
+	ws, err := openWorkspace(statePath(t), nil, defaultMaxImportBytes, os.Stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,12 +338,22 @@ func TestMountGitWorkflow(t *testing.T) {
 	want(t, run("cd /repo && "+subjects+" && git status --short && cat README.md\n"), "Add world\nInitial commit\nhello\nworld\n", 0)
 	got = shellRun(t, "cat /repo/README.md\n", "--state", state, "--mount", "/repo="+dir)
 	want(t, got, "hello\nworld\n", 0)
-	if !strings.Contains(got.stderr, "ignoring --mount /repo") {
-		t.Fatalf("no note about the ignored mount: %q", got.stderr)
+	if got.stderr != "" {
+		t.Fatalf("note for the same directory: %q", got.stderr)
+	}
+	other := t.TempDir()
+	got = shellRun(t, "cat /repo/README.md\n", "--state", state, "--mount", "/repo="+other)
+	want(t, got, "hello\nworld\n", 0)
+	if !strings.Contains(got.stderr, "ignoring --mount /repo="+other+": the session mounts /repo from "+dir) {
+		t.Fatalf("no warning about the ignored mount: %q", got.stderr)
 	}
 
-	// :reset imports the recorded directory again.
-	want(t, run(":reset\ncd /repo && "+subjects+" && cat README.md\n"), "Initial commit\nchanged on the host\n", 0)
+	// :reset imports the recorded directory again and names it.
+	got = run(":reset\ncd /repo && " + subjects + " && cat README.md\n")
+	want(t, got, "Initial commit\nchanged on the host\n", 0)
+	if !strings.Contains(got.stderr, "importing /repo from "+dir+"\n") {
+		t.Fatalf("reset did not name the directory: %q", got.stderr)
+	}
 
 	if data, err := os.ReadFile(filepath.Join(dir, "README.md")); err != nil || string(data) != "changed on the host\n" {
 		t.Fatalf("host file changed: %q, %v", data, err)
@@ -452,7 +463,7 @@ func TestPromptsOnTerminalStdout(t *testing.T) {
 
 	// With prompts on stdout, as for a terminal, the banner and
 	// diagnostics stay on stderr.
-	ws, err := openWorkspace(statePath(t), nil, &stderr)
+	ws, err := openWorkspace(statePath(t), nil, defaultMaxImportBytes, &stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,4 +476,107 @@ func TestPromptsOnTerminalStdout(t *testing.T) {
 	if !strings.Contains(stderr.String(), "nosuch: command not found") || strings.Contains(stderr.String(), "agentfs:/") {
 		t.Fatalf("stderr %q", stderr.String())
 	}
+}
+
+func TestUnreadableFiles(t *testing.T) {
+	dir := t.TempDir()
+	wantError(t, shellRun(t, "", "--state", dir, "-c", "true"), 1, dir+" is not a regular file")
+	if os.Geteuid() == 0 {
+		t.Skip("root can read files without read permission")
+	}
+	state := filepath.Join(dir, "state.json")
+	want(t, shellRun(t, "", "--state", state, "--mount", "/repo="+t.TempDir(), "-c", "cd /tmp"), "", 0)
+	for _, name := range []string{state, state + remoteSuffix} {
+		before, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(name, 0o200); err != nil {
+			t.Fatal(err)
+		}
+		wantError(t, shellRun(t, "", "--state", state, "-c", "true"), 1, name+": permission denied")
+		if err := os.Chmod(name, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if after, _ := os.ReadFile(name); !bytes.Equal(after, before) {
+			t.Fatalf("%s was replaced", name)
+		}
+	}
+	want(t, shellRun(t, "", "--state", state, "-c", "pwd"), "/tmp\n", 0)
+}
+
+func TestSessionsShareRemote(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{"a": "1\n"})
+	state := statePath(t)
+	want(t, shellRun(t, "", "--state", state, "--mount", "/repo="+dir, "-c", "true"), "", 0)
+	before, err := os.ReadFile(state + remoteSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := openWorkspace(state, nil, defaultMaxImportBytes, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := openWorkspace(state, nil, defaultMaxImportBytes, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(w *workspace, script string) (string, string, error) {
+		var stdout, stderr bytes.Buffer
+		_, _, err := w.run(context.Background(), script, 0, &stdout, &stderr)
+		return stdout.String(), stderr.String(), err
+	}
+	if out, errOut, err := run(a, "cd /repo && echo 2 > a && git add a && git commit -m two >/dev/null && git push >/dev/null"); err != nil || errOut != "" {
+		t.Fatalf("push in A: %q, %q, %v", out, errOut, err)
+	}
+	if out, errOut, err := run(b, "cat /repo/a && cd /repo && git log --oneline | wc -l"); err != nil || out != "2\n2\n" {
+		t.Fatalf("B after A pushed: %q, %q, %v", out, errOut, err)
+	}
+
+	// An older remote file lacks the pushed commit.
+	if err := os.WriteFile(state+remoteSuffix, before, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := run(b, "ls /repo"); err == nil || !strings.Contains(err.Error(), "doesn't contain commit") || !strings.Contains(err.Error(), "for /repo; another session may have changed it") {
+		t.Fatalf("B with an older remote file: %v", err)
+	}
+	wantError(t, shellRun(t, "", "--state", state, "-c", "true"), 1, "doesn't contain commit")
+}
+
+func TestNewStateKeepsRepositories(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{"a": "1\n"})
+	state := statePath(t)
+	want(t, shellRun(t, "", "--state", state, "--mount", "/repo="+dir, "-c", "cd /repo && echo 2 > a && git add a && git commit -m two >/dev/null && git push >/dev/null"), "", 0)
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	want(t, shellRun(t, "", "--state", state, "-c", "pwd && cat /repo/a && cd /repo && git status --short && "+subjects), "/\n2\ntwo\nInitial commit\n", 0)
+	got := shellRun(t, ":reset\ncat /repo/a\n", "--state", state)
+	want(t, got, "1\n", 0)
+	if !strings.Contains(got.stderr, "importing /repo from "+dir) {
+		t.Fatalf("sources were lost: %q", got.stderr)
+	}
+}
+
+func TestResetUsesOnlyThisRunsMounts(t *testing.T) {
+	a, c := t.TempDir(), t.TempDir()
+	writeTree(t, a, map[string]string{"x": "a\n"})
+	writeTree(t, c, map[string]string{"x": "c\n"})
+	state := statePath(t)
+	want(t, shellRun(t, "", "--state", state, "--mount", "/a="+a, "-c", "true"), "", 0)
+	got := shellRun(t, ":reset\nls /\n", "--state", state, "--mount", "/c="+c)
+	want(t, got, "c\nscratch\ntmp\n", 0)
+	if !strings.Contains(got.stderr, "importing /c from "+c+"\n") || strings.Contains(got.stderr, "importing /a") {
+		t.Fatalf("reset imports: %q", got.stderr)
+	}
+}
+
+func TestMaxImport(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{"big": strings.Repeat("x", 3<<19)})
+	wantError(t, shellRun(t, "", "--state", statePath(t), "--max-import", "1", "--mount", "/r="+dir, "-c", "true"), 1, "more than 1 MiB")
+	want(t, shellRun(t, "", "--state", statePath(t), "--max-import", "2", "--mount", "/r="+dir, "-c", "wc -c < /r/big"), "1572864\n", 0)
+	wantError(t, shellRun(t, "", "--state", statePath(t), "--max-import", "0", "-c", "true"), 2, "--max-import")
 }

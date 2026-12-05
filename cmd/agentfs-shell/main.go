@@ -26,7 +26,8 @@ import (
 const helpText = `AgentFS shell: commands run in a virtual workspace and never touch host files.
 
   :help    show this help
-  :reset   start a fresh workspace, importing the mounted directories again
+  :reset   start a fresh workspace, importing this run's --mount directories,
+           or else the directories the session came from
   :quit    exit (or Ctrl-D, or exit [N])
 
 Type help for the supported commands and help syntax for the shell syntax.
@@ -35,10 +36,13 @@ carry over to the next line; set -e and other shell options do not.
 Ctrl-C stops a running command and discards its changes.
 
 The session is saved in the state file (%[1]s) after every command, and its
-repositories in %[1]s` + remoteSuffix + `. The next run continues where you
-left off, with or without --mount flags. --mount PATH=DIR imports DIR's files
-as one commit on branch main of a repository mounted at PATH, when a session
-is created or reset. git commit and git push persist between runs.
+repositories in %[1]s` + remoteSuffix + `, which holds a full copy of every
+imported file. The next run continues where you left off, with or without
+--mount flags. --mount PATH=DIR imports DIR's files as one commit on branch
+main of a repository mounted at PATH, for paths the session does not mount
+yet. Imports are capped at --max-import MiB (default 64). git commit and
+git push persist between runs. Without the state file, the next run starts a
+fresh workspace on the saved repositories.
 
 There is no history or arrow-key editing. For both, run: rlwrap agentfs-shell
 A macOS terminal accepts at most 1024 bytes in a typed or pasted line; use
@@ -56,7 +60,8 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	statePath := flags.String("state", "agentfs-state.json", "workspace state `file`")
 	script := flags.String("c", "", "run `script` and exit with its status")
 	var mounts mountFlags
-	flags.Var(&mounts, "mount", "import host directory DIR as a Git repository at PATH, when creating a session (`PATH=DIR`, repeatable)")
+	flags.Var(&mounts, "mount", "import host directory DIR as a Git repository at PATH (`PATH=DIR`, repeatable)")
+	maxImport := flags.Int64("max-import", defaultMaxImportBytes>>20, "import at most `MiB` of files at once")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -64,14 +69,18 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		fmt.Fprintf(stderr, "agentfs-shell: unexpected argument %q\n", flags.Arg(0))
 		return 2
 	}
-	ws, err := openWorkspace(*statePath, mounts, stderr)
+	if *maxImport <= 0 || *maxImport > 1<<20 {
+		fmt.Fprintln(stderr, "agentfs-shell: --max-import must be between 1 and 1048576 MiB")
+		return 2
+	}
+	ws, err := openWorkspace(*statePath, mounts, *maxImport<<20, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "agentfs-shell: %v\n", err)
 		return 1
 	}
 	s := &session{ws: ws, stdout: stdout, stderr: stderr}
 	if isSet(flags, "c") {
-		ws.startOver = "remove " + ws.statePath + " to start over"
+		ws.startOver = "Remove " + ws.statePath + " to start a fresh workspace on the saved repositories"
 		s.execute(ctx, *script)
 		return s.status
 	}
@@ -189,7 +198,7 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 				fmt.Fprintf(s.stdout, helpText, s.ws.statePath)
 				continue
 			case ":reset":
-				if err := s.ws.reset(); err != nil {
+				if err := s.ws.reset(s.stderr); err != nil {
 					fmt.Fprintf(s.stderr, "agentfs-shell: %v\n", err)
 					s.status = 1
 				} else {
