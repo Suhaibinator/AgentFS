@@ -20,6 +20,7 @@ type switchFixture struct {
 	base, tip  string
 	failLog    bool
 	failReadIn bool
+	failTags   bool
 }
 
 // The fixture is on main at "Second commit". v1.0 and the branch other point
@@ -63,6 +64,13 @@ func (p failingProvider) Log(ctx context.Context, repo, commit string, limit int
 		return nil, errors.New("log unavailable")
 	}
 	return p.Memory.Log(ctx, repo, commit, limit)
+}
+
+func (p failingProvider) Resolve(ctx context.Context, repo, ref string) (string, error) {
+	if p.f.failTags && strings.HasPrefix(ref, "refs/tags/") {
+		return "", errors.New("SCM API returned HTTP 403: rate limit exceeded")
+	}
+	return p.Memory.Resolve(ctx, repo, ref)
 }
 
 func (p failingProvider) ReadDir(ctx context.Context, repo, commit, dir string) ([]scm.Entry, error) {
@@ -480,4 +488,20 @@ func TestGitCheckoutClearsWorkspaceEdits(t *testing.T) {
 	if data, err := f.fs.ReadFile(f.ctx, "new/x"); err != nil || string(data) != "x\n" {
 		t.Fatalf("branch file = %q, %v", data, err)
 	}
+}
+
+// The same-name tag lookup only feeds the ambiguity warning, so its failure
+// must not block switching to a branch that resolved.
+func TestGitCheckoutBranchIgnoresTagLookupFailure(t *testing.T) {
+	f := newSwitchFixture(t)
+	onMain := f.mount()
+	f.ok("checkout", "-q", "v1.0")
+	f.failTags = true
+	f.ok("checkout", "main")
+	f.expectHead("branch after failed tag lookup", onMain)
+	f.ok("switch", "main")
+	if _, stderr, err := f.git("checkout", "v2.0"); err == nil {
+		t.Fatalf("tag checkout with failing tag lookup succeeded: %s", stderr)
+	}
+	f.expectHead("failed tag checkout", onMain)
 }

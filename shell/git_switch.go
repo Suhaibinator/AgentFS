@@ -185,9 +185,11 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 		if err != nil {
 			return target, false, err
 		}
-		// Git warns when the name is also a tag.
-		_, ambiguous, err := tagCommit(ref)
-		return gitTarget{kind: "branch", commit: id, name: ref, ambiguous: ambiguous}, err == nil, err
+		// Git warns when the name is also a tag. The lookup only affects
+		// the warning and a detached label, so a provider error here must
+		// not block switching to a branch that already resolved.
+		_, ambiguous, _ := tagCommit(ref)
+		return gitTarget{kind: "branch", commit: id, name: ref, ambiguous: ambiguous}, true, nil
 	}
 	for _, prefix := range []string{"refs/heads/", "heads/"} {
 		if name, ok := strings.CutPrefix(ref, prefix); ok && name != "" {
