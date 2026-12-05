@@ -37,7 +37,6 @@ func TestAdversarialShellSyntaxRound2(t *testing.T) {
 		{"group_two_heads_share_offset", `{ head -n 1; head -n 1; } < a.txt`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			knownGap(t)
 			runOracle(t, oracleCase{script: tc.script, exactStatus: true, bash: bashCases[tc.name]})
 		})
 	}

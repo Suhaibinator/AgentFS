@@ -19,7 +19,7 @@ func usageErrorf(format string, args ...any) error {
 }
 
 var commandForms = map[string]string{
-	"help":        "help [COMMAND]",
+	"help":        "help [COMMAND|syntax]",
 	"pwd":         "pwd [-LP]",
 	"cd":          "cd [-LP] [PATH|-]",
 	"ls":          "ls [-1aAdl] [PATH ...]",
@@ -36,6 +36,11 @@ var commandForms = map[string]string{
 	"echo":        "echo [-neE] [TEXT ...]",
 	"true":        "true",
 	"false":       "false",
+	"test":        "test [EXPRESSION]",
+	"[":           "[ [EXPRESSION] ]",
+	"printf":      "printf FORMAT [ARG ...]",
+	"read":        "read [-r] [--] [NAME ...]",
+	"local":       "local [--] [NAME[=VALUE] ...]",
 	"mkdir":       "mkdir [-p] PATH ...",
 	"rm":          "rm [-frR] PATH ...",
 	"cp":          "cp [-frR] SOURCE ... DEST",
@@ -44,8 +49,12 @@ var commandForms = map[string]string{
 	"apply_patch": "apply_patch < PATCH_FILE",
 	"git":         "git <status|diff|log|show|branch|checkout|add|commit|push> [ARG ...]",
 	"exit":        "exit [STATUS]",
-	"set":         "set [-eu] [+eu] [-o errexit|nounset|pipefail] [+o OPTION]",
+	"set":         "set [-eu] [+eu] [-o errexit|nounset|pipefail] [+o OPTION] [--]",
 	"export":      "export [NAME[=VALUE] ...]",
+	":":           ": [ARG ...]",
+	"break":       "break [N]",
+	"continue":    "continue [N]",
+	"return":      "return [STATUS]",
 }
 
 func (e *Engine) help(_ context.Context, c *Call) error {
@@ -54,6 +63,25 @@ func (e *Engine) help(_ context.Context, c *Call) error {
 		return writeText(c.Stdout, strings.Join(slices.Sorted(maps.Keys(e.Commands)), " ")+"\n")
 	case 1:
 		name := c.Args[0]
+		if name == "syntax" {
+			steps := e.MaxSteps
+			if steps <= 0 {
+				steps = defaultMaxSteps
+			}
+			duration := e.MaxDuration
+			if duration <= 0 {
+				duration = defaultMaxDuration
+			}
+			return writeText(c.Stdout, fmt.Sprintf(
+				"for NAME [in WORD ...]; do COMMANDS; done\n"+
+					"while COMMANDS; do COMMANDS; done (until also supported)\n"+
+					"if COMMANDS; then COMMANDS; [elif COMMANDS; then COMMANDS;] [else COMMANDS;] fi\n"+
+					"case WORD in PATTERN) COMMANDS;; esac\n"+
+					"NAME() { COMMANDS; } defines a session function with its own positional arguments.\n"+
+					"$(COMMANDS) substitutes stdout with trailing newlines removed.\n"+
+					"$((EXPR)) expands an integer expression. ${NAME:-WORD} gives a default, and ${#NAME} gives the value's length.\n"+
+					"Each script has a shared limit of %d steps, %s and %d evaluator levels.\n", steps, duration, maxEvaluatorDepth))
+		}
 		if _, ok := e.Commands[name]; !ok {
 			return fmt.Errorf("unknown command %q (%s)", name, e.commandHint(name))
 		}

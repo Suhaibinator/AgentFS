@@ -3,6 +3,7 @@ package vfs
 import (
 	"encoding/json"
 	"io/fs"
+	"reflect"
 	"testing"
 )
 
@@ -26,6 +27,9 @@ func fixtureState() *State {
 
 func TestStateCloneRoundTripAndPrune(t *testing.T) {
 	s := fixtureState()
+	// A Go shell caller can use source that JSON strings would normalize.
+	definition := "emit() { echo '\xff'; }"
+	s.Functions["emit"] = []byte(definition)
 	orphan := s.storeBlob([]byte("obsolete"))
 	copy := s.Clone()
 	if err := copy.Validate(); err != nil {
@@ -50,14 +54,22 @@ func TestStateCloneRoundTripAndPrune(t *testing.T) {
 	if got := string(restored.Blobs[restored.Index["/code/repo/file"].Ref]); got != "two" {
 		t.Fatalf("staged contents = %q", got)
 	}
+	if got := string(restored.Functions["emit"]); got != definition {
+		t.Fatalf("restored definition = %q, want %q", got, definition)
+	}
 	delete(copy.Pending["/code/repo"][0].Changes, "/code/repo/file")
 	delete(copy.Env, "PAGER")
+	copy.Functions["emit"][0] = 's'
+	delete(copy.Functions, "emit")
 	copy.Blobs[copy.Index["/code/repo/file"].Ref][0] = 'b'
 	if err := s.Validate(); err != nil {
 		t.Fatal("mutating cloned blob corrupted original", err)
 	}
 	if len(s.Pending["/code/repo"][0].Changes) != 1 || s.Env["PAGER"] != "cat" || len(s.Blobs) != 4 {
 		t.Fatal("mutating cloned state affected original")
+	}
+	if got := string(s.Functions["emit"]); got != definition {
+		t.Fatalf("mutating cloned function affected original: %q", got)
 	}
 }
 
@@ -71,6 +83,11 @@ func TestStateValidation(t *testing.T) {
 		"empty provider": func(s *State) { s.Mounts["/code/repo"] = Mount{Repository: "a", Commit: "b"} },
 		"missing blob":   func(s *State) { delete(s.Blobs, s.Index["/code/repo/file"].Ref) },
 		"corrupt blob":   func(s *State) { s.Blobs[s.Index["/code/repo/file"].Ref][0]++ },
+		"function name":  func(s *State) { s.Functions["2emit"] = []byte("2emit() { :; }") },
+		"empty function": func(s *State) { s.Functions["emit"] = nil },
+		"nul in function": func(s *State) {
+			s.Functions["emit"] = []byte("emit() { echo '\x00'; }")
+		},
 		"unclean path":   func(s *State) { s.Overlay["/a/../b"] = Node{Kind: Dir} },
 		"root edit":      func(s *State) { s.Overlay["/"] = Node{Kind: Dir} },
 		"shadowed mount": func(s *State) { s.Overlay["/code"] = Node{Kind: Delete} },
@@ -91,12 +108,43 @@ func TestStateValidation(t *testing.T) {
 	}
 }
 
+func TestLegacyStateWritesCurrentSnapshot(t *testing.T) {
+	legacy := fixtureState()
+	legacy.Version = 1
+	legacy.Functions["emit"] = []byte("emit() { echo '\xff'; }")
+	if err := legacy.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Version != 1 {
+		t.Fatalf("marshal mutated the caller's version: %d", legacy.Version)
+	}
+	var restored State
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.Version != 2 {
+		t.Fatalf("snapshot version = %d, want 2", restored.Version)
+	}
+	restored.InitMaps()
+	restored.Version = legacy.Version
+	if !reflect.DeepEqual(&restored, legacy) {
+		t.Fatalf("legacy state changed during migration: %+v", restored)
+	}
+}
+
 func TestMinimalStateAndRootMount(t *testing.T) {
 	var restored State
 	if err := json.Unmarshal([]byte(`{"version":1,"cwd":"/"}`), &restored); err != nil {
 		t.Fatal(err)
 	}
 	restored.InitMaps()
+	if restored.Functions == nil || len(restored.Functions) != 0 {
+		t.Fatalf("legacy snapshot function table = %v", restored.Functions)
+	}
 	restored.Mounts["/"] = Mount{Provider: "memory", Repository: "repo", Commit: "c"}
 	restored.Index["/hello"] = Node{Kind: Delete}
 	if err := restored.Validate(); err != nil {

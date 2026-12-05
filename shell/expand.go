@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
@@ -26,12 +27,17 @@ type field struct {
 }
 
 type expansion struct {
-	fs       *vfs.FS
-	status   int
-	nounset  bool
-	bytes    int
-	visits   int
-	assigned map[string]string
+	fs                 *vfs.FS
+	status             int
+	nounset            bool
+	bytes              int
+	visits             int
+	assigned           map[string]string
+	positionals        []string
+	substitute         func(context.Context, []pipeline, int, map[string]string) (string, int, error)
+	step               func(context.Context) error
+	didSubstitute      bool
+	substitutionStatus int
 }
 
 // processID is the value of $$. Each session behaves like a container whose
@@ -41,53 +47,61 @@ const processID = "1"
 // unsetError reports an unset parameter while set -u is active.
 type unsetError struct{ name string }
 
-func (e unsetError) Error() string { return e.name + ": parameter not set" }
+func (e unsetError) Error() string { return e.name + ": unbound variable" }
 
-// parameter returns the value of a named or special parameter. A script has
-// no positional parameters, so $1 and above are unset and $# is 0.
+// parameter returns the scalar value of a named or special parameter.
 func (e *expansion) parameter(name string) (string, error) {
-	switch {
-	case name == "?":
-		return strconv.Itoa(e.status), nil
-	case name == "#":
-		return "0", nil
-	case name == "@" || name == "*":
-		return "", nil
-	case name == "$":
-		return processID, nil
-	case name == "PWD":
-		return e.fs.State.Cwd, nil
-	}
-	if value, ok := e.assigned[name]; ok {
-		return value, nil
-	}
-	value, ok := e.fs.State.Env[name]
-	if !ok && e.nounset {
+	value, set := e.lookupParameter(name)
+	if !set && e.nounset {
 		return "", unsetError{name}
 	}
 	return value, nil
 }
 
-// emptyQuotedAt reports a word such as "$@" that expands to no fields when
-// there are no positional parameters. Each quoted $@ follows the empty piece
-// that opens its quotes; any other piece keeps a field.
-func emptyQuotedAt(w word) bool {
-	at, opened := 0, 0
-	for _, p := range w {
-		switch {
-		case p.variable && p.value == "@" && p.quoted:
-			at++
-		case p.quoted && !p.variable && p.value == "":
-			opened++
-		default:
-			return false
+func (e *expansion) lookupParameter(name string) (string, bool) {
+	switch {
+	case name == "?":
+		return strconv.Itoa(e.status), true
+	case name == "#":
+		return strconv.Itoa(len(e.positionals)), true
+	case name == "@" || name == "*":
+		return strings.Join(e.positionals, e.ifsSeparator()), true
+	case name == "$":
+		return processID, true
+	case name == "PWD":
+		return e.fs.State.Cwd, true
+	case positionalName(name):
+		index, err := strconv.Atoi(name)
+		if err == nil && index > 0 && index <= len(e.positionals) {
+			return e.positionals[index-1], true
 		}
+		return "", false
 	}
-	return at > 0 && opened == at
+	if value, ok := e.assigned[name]; ok {
+		return value, true
+	}
+	value, ok := e.fs.State.Env[name]
+	return value, ok
+}
+
+func (e *expansion) ifs() string {
+	if value, ok := e.assigned["IFS"]; ok {
+		return value
+	}
+	if value, ok := e.fs.State.Env["IFS"]; ok {
+		return value
+	}
+	return " \t\n"
+}
+
+func (e *expansion) ifsSeparator() string {
+	ifs := e.ifs()
+	_, width := utf8.DecodeRuneInString(ifs)
+	return ifs[:width]
 }
 
 func assignment(w word) (string, word, bool) {
-	if len(w) == 0 || w[0].quoted || w[0].variable {
+	if len(w) == 0 || w[0].quoted || w[0].isExpansion() {
 		return "", nil, false
 	}
 	name, value, ok := strings.Cut(w[0].value, "=")
@@ -98,13 +112,17 @@ func assignment(w word) (string, word, bool) {
 	return name, result, true
 }
 
-func (e *expansion) fields(w word, split bool) ([]field, error) {
+func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, error) {
+	return e.expandFields(ctx, w, split, false)
+}
+
+func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern bool) ([]field, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var fields []field
 	var value, pattern strings.Builder
-	ifs, assigned := e.fs.State.Env["IFS"]
-	if !assigned {
-		ifs = " \t\n"
-	}
+	ifs := e.ifs()
 	present, glob := false, false
 	pendingWhitespace := false
 	flush := func(keepEmpty bool) {
@@ -116,41 +134,27 @@ func (e *expansion) fields(w word, split bool) ([]field, error) {
 		present, glob = false, false
 		pendingWhitespace = false
 	}
-	if split && emptyQuotedAt(w) {
-		return nil, nil
-	}
-	for _, p := range w {
-		s := p.value
-		if p.variable {
-			var err error
-			if s, err = e.parameter(p.value); err != nil {
-				return nil, err
-			}
-		}
-		if p.tilde {
-			home, ok := e.fs.State.Env["HOME"]
-			if value, assigned := e.assigned["HOME"]; assigned {
-				home, ok = value, true
-			}
-			if !ok {
-				return nil, fmt.Errorf("tilde expansion needs HOME, which is not set. Set HOME=/path first or use an explicit workspace path")
-			}
-			s = home
-			p.quoted = true
-		}
+	appendValue := func(s string, quoted, expanded bool) error {
 		e.bytes += len(s) + 1
 		if e.bytes > maxExpansionBytes {
-			return nil, fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
+			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 		}
-		if p.quoted || !split || !p.variable {
+		if quoted || !split || !expanded {
 			if pendingWhitespace {
 				flush(false)
 			}
 			present = true
 		}
-		for i := 0; i < len(s); i++ {
-			c := s[i]
-			if split && p.variable && !p.quoted && strings.IndexByte(ifs, c) >= 0 {
+		for remaining, processed := s, 0; remaining != ""; processed++ {
+			if processed%4096 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			c, width := utf8.DecodeRuneInString(remaining)
+			segment := remaining[:width]
+			remaining = remaining[width:]
+			if split && expanded && !quoted && strings.ContainsRune(ifs, c) {
 				if c == ' ' || c == '\t' || c == '\n' {
 					pendingWhitespace = true
 				} else {
@@ -162,22 +166,118 @@ func (e *expansion) fields(w word, split bool) ([]field, error) {
 				flush(false)
 			}
 			present = true
-			value.WriteByte(c)
-			if c == '\\' || p.quoted && strings.ContainsRune("*?[]-^!", rune(c)) {
+			value.WriteString(segment)
+			if c == '\\' && (!casePattern || quoted) || quoted && strings.ContainsRune("*?[]-^!", c) {
 				pattern.WriteByte('\\')
 			}
-			if !p.quoted && strings.ContainsRune("*?[", rune(c)) {
+			if !quoted && strings.ContainsRune("*?[", c) {
 				glob = true
 			}
-			pattern.WriteByte(c)
+			pattern.WriteString(segment)
 		}
+		return nil
 	}
-	flush(present && !pendingWhitespace)
+	if err := e.expandParts(ctx, w, split, false, false, func(part expandedPart) error {
+		if part.startsArgument {
+			if !part.quoted && len(ifs) > 0 && strings.ContainsRune(" \t\n", rune(ifs[0])) {
+				// A whitespace separator can combine with an IFS delimiter
+				// at the start of the following argument.
+				pendingWhitespace = true
+			} else {
+				flush(present && !pendingWhitespace)
+			}
+		}
+		return appendValue(part.text, part.quoted, part.expanded)
+	}); err != nil {
+		return nil, err
+	}
+	flush(!split || present && !pendingWhitespace)
 	return fields, nil
 }
 
+type expandedPart struct {
+	text                             string
+	quoted, expanded, startsArgument bool
+}
+
+func (p piece) isExpansion() bool {
+	return p.variable || p.substitution != nil || p.parameter != nil || p.arithmetic != nil
+}
+
+// expandParts keeps quoting and positional argument boundaries until the
+// containing word is split. A selected parameter operand contributes its parts
+// directly so quotes inside ${NAME:-word} survive unquoted use of the expansion.
+func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, operand bool, emit func(expandedPart) error) error {
+	for index, p := range w {
+		partQuoted := quoted || p.quoted
+		if split && p.variable && (p.value == "@" || p.value == "*" && !partQuoted) {
+			for i, arg := range e.positionals {
+				if err := emit(expandedPart{arg, partQuoted, true, i > 0}); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		// The lexer marks an opening quote with an empty piece. When the
+		// first item in those quotes is $@, only the arguments and any
+		// following pieces contribute fields.
+		if split && opensQuotedAt(w, index) {
+			continue
+		}
+		if p.parameter != nil {
+			if err := e.expandParameter(ctx, p.parameter, split, partQuoted, emit); err != nil {
+				return err
+			}
+			continue
+		}
+		s, err := e.expandPiece(ctx, p)
+		if err != nil {
+			return err
+		}
+		if err := emit(expandedPart{s, partQuoted || p.tilde, operand || p.isExpansion(), false}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func opensQuotedAt(w word, i int) bool {
+	p := w[i]
+	if !p.quoted || p.value != "" || p.isExpansion() || i+1 == len(w) {
+		return false
+	}
+	next := w[i+1]
+	return next.quoted && next.variable && next.value == "@"
+}
+
+func (e *expansion) expandPiece(ctx context.Context, p piece) (string, error) {
+	switch {
+	case p.arithmetic != nil:
+		return e.expandArithmetic(ctx, p.arithmetic)
+	case p.substitution != nil:
+		output, status, err := e.substitute(ctx, p.substitution.body, e.status, e.assigned)
+		if err != nil {
+			return "", err
+		}
+		e.status, e.substitutionStatus, e.didSubstitute = status, status, true
+		return strings.TrimRight(strings.ReplaceAll(output, "\x00", ""), "\n"), nil
+	case p.variable:
+		return e.parameter(p.value)
+	case p.tilde:
+		if value, ok := e.assigned["HOME"]; ok {
+			return value, nil
+		}
+		if value, ok := e.fs.State.Env["HOME"]; ok {
+			return value, nil
+		}
+		return "", fmt.Errorf("tilde expansion needs HOME, which is not set. Set HOME=/path first or use an explicit workspace path")
+	default:
+		return p.value, nil
+	}
+}
+
 func (e *expansion) words(ctx context.Context, w word) ([]string, error) {
-	fields, err := e.fields(w, true)
+	fields, err := e.fields(ctx, w, true)
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +423,10 @@ func shellPattern(pattern string) string {
 			}
 		default:
 			if inClass && c == '[' && strings.HasPrefix(pattern[i:], "[:") {
-				if end := strings.Index(pattern[i+2:], ":]"); end >= 0 {
+				// Character class names have at most six bytes. Limit the
+				// search so a malformed class cannot repeatedly scan a large
+				// expanded pattern.
+				if end := strings.Index(pattern[i+2:min(i+10, len(pattern))], ":]"); end >= 0 {
 					nameEnd := i + 2 + end
 					if ranges, ok := characterClasses[pattern[i+2:nameEnd]]; ok {
 						result.WriteString(ranges)

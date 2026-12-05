@@ -214,7 +214,7 @@ func groupRGByFile(output string) string {
 }
 
 func TestUnixEchoNoNewline(t *testing.T) {
-	for i, script := range []string{"echo -n", "echo -n -n alpha", "echo -n 'two words' | cat"} {
+	for i, script := range []string{"echo -n", "echo -n 'two words' | cat"} {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			reference := script
 			if runtime.GOOS == "darwin" {

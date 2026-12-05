@@ -7,9 +7,7 @@ import (
 	"testing"
 )
 
-// The scripts are fixed and use only shipped commands. Command substitution,
-// compound commands, background jobs, and host-specific shell features are
-// outside the syntax covered by this suite.
+// The scripts are fixed and use only shipped commands.
 func TestShellSyntax(t *testing.T) {
 	tests := []struct {
 		name, script string

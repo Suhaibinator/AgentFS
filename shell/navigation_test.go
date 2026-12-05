@@ -57,7 +57,7 @@ func TestNavigationCommands(t *testing.T) {
 		{command: "find", args: []string{"a.txt", "-print", "-name", "[", "-print"}, want: "a.txt\n"},
 		{command: "find", args: []string{"/", "-maxdepth", "0", "-name", "*"}, want: "/\n"},
 		{command: "find", args: []string{".", "-name", "[[:alpha:]].go"}, want: "./pkg/a.go\n./z.go\n"},
-		{command: "cd"},
+		{command: "cd", args: []string{"/"}},
 		{command: "pwd", want: "/\n"},
 	} {
 		var stdout bytes.Buffer
