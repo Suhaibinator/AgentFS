@@ -39,7 +39,7 @@ func TestAdversarialErrexitGuardsRound3(t *testing.T) {
 		`set -e; false && echo x; echo after`,
 		`set -e; false || false; echo after`,
 		`set -e; { true; false; } | cat; echo after $?`,
-		`set -e; echo a | { false; echo in; }; echo after`,
+		`set -e; true | { false; echo in; }; echo after`,
 		`set -e -o pipefail; false | true; echo after`,
 		`set -o pipefail; false | true; echo $?`,
 		`set -o pipefail; exit 3 | true; echo $?`,
