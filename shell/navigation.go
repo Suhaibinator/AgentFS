@@ -54,10 +54,7 @@ func cd(ctx context.Context, call *Call) error {
 		return usageErrorf("expected at most one path")
 	}
 	env := call.FS.State.Env
-	target := "/"
-	if home, ok := env["HOME"]; ok {
-		target = home
-	}
+	var target string
 	switch {
 	case previous:
 		oldpwd, ok := env["OLDPWD"]
@@ -67,6 +64,12 @@ func cd(ctx context.Context, call *Call) error {
 		target = oldpwd
 	case len(args) == 1:
 		target = args[0]
+	default:
+		home, ok := env["HOME"]
+		if !ok {
+			return fmt.Errorf("HOME not set")
+		}
+		target = home
 	}
 	if target == "" {
 		return nil

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -14,8 +15,10 @@ import (
 	"unicode/utf8"
 )
 
-// StateVersion identifies the JSON representation of a session.
-const StateVersion = 1
+// StateVersion identifies the JSON representation written for sessions.
+const StateVersion = 2
+
+const legacyStateVersion = 1
 
 // Node kinds used by the working tree, index and local commits.
 const (
@@ -25,17 +28,30 @@ const (
 )
 
 // State contains the data needed to reconstruct a workspace on another worker.
-// All path keys are canonical absolute virtual paths. Blobs contains only
-// session-created content; remotely stored files are addressed by mount commit.
+// All path keys are canonical absolute virtual paths. Functions holds shell
+// definitions as raw source bytes. Blobs contains only session-created content;
+// remotely stored files are addressed by mount commit.
 type State struct {
-	Version int                      `json:"version"`
-	Cwd     string                   `json:"cwd"`
-	Env     map[string]string        `json:"env,omitempty"`
-	Mounts  map[string]Mount         `json:"mounts,omitempty"`
-	Overlay map[string]Node          `json:"overlay,omitempty"`
-	Index   map[string]Node          `json:"index,omitempty"`
-	Pending map[string][]LocalCommit `json:"pending,omitempty"`
-	Blobs   map[string][]byte        `json:"blobs,omitempty"`
+	Version   int                      `json:"version"`
+	Cwd       string                   `json:"cwd"`
+	Env       map[string]string        `json:"env,omitempty"`
+	Functions map[string][]byte        `json:"functions,omitempty"`
+	Mounts    map[string]Mount         `json:"mounts,omitempty"`
+	Overlay   map[string]Node          `json:"overlay,omitempty"`
+	Index     map[string]Node          `json:"index,omitempty"`
+	Pending   map[string][]LocalCommit `json:"pending,omitempty"`
+	Blobs     map[string][]byte        `json:"blobs,omitempty"`
+}
+
+// MarshalJSON writes the current snapshot format. Older workers reject the
+// new version instead of discarding the function table when they save state.
+func (s State) MarshalJSON() ([]byte, error) {
+	if err := validateStateVersion(s.Version); err != nil {
+		return nil, err
+	}
+	type snapshot State
+	s.Version = StateVersion
+	return json.Marshal(snapshot(s))
 }
 
 // Mount binds a path to a repository at an immutable remote commit.
@@ -75,6 +91,9 @@ func (s *State) InitMaps() {
 	if s.Env == nil {
 		s.Env = make(map[string]string)
 	}
+	if s.Functions == nil {
+		s.Functions = make(map[string][]byte)
+	}
 	if s.Mounts == nil {
 		s.Mounts = make(map[string]Mount)
 	}
@@ -92,14 +111,18 @@ func (s *State) InitMaps() {
 	}
 }
 
-// Clone returns a writable session with independent maps, commit chains and
-// blob contents.
+// Clone returns a writable session with independent maps, function sources,
+// commit chains and blob contents.
 func (s *State) Clone() *State {
 	if s == nil {
 		return nil
 	}
 	c := *s
 	c.Env = maps.Clone(s.Env)
+	c.Functions = make(map[string][]byte, len(s.Functions))
+	for name, source := range s.Functions {
+		c.Functions[name] = bytes.Clone(source)
+	}
 	c.Mounts = maps.Clone(s.Mounts)
 	c.Overlay = maps.Clone(s.Overlay)
 	c.Index = maps.Clone(s.Index)
@@ -162,6 +185,17 @@ func validStatePath(p string) bool {
 	return path.IsAbs(p) && path.Clean(p) == p && utf8.ValidString(p) && !strings.ContainsRune(p, '\x00')
 }
 
+func validFunctionName(name string) bool {
+	for i, c := range name {
+		switch {
+		case c == '_', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', i > 0 && c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return name != ""
+}
+
 func (s *State) containingMount(p string) (string, bool) {
 	for {
 		if _, ok := s.Mounts[p]; ok {
@@ -203,17 +237,32 @@ func (s *State) validateNode(p string, node Node) error {
 	return nil
 }
 
-// Validate checks the serialized state without contacting a provider. It
-// verifies workspace boundaries and recomputes every stored blob digest.
+func validateStateVersion(version int) error {
+	switch version {
+	case legacyStateVersion, StateVersion:
+		return nil
+	default:
+		return fmt.Errorf("unsupported session version %d", version)
+	}
+}
+
+// Validate checks either supported snapshot version without contacting a
+// provider. It verifies workspace boundaries and every stored blob digest.
 func (s *State) Validate() error {
 	if s == nil {
 		return fmt.Errorf("missing session state")
 	}
-	if s.Version != StateVersion {
-		return fmt.Errorf("unsupported session version %d", s.Version)
+	if err := validateStateVersion(s.Version); err != nil {
+		return err
 	}
 	if !validStatePath(s.Cwd) {
 		return fmt.Errorf("invalid working directory %q", s.Cwd)
+	}
+	// The shell checks the syntax and policy when loading a definition.
+	for name, source := range s.Functions {
+		if !validFunctionName(name) || len(source) == 0 || bytes.IndexByte(source, 0) >= 0 {
+			return fmt.Errorf("invalid shell function %q", name)
+		}
 	}
 	for ref, data := range s.Blobs {
 		if ref != blobRef(data) {

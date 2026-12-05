@@ -1,3 +1,3 @@
 package shell
 
-const extendedShellSyntax = false
+const extendedShellSyntax = true
