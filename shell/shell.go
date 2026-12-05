@@ -24,6 +24,9 @@ type Call struct {
 	HasStdin bool
 	Stdout   io.Writer
 	Stderr   io.Writer
+
+	shell  *runner // the invoking script, for shell builtins
+	status int     // $? when the command started
 }
 
 type Command func(context.Context, *Call) error
@@ -35,7 +38,7 @@ type Engine struct {
 
 func New() *Engine {
 	engine := &Engine{Commands: make(map[string]Command), MaxIntermediateBytes: defaultIntermediateBytes}
-	for _, commands := range []map[string]Command{navigationCommands(), textCommands(), editCommands(), gitCommands()} {
+	for _, commands := range []map[string]Command{navigationCommands(), textCommands(), editCommands(), gitCommands(), builtinCommands()} {
 		maps.Copy(engine.Commands, commands)
 	}
 	engine.Commands["help"] = engine.help
@@ -54,6 +57,31 @@ func Exit(code int) error {
 	return exitError(code)
 }
 
+// exitRequest stops the current shell: the script, or the pipeline element
+// that runs as a subshell. It comes from exit, errexit, or a fatal error in a
+// special builtin or expansion.
+type exitRequest struct{ status int }
+
+func (e exitRequest) Error() string { return fmt.Sprintf("shell exit %d", e.status) }
+
+// runner holds the state of one script execution. Options set by the script
+// last until it ends, like a noninteractive sh -c.
+type runner struct {
+	engine   *Engine
+	fsys     *vfs.FS
+	limit    int
+	errexit  bool
+	nounset  bool
+	pipefail bool
+}
+
+type streams struct {
+	stdin    io.Reader
+	hasStdin bool
+	stdout   *checkedWriter
+	stderr   *checkedWriter
+}
+
 // Run parses the complete input before executing any commands. It returns a
 // shell status, together with an error when execution cannot safely continue.
 func (e *Engine) Run(ctx context.Context, fsys *vfs.FS, script string, stdout, stderr io.Writer) (int, error) {
@@ -66,56 +94,95 @@ func (e *Engine) Run(ctx context.Context, fsys *vfs.FS, script string, stdout, s
 		_, _ = fmt.Fprintln(diagnostics, err)
 		return 2, diagnostics.err
 	}
-	status := 0
-	for _, p := range pipelines {
-		if p.connector == "&&" && status != 0 || p.connector == "||" && status == 0 {
-			continue
-		}
-		status, err = e.runPipeline(ctx, fsys, p, status, out, diagnostics)
-		if err != nil {
-			return status, err
-		}
-	}
-	return status, nil
-}
-
-func (e *Engine) runPipeline(ctx context.Context, fsys *vfs.FS, p pipeline, status int, stdout, stderr *checkedWriter) (int, error) {
 	limit := e.MaxIntermediateBytes
 	if limit <= 0 {
 		limit = defaultIntermediateBytes
 	}
-	isolated := len(p.commands) > 1
-	previousStatus := status
-	var input []byte
-	var hasInput bool
-	for i, command := range p.commands {
-		if err := ctx.Err(); err != nil {
-			return 1, err
+	r := &runner{engine: e, fsys: fsys, limit: limit}
+	status, err := r.list(ctx, pipelines, streams{stdout: out, stderr: diagnostics}, 0, false)
+	if exit, ok := errors.AsType[exitRequest](err); ok {
+		return exit.status, errors.Join(out.err, diagnostics.err)
+	}
+	return status, err
+}
+
+// list runs and-or lists in sequence. Errexit applies to the last pipeline of
+// each and-or list unless the whole list runs where errexit is ignored.
+func (r *runner) list(ctx context.Context, pipelines []pipeline, io streams, status int, ignoreErrexit bool) (int, error) {
+	var err error
+	for index, p := range pipelines {
+		if p.connector == "&&" && status != 0 || p.connector == "||" && status == 0 {
+			continue
 		}
-		out := stdout
-		intermediate := &limitedBuffer{limit: limit}
-		if i < len(p.commands)-1 {
-			out = &checkedWriter{writer: intermediate}
-		}
-		call := &Call{FS: fsys, Stdin: bytes.NewReader(input), HasStdin: hasInput, Stdout: out, Stderr: stderr}
-		code, err := e.runCommand(ctx, command, call, previousStatus, limit, isolated)
-		status = code
-		if err := errors.Join(err, out.err, stderr.err); err != nil {
+		last := index == len(pipelines)-1 || pipelines[index+1].connector != "&&" && pipelines[index+1].connector != "||"
+		status, err = r.pipeline(ctx, p, io, status, ignoreErrexit || !last)
+		if err != nil {
 			return status, err
 		}
-		input, hasInput = intermediate.Bytes(), true
+		if status != 0 && last && r.errexit && !ignoreErrexit {
+			return status, exitRequest{status}
+		}
 	}
 	return status, nil
 }
 
-func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Call, status, limit int, isolated bool) (code int, runErr error) {
+func (r *runner) pipeline(ctx context.Context, p pipeline, io streams, status int, ignoreErrexit bool) (int, error) {
+	isolated := len(p.commands) > 1
+	previousStatus := status
+	failed := 0
+	input, hasInput := io.stdin, io.hasStdin
+	for i, command := range p.commands {
+		if err := ctx.Err(); err != nil {
+			return 1, err
+		}
+		out := io.stdout
+		intermediate := &limitedBuffer{limit: r.limit}
+		if i < len(p.commands)-1 {
+			out = &checkedWriter{writer: intermediate}
+		}
+		call := &Call{FS: r.fsys, Stdin: input, HasStdin: hasInput, Stdout: out, Stderr: io.stderr, shell: r, status: previousStatus}
+		if call.Stdin == nil {
+			call.Stdin = bytes.NewReader(nil)
+		}
+		code, err := r.command(ctx, command, call, previousStatus, isolated, ignoreErrexit)
+		var exit exitRequest
+		if isolated && errors.As(err, &exit) {
+			code, err = exit.status, nil
+		}
+		status = code
+		if code != 0 {
+			failed = code
+		}
+		if err := errors.Join(err, out.err, io.stderr.err); err != nil {
+			return status, err
+		}
+		input, hasInput = bytes.NewReader(intermediate.Bytes()), true
+	}
+	if r.pipefail && status == 0 {
+		status = failed
+	}
+	return status, nil
+}
+
+func (r *runner) command(ctx context.Context, command simpleCommand, call *Call, status int, isolated, ignoreErrexit bool) (code int, runErr error) {
 	fsys := call.FS
 	cwd, env := fsys.State.Cwd, fsys.State.Env
 	if isolated {
-		defer func() { fsys.State.Cwd, fsys.State.Env = cwd, env }()
+		options := *r
+		defer func() { fsys.State.Cwd, fsys.State.Env, *r = cwd, env, options }()
 		fsys.State.Env = maps.Clone(env)
 	}
-	expansion := expansion{fs: fsys, status: status}
+	expansion := expansion{fs: fsys, status: status, nounset: r.nounset}
+	// An unset parameter under set -u stops a noninteractive shell.
+	expansionError := func(err error) (int, error) {
+		var unset unsetError
+		fatal := errors.As(err, &unset)
+		code, err := report(call.Stderr, "", err)
+		if err == nil && fatal {
+			return 2, exitRequest{2}
+		}
+		return code, err
+	}
 	assignments := make(map[string]string)
 	commandWord := false
 	for _, w := range command.words {
@@ -125,7 +192,7 @@ func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Ca
 				fields, err := expansion.fields(value, false)
 				expansion.assigned = nil
 				if err != nil {
-					return report(call.Stderr, "", err)
+					return expansionError(err)
 				}
 				assignments[name] = fields[0].value
 				continue
@@ -134,7 +201,7 @@ func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Ca
 		commandWord = true
 		args, err := expansion.words(ctx, w)
 		if err != nil {
-			return report(call.Stderr, "", err)
+			return expansionError(err)
 		}
 		call.Args = append(call.Args, args...)
 	}
@@ -144,7 +211,8 @@ func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Ca
 	files := make(map[string]*redirectFile)
 	diagnostics := call.Stderr
 	defer func() {
-		if runErr == nil {
+		var exit exitRequest
+		if runErr == nil || errors.As(runErr, &exit) {
 			for _, writer := range redirectWriters {
 				if writer.err != nil {
 					code, runErr = 1, writer.err
@@ -166,15 +234,27 @@ func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Ca
 		if isHereDocument(redirect.operator) {
 			body, err := expansion.fields(redirect.body, false)
 			if err != nil {
-				return report(call.Stderr, "", err)
+				return expansionError(err)
 			}
 			call.Stdin, call.HasStdin = strings.NewReader(body[0].value), true
 			inputPath = ""
 			continue
 		}
+		if redirect.operator == ">&" {
+			source := call.Stdout
+			if redirect.target[0].value == "2" {
+				source = call.Stderr
+			}
+			if redirect.fd == 2 {
+				call.Stderr = source
+			} else {
+				call.Stdout = source
+			}
+			continue
+		}
 		fields, err := expansion.fields(redirect.target, false)
 		if err != nil {
-			return report(call.Stderr, "", err)
+			return expansionError(err)
 		}
 		target := fields[0].value
 		if target == "" {
@@ -189,27 +269,39 @@ func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Ca
 			inputPath = fsys.Abs(target)
 			continue
 		}
-		appendOutput := strings.HasSuffix(redirect.operator, ">>")
-		if err := openRedirect(ctx, fsys, target, appendOutput); err != nil {
-			return report(call.Stderr, target, err)
+		var writer io.Writer = io.Discard
+		appendOutput := redirect.operator == ">>"
+		if fsys.Abs(target) != vfs.NullDevice {
+			if err := openRedirect(ctx, fsys, target, appendOutput); err != nil {
+				return report(call.Stderr, target, err)
+			}
+			filePath := fsys.Abs(target)
+			file := files[filePath]
+			if file == nil {
+				file = &redirectFile{ctx: ctx, fs: fsys, path: filePath, limit: r.limit}
+				files[filePath] = file
+				redirections = append(redirections, file)
+			}
+			if !appendOutput && inputPath == filePath {
+				call.Stdin = strings.NewReader("")
+			}
+			checked := &checkedWriter{writer: &redirectWriter{file: file, append: appendOutput}}
+			redirectWriters = append(redirectWriters, checked)
+			writer = checked
 		}
-		filePath := fsys.Abs(target)
-		file := files[filePath]
-		if file == nil {
-			file = &redirectFile{ctx: ctx, fs: fsys, path: filePath, limit: limit}
-			files[filePath] = file
-			redirections = append(redirections, file)
-		}
-		if !appendOutput && inputPath == filePath {
-			call.Stdin = strings.NewReader("")
-		}
-		writer := &checkedWriter{writer: &redirectWriter{file: file, append: appendOutput}}
-		redirectWriters = append(redirectWriters, writer)
-		if strings.HasPrefix(redirect.operator, "2") {
+		if redirect.fd == 2 {
 			call.Stderr = writer
 		} else {
 			call.Stdout = writer
 		}
+	}
+	if command.group != nil {
+		group := streams{stdin: call.Stdin, hasStdin: call.HasStdin, stdout: checked(call.Stdout), stderr: checked(call.Stderr)}
+		code, runErr = r.list(ctx, command.group, group, status, ignoreErrexit)
+		if runErr != nil {
+			return code, runErr
+		}
+		return code, ctx.Err()
 	}
 	if len(assignments) > 0 {
 		if len(call.Args) > 0 && !isolated {
@@ -221,11 +313,18 @@ func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Ca
 		}
 		maps.Copy(fsys.State.Env, assignments)
 	}
-	code, runErr = e.invoke(ctx, call)
+	code, runErr = r.engine.invoke(ctx, call)
 	if runErr != nil {
 		return code, runErr
 	}
 	return code, ctx.Err()
+}
+
+func checked(w io.Writer) *checkedWriter {
+	if c, ok := w.(*checkedWriter); ok {
+		return c
+	}
+	return &checkedWriter{writer: w}
 }
 
 func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
@@ -245,6 +344,9 @@ func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 	}
 	if exit, ok := errors.AsType[exitError](err); ok {
 		return int(exit), nil
+	}
+	if request, ok := errors.AsType[exitRequest](err); ok {
+		return request.status, err
 	}
 	if _, ok := errors.AsType[usageError](err); ok {
 		if form := commandForms[name]; form != "" {
@@ -348,6 +450,9 @@ func openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput
 		entry, err := fsys.Stat(ctx, target)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
+		}
+		if err == nil && entry.Mode.IsDir() {
+			return fmt.Errorf("is a directory")
 		}
 		if err == nil && !entry.Mode.IsRegular() {
 			return fmt.Errorf("not a regular file")

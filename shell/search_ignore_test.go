@@ -11,7 +11,9 @@ import (
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
-func TestRipgrepIgnoreDiagnostics(t *testing.T) {
+// Ignore files apply to the paths rg finds while walking, never to a path
+// named on the command line. Expected results were taken from ripgrep.
+func TestRipgrepIgnoreFiles(t *testing.T) {
 	ctx := context.Background()
 	provider := scm.NewMemory()
 	pinned, err := provider.Seed("repo", "main", map[string][]byte{
@@ -39,24 +41,25 @@ func TestRipgrepIgnoreDiagnostics(t *testing.T) {
 			if stderr.Len() != 0 {
 				t.Errorf("Run(%q): unexpected stderr %q", script, stderr.String())
 			}
-		} else if diagnostic := stderr.String(); !strings.Contains(diagnostic, ignoreFile) || !strings.Contains(diagnostic, "rg --no-ignore") {
-			t.Errorf("Run(%q): expected ignore file %q and alternative, got %q", script, ignoreFile, diagnostic)
+		} else if diagnostic := stderr.String(); !strings.Contains(diagnostic, ignoreFile) {
+			t.Errorf("Run(%q): expected a diagnostic naming %q, got %q", script, ignoreFile, diagnostic)
 		}
 	}
 	run("mkdir -p /scratch/a /scratch/z /scratch/.hidden; echo needle > /scratch/a/visible; echo needle > /scratch/z/excluded; echo needle > /scratch/.hidden/example", 0, "", "")
 	run("echo excluded > /scratch/z/.ignore; echo example > /scratch/.hidden/.ignore; echo ignored > /scratch/.gitignore; > /scratch/a/.rgignore", 0, "", "")
 	run("rg needle /scratch/a", 0, "/scratch/a/visible:needle\n", "")
-	run("rg needle /scratch/a/visible /scratch", 2, "/scratch/a/visible:needle\n/scratch/a/visible:needle\n", "/scratch/z/.ignore")
-	run("rg needle /scratch/z /scratch/a", 2, "", "/scratch/z/.ignore")
-	run("rg -q needle /scratch/z", 2, "", "/scratch/z/.ignore")
+	run("rg needle /scratch/a/visible /scratch", 0, "/scratch/a/visible:needle\n/scratch/a/visible:needle\n", "")
+	run("rg needle /scratch/z /scratch/a", 0, "/scratch/a/visible:needle\n", "")
+	run("rg -q needle /scratch/z", 1, "", "")
 	run("rg -q needle /scratch", 0, "", "")
 	run("rg needle /scratch/z/excluded", 0, "needle\n", "")
 	run("rg --no-ignore needle /scratch", 0, "/scratch/a/visible:needle\n/scratch/z/excluded:needle\n", "")
-	run("rg --hidden needle /scratch/.hidden", 2, "", "/scratch/.hidden/.ignore")
-	run("mkdir /scratch/.git; rg needle /scratch/a", 2, "", "/scratch/.gitignore")
+	run("rg --hidden needle /scratch/.hidden", 1, "", "")
+	run("mkdir /scratch/.git; rg needle /scratch/a", 0, "/scratch/a/visible:needle\n", "")
 	run("rm -r /scratch/.git", 0, "", "")
-	run("echo a > /scratch/.rgignore; rg needle /scratch/a", 2, "", "/scratch/.rgignore")
-	run("rg needle /repo/dir", 2, "", "/repo/.gitignore")
+	run("echo a > /scratch/.rgignore; rg needle /scratch/a", 0, "/scratch/a/visible:needle\n", "")
+	run("rg needle /scratch; echo $?", 0, "1\n", "")
+	run("rg needle /repo/dir", 1, "", "")
 	run("rg --no-ignore needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
 	run("rm /repo/.gitignore; rg needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
 	if err := workspace.WriteLink(ctx, "/repo/dir/.ignore", []byte("example.txt"), fs.ModeSymlink|0777); err != nil {

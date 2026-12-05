@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
@@ -27,9 +28,62 @@ type field struct {
 type expansion struct {
 	fs       *vfs.FS
 	status   int
+	nounset  bool
 	bytes    int
 	visits   int
 	assigned map[string]string
+}
+
+// processID is the value of $$. Each session behaves like a container whose
+// shell is process 1, so the value is stable across calls.
+const processID = "1"
+
+// unsetError reports an unset parameter while set -u is active.
+type unsetError struct{ name string }
+
+func (e unsetError) Error() string { return e.name + ": parameter not set" }
+
+// parameter returns the value of a named or special parameter. A script has
+// no positional parameters, so $1 and above are unset and $# is 0.
+func (e *expansion) parameter(name string) (string, error) {
+	switch {
+	case name == "?":
+		return strconv.Itoa(e.status), nil
+	case name == "#":
+		return "0", nil
+	case name == "@" || name == "*":
+		return "", nil
+	case name == "$":
+		return processID, nil
+	case name == "PWD":
+		return e.fs.State.Cwd, nil
+	}
+	if value, ok := e.assigned[name]; ok {
+		return value, nil
+	}
+	value, ok := e.fs.State.Env[name]
+	if !ok && e.nounset {
+		return "", unsetError{name}
+	}
+	return value, nil
+}
+
+// emptyQuotedAt reports a word such as "$@" that expands to no fields when
+// there are no positional parameters. Each quoted $@ follows the empty piece
+// that opens its quotes; any other piece keeps a field.
+func emptyQuotedAt(w word) bool {
+	at, opened := 0, 0
+	for _, p := range w {
+		switch {
+		case p.variable && p.value == "@" && p.quoted:
+			at++
+		case p.quoted && !p.variable && p.value == "":
+			opened++
+		default:
+			return false
+		}
+	}
+	return at > 0 && opened == at
 }
 
 func assignment(w word) (string, word, bool) {
@@ -62,19 +116,27 @@ func (e *expansion) fields(w word, split bool) ([]field, error) {
 		present, glob = false, false
 		pendingWhitespace = false
 	}
+	if split && emptyQuotedAt(w) {
+		return nil, nil
+	}
 	for _, p := range w {
 		s := p.value
 		if p.variable {
-			s = e.fs.State.Env[p.value]
-			if value, ok := e.assigned[p.value]; ok {
-				s = value
+			var err error
+			if s, err = e.parameter(p.value); err != nil {
+				return nil, err
 			}
-			switch p.value {
-			case "?":
-				s = strconv.Itoa(e.status)
-			case "PWD":
-				s = e.fs.State.Cwd
+		}
+		if p.tilde {
+			home, ok := e.fs.State.Env["HOME"]
+			if value, assigned := e.assigned["HOME"]; assigned {
+				home, ok = value, true
 			}
+			if !ok {
+				return nil, fmt.Errorf("tilde expansion needs HOME, which is not set. Set HOME=/path first or use an explicit workspace path")
+			}
+			s = home
+			p.quoted = true
 		}
 		e.bytes += len(s) + 1
 		if e.bytes > maxExpansionBytes {
@@ -200,6 +262,12 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 			e.visits += len(entries)
 			if e.visits > maxGlobVisits {
 				return nil, fmt.Errorf("shell glob exceeded %d entries", maxGlobVisits)
+			}
+			if strings.HasPrefix(literal, ".") {
+				// Like readdir, a pattern with a leading literal dot sees
+				// the . and .. entries.
+				dots := []scm.Entry{{Name: ".", Mode: fs.ModeDir}, {Name: "..", Mode: fs.ModeDir}}
+				entries = append(dots, entries...)
 			}
 			for _, entry := range entries {
 				if directory && !entry.Mode.IsDir() || strings.HasPrefix(entry.Name, ".") && !strings.HasPrefix(literal, ".") {

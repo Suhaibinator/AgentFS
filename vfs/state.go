@@ -178,6 +178,9 @@ func (s *State) validateNode(p string, node Node) error {
 	if p == "/" || !validStatePath(p) {
 		return fmt.Errorf("invalid node path %q", p)
 	}
+	if inDeviceDir(p) {
+		return fmt.Errorf("%q is inside the reserved %s directory", p, deviceDir)
+	}
 	switch node.Kind {
 	case File:
 		if !node.Mode.IsRegular() && node.Mode.Type() != fs.ModeSymlink {
@@ -220,7 +223,7 @@ func (s *State) Validate() error {
 	// The root of each mount and its ancestors must remain directories.
 	mountPaths := make(map[string]bool)
 	for root, mount := range s.Mounts {
-		if !validStatePath(root) || mount.Provider == "" || mount.Repository == "" || mount.Commit == "" {
+		if !validStatePath(root) || mount.Provider == "" || mount.Repository == "" || mount.Commit == "" || inDeviceDir(root) {
 			return fmt.Errorf("invalid mount %q", root)
 		}
 		if root != "/" {

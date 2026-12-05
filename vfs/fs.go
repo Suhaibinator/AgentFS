@@ -255,6 +255,12 @@ func (f *FS) stat(ctx context.Context, p string, working bool) (scm.Entry, error
 	if err != nil {
 		return scm.Entry{}, err
 	}
+	if e, ok := deviceEntry(a); ok {
+		if directoryOperand(p) && !e.Mode.IsDir() {
+			return scm.Entry{}, pathErr("stat", p, errors.New("not a directory"))
+		}
+		return e, nil
+	}
 	e, _, err := f.view(a, working).lookup(ctx, a)
 	if err == nil && directoryOperand(p) && !e.Mode.IsDir() {
 		return scm.Entry{}, pathErr("stat", p, errors.New("not a directory"))
@@ -275,6 +281,12 @@ func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([
 	a, err := f.checkedPath(ctx, p, working)
 	if err != nil {
 		return nil, err
+	}
+	if _, ok := deviceEntry(a); ok {
+		if a == NullDevice && !directoryOperand(p) {
+			return []byte{}, nil
+		}
+		return nil, pathErr("read", a, errors.New("not a regular file"))
 	}
 	v := f.view(a, working)
 	e, ref, err := v.lookup(ctx, a)
@@ -341,6 +353,13 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	a, err := f.checkedPath(ctx, p, working)
 	if err != nil {
 		return nil, err
+	}
+	switch a {
+	case deviceDir:
+		null, _ := deviceEntry(NullDevice)
+		return []scm.Entry{null}, nil
+	case NullDevice:
+		return nil, pathErr("readdir", a, errors.New("not a directory"))
 	}
 	v := f.view(a, working)
 	local := v.localNode(a)

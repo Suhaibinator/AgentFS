@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
 	"io/fs"
 	"os"
 	"os/exec"
@@ -130,6 +131,62 @@ var fixtureLinks = map[string]string{"dir/link": "../a.txt", "dir/dangling": "no
 
 func compareFixtures(t *testing.T, script, reference string, normalize func(string) string, links bool, extraFiles ...fixtureFile) {
 	t.Helper()
+	runOracle(t, oracleCase{script: script, reference: reference, normalize: normalize, links: links, files: extraFiles})
+}
+
+// extraFile is a case-specific fixture added beside the shared fixtures.
+type extraFile = fixtureFile
+
+// oracleCase describes one native-versus-virtual comparison. files adds
+// case-specific fixtures (mode 0644 unless set). exactStatus requires the
+// same exit status rather than only the same success or failure; use it only
+// where GNU and BSD agree on the code, such as grep's 0/1/2 or 127 for an
+// unknown command. scratchOnly skips the mounted repository variant, for
+// behavior that depends on being outside a Git repository, such as rg's
+// handling of .gitignore files.
+type oracleCase struct {
+	script, reference string
+	normalize         func(string) string
+	links             bool
+	files             []extraFile
+	exactStatus       bool
+	scratchOnly       bool
+}
+
+// compareStatus is compare with an exact exit status check.
+func compareStatus(t *testing.T, script string) {
+	t.Helper()
+	runOracle(t, oracleCase{script: script, reference: script, exactStatus: true})
+}
+
+// compareFiles is compare with case-specific fixtures and an exact exit
+// status check.
+func compareFiles(t *testing.T, script string, files ...extraFile) {
+	t.Helper()
+	runOracle(t, oracleCase{script: script, reference: script, files: files, exactStatus: true})
+}
+
+func (c oracleCase) allFiles() []extraFile {
+	all := make([]fixtureFile, 0, len(fixtureFiles)+len(c.files))
+	for _, f := range fixtureFiles {
+		all = append(all, f)
+	}
+	for _, f := range c.files {
+		if f.mode == 0 {
+			f.mode = 0644
+		}
+		all = append(all, f)
+	}
+	return all
+}
+
+func runOracle(t *testing.T, c oracleCase) {
+	t.Helper()
+	script, reference, normalize, links := c.script, c.reference, c.normalize, c.links
+	if reference == "" {
+		reference = script
+	}
+	files := c.allFiles()
 	for _, tool := range []string{"rg", "tree"} {
 		for token := range strings.FieldsSeq(reference) {
 			if token == tool {
@@ -152,8 +209,11 @@ func compareFixtures(t *testing.T, script, reference string, normalize func(stri
 			t.Fatal(err)
 		}
 	}
-	for _, f := range append(fixtureFiles, extraFiles...) {
+	for _, f := range files {
 		p := filepath.Join(root, f.name)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(p, []byte(f.data), f.mode); err != nil {
 			t.Fatal(err)
 		}
@@ -175,11 +235,13 @@ func compareFixtures(t *testing.T, script, reference string, normalize func(stri
 		t.Fatal(err)
 	}
 	defer cwd.Close()
+	// An EXIT trap reports the final directory, so a case may end the script
+	// with exit or set -e and keep its exit status.
 	// Limit a reference process's output files to at most 256 KiB (the
 	// shell's -f unit is 512 or 1024 bytes). A fresh process group lets the
 	// deadline stop pipeline children as well as the parent.
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
-		"ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125\numask 022\n"+reference+"\n_afs_status=$?\ncommand pwd >&3\nexit \"$_afs_status\"")
+	cmd := oracleCommand(t, ctx, base, "/bin/sh", "-c",
+		"ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125\numask 022\ntrap 'command pwd >&3' EXIT\n"+reference)
 	cmd.Dir = root
 	cmd.Env = []string{"PATH=" + unixTools, "HOME=" + base, "TMPDIR=" + base, "LC_ALL=C", "TZ=UTC", "TERM=dumb", "RIPGREP_CONFIG_PATH="}
 	cmd.ExtraFiles = []*os.File{cwd}
@@ -258,7 +320,10 @@ func compareFixtures(t *testing.T, script, reference string, normalize func(stri
 	// pinned repository with an overlay. Reopen each resulting JSON snapshot
 	// before walking, so a passing case also checks worker-to-worker recovery.
 	for _, mounted := range []bool{false, true} {
-		virtual, providers := virtualFixture(t, ctx, mounted, links, extraFiles...)
+		if mounted && c.scratchOnly {
+			continue
+		}
+		virtual, providers := virtualFixtureFiles(t, ctx, mounted, links, files)
 		var gotOut, gotErr capture
 		gotStatus, err := shell.New().Run(ctx, virtual, script, &gotOut, &gotErr)
 		if err != nil || gotOut.overflow || gotErr.overflow {
@@ -268,7 +333,8 @@ func compareFixtures(t *testing.T, script, reference string, normalize func(stri
 		if normalize != nil {
 			want, got = normalize(want), normalize(got)
 		}
-		if got != want || (gotStatus == 0) != (wantStatus == 0) || (wantErr.data.Len() > 0) != (gotErr.data.Len() > 0) || virtual.State.Cwd != wantCwd {
+		statusDiffers := (gotStatus == 0) != (wantStatus == 0) || (c.exactStatus && gotStatus != wantStatus)
+		if got != want || statusDiffers || (wantErr.data.Len() > 0) != (gotErr.data.Len() > 0) || virtual.State.Cwd != wantCwd {
 			t.Errorf("mounted=%v %q\nUnix:    status=%d stdout=%q stderr=%q cwd=%q\nAgentFS: status=%d stdout=%q stderr=%q cwd=%q", mounted, script, wantStatus, want, wantErr.data.String(), wantCwd, gotStatus, got, gotErr.data.String(), virtual.State.Cwd)
 		}
 		virtual.State.Prune()
@@ -290,20 +356,29 @@ func compareFixtures(t *testing.T, script, reference string, normalize func(stri
 
 func virtualFixture(t *testing.T, ctx context.Context, mounted, links bool, extraFiles ...fixtureFile) (*vfs.FS, map[string]scm.Provider) {
 	t.Helper()
+	return virtualFixtureFiles(t, ctx, mounted, links, oracleCase{files: extraFiles}.allFiles())
+}
+
+func virtualFixtureFiles(t *testing.T, ctx context.Context, mounted, links bool, fixture []extraFile) (*vfs.FS, map[string]scm.Provider) {
+	t.Helper()
 	state := vfs.NewState()
-	initialFiles := append(fixtureFiles, extraFiles...)
 	var providers map[string]scm.Provider
 	if mounted {
 		repo := scm.NewMemory()
 		files := make(map[string][]byte)
-		for _, f := range initialFiles {
+		for _, f := range fixture {
 			files[f.name] = []byte(f.data)
 		}
 		id, err := repo.Seed("fixture", "main", files)
 		if err != nil {
 			t.Fatal(err)
 		}
-		changes := []scm.Change{{Path: "bin/exe", Data: []byte("executable fixture\n"), Mode: 0755}}
+		var changes []scm.Change
+		for _, f := range fixture {
+			if f.mode != 0644 {
+				changes = append(changes, scm.Change{Path: f.name, Data: []byte(f.data), Mode: f.mode})
+			}
+		}
 		if links {
 			for name, target := range fixtureLinks {
 				changes = append(changes, scm.Change{Path: name, Data: []byte(target), Mode: fs.ModeSymlink | 0777})
@@ -326,7 +401,10 @@ func virtualFixture(t *testing.T, ctx context.Context, mounted, links bool, extr
 		}
 	}
 	if !mounted {
-		for _, f := range initialFiles {
+		for _, f := range fixture {
+			if err := fsys.Mkdir(ctx, path.Dir(path.Join("/work", f.name)), true); err != nil {
+				t.Fatal(err)
+			}
 			if err := fsys.WriteFileMode(ctx, path.Join("/work", f.name), []byte(f.data), f.mode); err != nil {
 				t.Fatal(err)
 			}

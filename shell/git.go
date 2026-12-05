@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"path"
@@ -61,7 +62,11 @@ func runGit(ctx context.Context, call *Call) error {
 		if len(args) > 1 || (len(args) == 1 && args[0] != "--short" && args[0] != "-s" && args[0] != "--porcelain") {
 			return gitArgumentError(subcommand, args, "git status or git status --short")
 		}
-		return r.status(ctx, len(args) > 0)
+		format := "long"
+		if len(args) == 1 {
+			format = strings.TrimLeft(args[0], "-")
+		}
+		return r.status(ctx, format)
 	case "diff":
 		if len(args) > 1 || (len(args) == 1 && args[0] != "--cached" && args[0] != "--staged") {
 			return gitArgumentError(subcommand, args, "git diff or git diff --cached")
@@ -243,19 +248,37 @@ func (r gitRepo) files(ctx context.Context, p string) (base, index, work gitFile
 	return
 }
 
-func (r gitRepo) status(ctx context.Context, short bool) error {
-	paths := r.candidates(r.root)
-	if !short {
-		if r.mount.Branch == "" {
-			fmt.Fprintf(r.call.Stdout, "HEAD detached at %s\n", r.mount.Commit)
-		} else {
-			fmt.Fprintf(r.call.Stdout, "On branch %s\n", r.mount.Branch)
-		}
-		if count := len(r.call.FS.State.Pending[r.root]); count != 0 {
-			fmt.Fprintf(r.call.Stdout, "Your branch has %d unpublished commit(s).\n", count)
-		}
+// gitRelative names an absolute repository path relative to the current
+// directory, as git status does outside porcelain output.
+func gitRelative(cwd, p string) string {
+	from := strings.Split(strings.Trim(cwd, "/"), "/")
+	to := strings.Split(strings.Trim(p, "/"), "/")
+	if cwd == "/" {
+		from = nil
 	}
-	dirty := false
+	common := 0
+	for common < len(from) && common < len(to)-1 && from[common] == to[common] {
+		common++
+	}
+	parts := make([]string, 0, len(from)-common+len(to)-common)
+	for range from[common:] {
+		parts = append(parts, "..")
+	}
+	return strings.Join(append(parts, to[common:]...), "/")
+}
+
+type gitStatusEntry struct {
+	x, y byte
+	path string
+}
+
+var gitStatusLabels = map[byte]string{'A': "new file:", 'D': "deleted:", 'M': "modified:", 'T': "typechange:"}
+
+// status prints the long format, the cwd-relative short format, or the
+// repository-relative porcelain v1 format.
+func (r gitRepo) status(ctx context.Context, format string) error {
+	paths := r.candidates(r.root)
+	var changes []gitStatusEntry
 	var untracked []string
 	for _, p := range gitPaths(paths) {
 		base, index, work, err := r.files(ctx, p)
@@ -263,31 +286,115 @@ func (r gitRepo) status(ctx context.Context, short bool) error {
 			return err
 		}
 		x, y := gitChange(base, index), gitChange(index, work)
-		if x == ' ' && y == ' ' {
-			continue
-		}
-		relative := r.relative(p)
-		name := gitQuotePath(relative)
-		if name == relative && strings.ContainsRune(name, ' ') {
-			name = `"` + name + `"`
-		}
 		if y == 'A' {
-			untracked = append(untracked, name)
+			untracked = append(untracked, p)
 			y = ' '
 		}
 		if x != ' ' || y != ' ' {
-			dirty = true
-			fmt.Fprintf(r.call.Stdout, "%c%c %s\n", x, y, name)
+			changes = append(changes, gitStatusEntry{x, y, p})
 		}
 	}
-	for _, name := range untracked {
-		dirty = true
-		fmt.Fprintf(r.call.Stdout, "?? %s\n", name)
+	cwd := r.call.FS.Abs(".")
+	name := func(p string, quoteSpace bool) string {
+		relative := r.relative(p)
+		if format != "porcelain" {
+			relative = gitRelative(cwd, p)
+		}
+		quoted := gitQuotePath(relative)
+		if quoteSpace && quoted == relative && strings.ContainsRune(relative, ' ') {
+			quoted = `"` + relative + `"`
+		}
+		return quoted
 	}
-	if !short && !dirty {
-		fmt.Fprintln(r.call.Stdout, "nothing to commit, working tree clean")
+	out := r.call.Stdout
+	if format != "long" {
+		for _, change := range changes {
+			if _, err := fmt.Fprintf(out, "%c%c %s\n", change.x, change.y, name(change.path, true)); err != nil {
+				return err
+			}
+		}
+		for _, p := range untracked {
+			if _, err := fmt.Fprintf(out, "?? %s\n", name(p, true)); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	return nil
+	var text strings.Builder
+	if r.mount.Branch == "" {
+		fmt.Fprintf(&text, "HEAD detached at %s\n", r.mount.Commit)
+	} else {
+		// The mount's published branch is the upstream; status does not fetch.
+		fmt.Fprintf(&text, "On branch %s\n", r.mount.Branch)
+		upstream := "origin/" + r.mount.Branch
+		switch ahead := len(r.call.FS.State.Pending[r.root]); ahead {
+		case 0:
+			fmt.Fprintf(&text, "Your branch is up to date with '%s'.\n\n", upstream)
+		default:
+			plural := "s"
+			if ahead == 1 {
+				plural = ""
+			}
+			fmt.Fprintf(&text, "Your branch is ahead of '%s' by %d commit%s.\n  (use \"git push\" to publish your local commits)\n\n", upstream, ahead, plural)
+		}
+	}
+	var staged, unstaged []gitStatusEntry
+	deleted := false
+	for _, change := range changes {
+		if change.x != ' ' {
+			staged = append(staged, change)
+		}
+		if change.y != ' ' {
+			unstaged = append(unstaged, change)
+			deleted = deleted || change.y == 'D'
+		}
+	}
+	section := func(title string, hints []string, lines []string) {
+		if len(lines) == 0 {
+			return
+		}
+		text.WriteString(title + ":\n")
+		for _, hint := range hints {
+			fmt.Fprintf(&text, "  (use \"%s)\n", hint)
+		}
+		for _, line := range lines {
+			fmt.Fprintf(&text, "\t%s\n", line)
+		}
+		text.WriteString("\n")
+	}
+	describe := func(entries []gitStatusEntry, staged bool) []string {
+		lines := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			code := entry.y
+			if staged {
+				code = entry.x
+			}
+			lines = append(lines, fmt.Sprintf("%-12s%s", gitStatusLabels[code], name(entry.path, false)))
+		}
+		return lines
+	}
+	section("Changes to be committed", []string{`git restore --staged <file>..." to unstage`}, describe(staged, true))
+	add := "git add"
+	if deleted {
+		add = "git add/rm"
+	}
+	section("Changes not staged for commit", []string{add + ` <file>..." to update what will be committed`, `git restore <file>..." to discard changes in working directory`}, describe(unstaged, false))
+	untrackedLines := make([]string, 0, len(untracked))
+	for _, p := range untracked {
+		untrackedLines = append(untrackedLines, name(p, false))
+	}
+	section("Untracked files", []string{`git add <file>..." to include in what will be committed`}, untrackedLines)
+	switch {
+	case len(staged) != 0:
+	case len(unstaged) != 0:
+		text.WriteString("no changes added to commit (use \"git add\" and/or \"git commit -a\")\n")
+	case len(untracked) != 0:
+		text.WriteString("nothing added to commit but untracked files present (use \"git add\" to track)\n")
+	default:
+		text.WriteString("nothing to commit, working tree clean\n")
+	}
+	_, err := io.WriteString(out, text.String())
+	return err
 }
 
 func (r gitRepo) add(ctx context.Context, args []string) error {
@@ -576,20 +683,27 @@ func gitSubject(message string) string {
 	return strings.Join(subject, " ")
 }
 
-func (r gitRepo) printCommit(id, message string, oneLine bool) {
+func (r gitRepo) printCommit(id, message string, oneLine bool) error {
 	if oneLine {
-		fmt.Fprintf(r.call.Stdout, "%.12s %s\n", id, gitSubject(message))
-		return
+		_, err := fmt.Fprintf(r.call.Stdout, "%.12s %s\n", id, gitSubject(message))
+		return err
 	}
-	fmt.Fprintf(r.call.Stdout, "commit %s\n\n", id)
+	var text strings.Builder
+	fmt.Fprintf(&text, "commit %s\n\n", id)
 	for line := range strings.SplitSeq(strings.TrimSuffix(message, "\n"), "\n") {
-		fmt.Fprintf(r.call.Stdout, "    %s\n", line)
+		fmt.Fprintf(&text, "    %s\n", line)
 	}
-	fmt.Fprintln(r.call.Stdout)
+	text.WriteString("\n")
+	_, err := io.WriteString(r.call.Stdout, text.String())
+	return err
 }
 
+// gitLogPage is the first history request of an unlimited git log. Later
+// requests double it, so remote providers are asked only for what is printed.
+const gitLogPage = 64
+
 func (r gitRepo) log(ctx context.Context, args []string) error {
-	limit, oneLine := 10, false
+	limit, oneLine := -1, false
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
@@ -597,10 +711,12 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 		case arg == "--oneline":
 			oneLine = true
 			continue
-		case arg == "-n" && len(args) > 0:
+		case (arg == "-n" || arg == "--max-count") && len(args) > 0:
 			arg, args = args[0], args[1:]
 		case strings.HasPrefix(arg, "--max-count="):
 			arg = strings.TrimPrefix(arg, "--max-count=")
+		case len(arg) > 2 && strings.HasPrefix(arg, "-n"):
+			arg = arg[2:]
 		case len(arg) > 1 && arg[0] == '-' && arg[1] >= '0' && arg[1] <= '9':
 			arg = arg[1:]
 		default:
@@ -613,22 +729,34 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 		}
 	}
 	pending := r.call.FS.State.Pending[r.root]
-	for i := len(pending) - 1; i >= 0 && limit > 0; i-- {
-		r.printCommit(pending[i].ID, pending[i].Message, oneLine)
+	for i := len(pending) - 1; i >= 0 && limit != 0; i-- {
+		if err := r.printCommit(pending[i].ID, pending[i].Message, oneLine); err != nil {
+			return err
+		}
 		limit--
 	}
 	if limit == 0 {
 		return nil
 	}
-	commits, err := r.provider.Log(ctx, r.mount.Repository, r.mount.Commit, limit)
-	if err != nil {
-		return err
-	}
-	for i, commit := range commits {
-		if i == limit {
-			break
+	// Without a count, git log prints the whole history. A provider returns
+	// history in a stable order, so each larger request extends the last.
+	printed := 0
+	for request := gitLogPage; ; request *= 2 {
+		if limit >= 0 {
+			request = limit
 		}
-		r.printCommit(commit.ID, commit.Message, oneLine)
+		commits, err := r.provider.Log(ctx, r.mount.Repository, r.mount.Commit, request)
+		if err != nil {
+			return err
+		}
+		for _, commit := range commits[min(printed, len(commits)):min(request, len(commits))] {
+			if err := r.printCommit(commit.ID, commit.Message, oneLine); err != nil {
+				return err
+			}
+			printed++
+		}
+		if limit >= 0 || len(commits) < request {
+			return nil
+		}
 	}
-	return nil
 }

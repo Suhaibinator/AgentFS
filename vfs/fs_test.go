@@ -311,3 +311,18 @@ func TestCommitReplacesFileWithDirectory(t *testing.T) {
 	checkDir(t, w, p, "new")
 	checkFile(t, w, p+"/new", "inside")
 }
+
+// /dev is synthesized and reserved, so serialized state cannot place a mount
+// or a node there.
+func TestStateRejectsReservedDeviceDirectory(t *testing.T) {
+	for name, mutate := range map[string]func(*vfs.State){
+		"mount":   func(s *vfs.State) { s.Mounts["/dev"] = vfs.Mount{Provider: "p", Repository: "r", Commit: "c"} },
+		"overlay": func(s *vfs.State) { s.Overlay["/dev/tty"] = vfs.Node{Kind: vfs.Dir, Mode: fs.ModeDir | 0755} },
+	} {
+		state := vfs.NewState()
+		mutate(state)
+		if err := state.Validate(); err == nil {
+			t.Errorf("%s under /dev was accepted", name)
+		}
+	}
+}

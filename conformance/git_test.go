@@ -31,6 +31,7 @@ type gitOracle struct {
 	t                       *testing.T
 	ctx                     context.Context
 	bin, repository, remote string
+	sandbox                 string
 	env                     []string
 	virtual                 *vfs.FS
 	provider                *scm.Memory
@@ -60,7 +61,7 @@ func newGitOracle(t *testing.T) *gitOracle {
 	}
 	g := &gitOracle{
 		t: t, ctx: scm.WithCommitTime(ctx, created), bin: bin,
-		repository: filepath.Join(root, "work"), remote: filepath.Join(root, "bare"),
+		sandbox: root, repository: filepath.Join(root, "work"), remote: filepath.Join(root, "bare"),
 		provider: scm.NewMemory(), engine: shell.New(),
 		env: []string{
 			"HOME=" + home, "XDG_CONFIG_HOME=" + home, "TMPDIR=" + tmp, "PATH=" + filepath.Dir(bin) + ":/usr/bin:/bin",
@@ -127,7 +128,7 @@ func (g *gitOracle) local(dir string, args ...string) gitResult {
 	g.t.Helper()
 	ctx, cancel := context.WithTimeout(g.ctx, 4*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, g.bin, args...)
+	cmd := oracleCommand(g.t, ctx, g.sandbox, g.bin, args...)
 	cmd.Dir, cmd.Env = dir, g.env
 	var output, diagnostics capture
 	cmd.Stdout, cmd.Stderr = &output, &diagnostics

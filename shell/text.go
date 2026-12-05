@@ -100,23 +100,105 @@ func writeText(w io.Writer, s string) error {
 	return err
 }
 
+// echoCommand reads options from its first word only, as sh's echo does for
+// -n, so "echo -n -n x" prints "-n x". -e interprets backslash escapes as in
+// bash. A later word that bash would read as -e or -E is rejected, because sh
+// prints it while bash consumes it.
 func echoCommand(ctx context.Context, c *Call) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	args := c.Args
-	suffix := "\n"
-	if len(args) > 0 && args[0] == "-n" {
+	newline, escapes := true, false
+	isOption := func(arg string) bool { return len(arg) > 1 && arg[0] == '-' && strings.Trim(arg[1:], "neE") == "" }
+	if len(args) > 0 && isOption(args[0]) {
+		if len(args) > 1 && isOption(args[1]) && strings.ContainsAny(args[1], "eE") {
+			return usageErrorf("options after the first word are ambiguous (%q). Combine them in one word, such as -ne", args[1])
+		}
+		for _, option := range args[0][1:] {
+			switch option {
+			case 'n':
+				newline = false
+			case 'e':
+				escapes = true
+			case 'E':
+				escapes = false
+			}
+		}
 		args = args[1:]
-		suffix = ""
 	}
-	if len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		flags := args[0][1:]
-		if strings.ContainsAny(flags, "eE") && strings.Trim(flags, "neE") == "" {
-			return usageErrorf("unsupported option %q. Use plain echo or a quoted heredoc for literal backslashes", args[0])
+	text := strings.Join(args, " ")
+	if escapes {
+		var stop bool
+		text, stop = echoEscapes(text)
+		newline = newline && !stop
+	}
+	if newline {
+		text += "\n"
+	}
+	return writeText(c.Stdout, text)
+}
+
+// echoEscapes expands the escapes of bash's echo -e. It reports whether \c
+// ended the output.
+func echoEscapes(s string) (string, bool) {
+	var out strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 == len(s) {
+			out.WriteByte(s[i])
+			continue
+		}
+		i++
+		if simple, ok := map[byte]byte{'a': '\a', 'b': '\b', 'e': 0x1b, 'E': 0x1b, 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', '\\': '\\'}[s[i]]; ok {
+			out.WriteByte(simple)
+			continue
+		}
+		// digits reads up to limit digits in base after the escape letter.
+		digits := func(limit, base int) (uint64, int) {
+			end := i + 1
+			for end < len(s) && end-i-1 < limit {
+				if _, err := strconv.ParseUint(s[end:end+1], base, 8); err != nil {
+					break
+				}
+				end++
+			}
+			value, _ := strconv.ParseUint(s[i+1:end], base, 32)
+			return value, end - i - 1
+		}
+		switch s[i] {
+		case 'c':
+			return out.String(), true
+		case '0':
+			value, n := digits(3, 8)
+			out.WriteByte(byte(value))
+			i += n
+		case 'x':
+			value, n := digits(2, 16)
+			if n == 0 {
+				out.WriteString("\\x")
+				continue
+			}
+			out.WriteByte(byte(value))
+			i += n
+		case 'u', 'U':
+			width := 4
+			if s[i] == 'U' {
+				width = 8
+			}
+			value, n := digits(width, 16)
+			if n == 0 {
+				out.WriteByte('\\')
+				out.WriteByte(s[i])
+				continue
+			}
+			out.WriteRune(rune(value))
+			i += n
+		default:
+			out.WriteByte('\\')
+			out.WriteByte(s[i])
 		}
 	}
-	return writeText(c.Stdout, strings.Join(args, " ")+suffix)
+	return out.String(), false
 }
 
 func catCommand(ctx context.Context, c *Call) error {
@@ -219,6 +301,47 @@ func lineFileHeader(c *Call, name string, paths []string, index int) error {
 	return writeText(c.Stdout, fmt.Sprintf("==> %s <==\n", name))
 }
 
+// lineInputs reads head and tail operands. A directory operand can be opened
+// but not read, so both GNU and BSD print its header before the diagnostic and
+// continue with the next operand; a missing operand gets no header.
+func lineInputs(ctx context.Context, c *Call, paths []string, command string, header func(string) error, read func(string, io.Reader) error) error {
+	if len(paths) == 0 {
+		paths = []string{"-"}
+	}
+	if c.Stdin != nil {
+		c.Stdin = bufio.NewReader(c.Stdin)
+	}
+	var status error
+	for _, name := range paths {
+		if name != "-" {
+			if entry, err := c.FS.Stat(ctx, name); err == nil && entry.Mode.IsDir() {
+				if err := header(name); err != nil {
+					return err
+				}
+				if err := writeText(c.Stderr, fmt.Sprintf("%s: error reading '%s': Is a directory\n", command, name)); err != nil {
+					return err
+				}
+				status = Exit(1)
+				continue
+			}
+		}
+		err := readTextInputs(ctx, c, []string{name}, command, func(name string, r io.Reader) error {
+			if err := header(name); err != nil {
+				return err
+			}
+			return read(name, r)
+		})
+		if _, ok := errors.AsType[exitError](err); ok {
+			status = err
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return status
+}
+
 func headCommand(ctx context.Context, c *Call) error {
 	count, _, paths, err := lineCountArgs(c.Args, false)
 	if err != nil {
@@ -226,11 +349,12 @@ func headCommand(ctx context.Context, c *Call) error {
 	}
 	done := errors.New("line limit reached")
 	index := 0
-	return readTextInputs(ctx, c, paths, "head", func(name string, r io.Reader) error {
-		if err := lineFileHeader(c, name, paths, index); err != nil {
-			return err
-		}
+	header := func(name string) error {
+		err := lineFileHeader(c, name, paths, index)
 		index++
+		return err
+	}
+	return lineInputs(ctx, c, paths, "head", header, func(name string, r io.Reader) error {
 		if count == 0 {
 			return nil
 		}
@@ -258,11 +382,12 @@ func tailCommand(ctx context.Context, c *Call) error {
 		return err
 	}
 	index := 0
-	return readTextInputs(ctx, c, paths, "tail", func(name string, r io.Reader) error {
-		if err := lineFileHeader(c, name, paths, index); err != nil {
-			return err
-		}
+	header := func(name string) error {
+		err := lineFileHeader(c, name, paths, index)
 		index++
+		return err
+	}
+	return lineInputs(ctx, c, paths, "tail", header, func(name string, r io.Reader) error {
 		if fromStart {
 			skip := max(0, count-1)
 			return textLines(ctx, r, func(line string) error {
@@ -442,7 +567,15 @@ func sortCommand(ctx context.Context, c *Call) error {
 		})
 	})
 	if err != nil {
-		return err
+		// sort reads every input before writing, so an unreadable operand
+		// produces no output and the trouble status 2 in GNU and BSD.
+		if ctx.Err() != nil || errors.Is(err, ErrIntermediateLimit) {
+			return err
+		}
+		if err := writeText(c.Stderr, fmt.Sprintf("sort: %v\n", err)); err != nil {
+			return err
+		}
+		return Exit(2)
 	}
 	reverse := strings.ContainsRune(flags, 'r')
 	unique := strings.ContainsRune(flags, 'u')

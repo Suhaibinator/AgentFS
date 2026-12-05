@@ -1,0 +1,780 @@
+package shell
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"regexp/syntax"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// lineRegexp matches one line at a time. Go's regexp package has no
+// assertion for the start or end of a word, so patterns that use one run on
+// a small Pike VM over the compiled program. The assertions are encoded as
+// empty named groups, which the VM evaluates instead of recording.
+type lineRegexp struct {
+	re       *regexp.Regexp
+	prog     *syntax.Prog
+	assert   []wordAssertion // by internal group number
+	groups   []int           // user group number -> internal group number
+	isWord   func(rune) bool
+	longest  bool
+	numGroup int
+}
+
+type wordAssertion uint8
+
+const (
+	noAssertion wordAssertion = iota
+	wordStartAssertion
+	wordEndAssertion
+)
+
+const (
+	wordStartMarker = "agentfsWordStart"
+	wordEndMarker   = "agentfsWordEnd"
+)
+
+// Each marker needs a unique name. The VM recognizes the prefix.
+func wordMarker(kind wordAssertion, index int) string {
+	name := wordStartMarker
+	if kind == wordEndAssertion {
+		name = wordEndMarker
+	}
+	return "(?P<" + name + strconv.Itoa(index) + ">)"
+}
+
+func asciiWordRune(r rune) bool {
+	return r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+}
+
+func unicodeWordRune(r rune) bool {
+	return r == 0x200C || r == 0x200D || unicode.In(r, unicode.L, unicode.M, unicode.Nl, unicode.Nd, unicode.Pc)
+}
+
+func compileLineRegexp(pattern string, isWord func(rune) bool) (*lineRegexp, error) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	matcher := &lineRegexp{re: re, isWord: isWord, numGroup: re.NumSubexp()}
+	names := re.SubexpNames()
+	markers := false
+	assertions := make([]wordAssertion, len(names))
+	groups := []int{0}
+	for i, name := range names {
+		switch {
+		case i == 0:
+		case strings.HasPrefix(name, wordStartMarker):
+			assertions[i], markers = wordStartAssertion, true
+		case strings.HasPrefix(name, wordEndMarker):
+			assertions[i], markers = wordEndAssertion, true
+		default:
+			groups = append(groups, i)
+		}
+	}
+	if !markers {
+		return matcher, nil
+	}
+	parsed, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return nil, err
+	}
+	prog, err := syntax.Compile(parsed.Simplify())
+	if err != nil {
+		return nil, err
+	}
+	matcher.prog, matcher.assert, matcher.groups = prog, assertions, groups
+	matcher.numGroup = len(groups) - 1
+	return matcher, nil
+}
+
+// Longest selects leftmost-longest matches, as POSIX sed requires.
+func (m *lineRegexp) Longest() {
+	m.longest = true
+	m.re.Longest()
+}
+
+func (m *lineRegexp) NumSubexp() int { return m.numGroup }
+
+func (m *lineRegexp) MatchString(s string) bool {
+	if m.prog == nil {
+		return m.re.MatchString(s)
+	}
+	return m.exec(s, 0, false) != nil
+}
+
+func (m *lineRegexp) Match(b []byte) bool {
+	if m.prog == nil {
+		return m.re.Match(b)
+	}
+	return m.exec(string(b), 0, false) != nil
+}
+
+// FindAllSubmatchIndex follows regexp.Regexp.FindAllSubmatchIndex.
+func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
+	if m.prog == nil {
+		return m.re.FindAllSubmatchIndex(b, n)
+	}
+	input := string(b)
+	var all [][]int
+	for pos, prevEnd := 0, -1; (n < 0 || len(all) < n) && pos <= len(input); {
+		caps := m.exec(input, pos, true)
+		if caps == nil {
+			break
+		}
+		accept := true
+		if caps[1] == pos {
+			if caps[0] == prevEnd {
+				accept = false
+			}
+			if pos < len(input) {
+				_, width := utf8.DecodeRuneInString(input[pos:])
+				pos += width
+			} else {
+				pos++
+			}
+		} else {
+			pos = caps[1]
+		}
+		prevEnd = caps[1]
+		if accept {
+			user := make([]int, 2*len(m.groups))
+			for i, group := range m.groups {
+				user[2*i], user[2*i+1] = caps[2*group], caps[2*group+1]
+			}
+			all = append(all, user)
+		}
+	}
+	return all
+}
+
+type vmThread struct {
+	pc   uint32
+	caps []int
+}
+
+type vmQueue struct {
+	threads []vmThread
+	seen    []bool
+}
+
+func (q *vmQueue) reset() {
+	q.threads = q.threads[:0]
+	clear(q.seen)
+}
+
+type vmPosition struct {
+	pos        int
+	prev, next rune
+	flag       syntax.EmptyOp
+}
+
+func runeContext(input string, pos int) vmPosition {
+	at := vmPosition{pos: pos, prev: -1, next: -1}
+	if pos > 0 {
+		at.prev, _ = utf8.DecodeLastRuneInString(input[:pos])
+	}
+	if pos < len(input) {
+		at.next, _ = utf8.DecodeRuneInString(input[pos:])
+	}
+	at.flag = syntax.EmptyOpContext(at.prev, at.next)
+	return at
+}
+
+func (m *lineRegexp) add(q *vmQueue, pc uint32, at vmPosition, caps []int) {
+	if q.seen[pc] {
+		return
+	}
+	q.seen[pc] = true
+	inst := &m.prog.Inst[pc]
+	switch inst.Op {
+	case syntax.InstFail:
+	case syntax.InstAlt, syntax.InstAltMatch:
+		m.add(q, inst.Out, at, caps)
+		m.add(q, inst.Arg, at, caps)
+	case syntax.InstEmptyWidth:
+		if syntax.EmptyOp(inst.Arg)&^at.flag == 0 {
+			m.add(q, inst.Out, at, caps)
+		}
+	case syntax.InstNop:
+		m.add(q, inst.Out, at, caps)
+	case syntax.InstCapture:
+		group := int(inst.Arg / 2)
+		if group < len(m.assert) && m.assert[group] != noAssertion {
+			before, after := at.prev >= 0 && m.isWord(at.prev), at.next >= 0 && m.isWord(at.next)
+			if m.assert[group] == wordStartAssertion && (before || !after) || m.assert[group] == wordEndAssertion && (!before || after) {
+				return
+			}
+			m.add(q, inst.Out, at, caps)
+			return
+		}
+		if int(inst.Arg) < len(caps) {
+			old := caps[inst.Arg]
+			caps[inst.Arg] = at.pos
+			m.add(q, inst.Out, at, caps)
+			caps[inst.Arg] = old
+		} else {
+			m.add(q, inst.Out, at, caps)
+		}
+	default:
+		q.threads = append(q.threads, vmThread{pc: pc, caps: append([]int(nil), caps...)})
+	}
+}
+
+// exec returns the internal capture positions of the first match at or
+// after start, or nil.
+func (m *lineRegexp) exec(input string, start int, captures bool) []int {
+	ncap := 2
+	if captures {
+		ncap = max(2*(len(m.assert)), 2)
+	}
+	clist := &vmQueue{seen: make([]bool, len(m.prog.Inst))}
+	nlist := &vmQueue{seen: make([]bool, len(m.prog.Inst))}
+	var matched []int
+	at := runeContext(input, start)
+	for {
+		if matched == nil {
+			caps := make([]int, ncap)
+			for i := range caps {
+				caps[i] = -1
+			}
+			caps[0] = at.pos
+			m.add(clist, uint32(m.prog.Start), at, caps)
+		}
+		width := 0
+		if at.pos < len(input) {
+			_, width = utf8.DecodeRuneInString(input[at.pos:])
+		}
+		if len(clist.threads) == 0 && (matched != nil || width == 0) {
+			break
+		}
+		var nextAt vmPosition
+		if width > 0 {
+			nextAt = runeContext(input, at.pos+width)
+		}
+		for i := 0; i < len(clist.threads); i++ {
+			t := clist.threads[i]
+			inst := &m.prog.Inst[t.pc]
+			if inst.Op == syntax.InstMatch {
+				t.caps[1] = at.pos
+				if !captures {
+					return t.caps
+				}
+				if !m.longest {
+					matched = t.caps
+					break
+				}
+				if matched == nil || t.caps[0] < matched[0] || t.caps[0] == matched[0] && at.pos > matched[1] {
+					matched = t.caps
+				}
+				continue
+			}
+			if width == 0 {
+				continue
+			}
+			var ok bool
+			switch inst.Op {
+			case syntax.InstRuneAny:
+				ok = true
+			case syntax.InstRuneAnyNotNL:
+				ok = at.next != '\n'
+			default:
+				ok = inst.MatchRune(at.next)
+			}
+			if ok {
+				m.add(nlist, inst.Out, nextAt, t.caps)
+			}
+		}
+		if width == 0 {
+			break
+		}
+		clist, nlist = nlist, clist
+		nlist.reset()
+		at = nextAt
+	}
+	return matched
+}
+
+// posixDialect selects the POSIX regular expression syntax of a command.
+type posixDialect struct {
+	extended bool
+	// sed reads GNU sed's character escapes, such as \t and \x41, including
+	// inside bracket expressions.
+	sed bool
+	// backreferenceHint completes the diagnostic for \1 through \9.
+	backreferenceHint string
+}
+
+var errRegexTrailingBackslash = errors.New("trailing backslash (\\) in regular expression")
+
+// translatePOSIX converts a POSIX basic or extended regular expression,
+// with the GNU extensions both GNU and BSD tools document, into Go syntax.
+func translatePOSIX(pattern string, dialect posixDialect) (string, error) {
+	t := posixTranslator{pattern: pattern, dialect: dialect, lastAtom: -1, branchStart: true}
+	if err := t.run(); err != nil {
+		return "", err
+	}
+	return t.out.String(), nil
+}
+
+type posixTranslator struct {
+	pattern     string
+	dialect     posixDialect
+	out         strings.Builder
+	lastAtom    int  // output offset where the last quantifiable atom begins
+	quantified  bool // whether that atom already has a quantifier
+	branchStart bool
+	groups      []int
+	markers     int
+}
+
+func (t *posixTranslator) atom(text string) {
+	t.lastAtom, t.quantified, t.branchStart = t.out.Len(), false, false
+	t.out.WriteString(text)
+}
+
+func (t *posixTranslator) assertion(text string) {
+	t.lastAtom, t.quantified, t.branchStart = -1, false, false
+	t.out.WriteString(text)
+}
+
+func (t *posixTranslator) literal(r rune) {
+	t.atom(regexp.QuoteMeta(string(r)))
+}
+
+// A quantifier applied to a quantified atom repeats the whole expression,
+// which Go spells with a group. GNU sed rejects this in basic syntax.
+func (t *posixTranslator) quantify(q string) error {
+	if t.quantified && t.dialect.sed && !t.dialect.extended {
+		return errors.New("invalid preceding regular expression")
+	}
+	if t.quantified {
+		inner := t.out.String()[t.lastAtom:]
+		prefix := t.out.String()[:t.lastAtom]
+		t.out.Reset()
+		t.out.WriteString(prefix + "(?:" + inner + ")")
+	}
+	t.out.WriteString(q)
+	t.quantified = true
+	return nil
+}
+
+func (t *posixTranslator) run() error {
+	p := t.pattern
+	for i := 0; i < len(p); {
+		c := p[i]
+		switch {
+		case c == '\\':
+			if i+1 == len(p) {
+				return errRegexTrailingBackslash
+			}
+			next, err := t.escape(i + 1)
+			if err != nil {
+				return err
+			}
+			i = next
+			continue
+		case c == '[':
+			class, next, err := posixBracket(p, i, t.dialect.sed)
+			if err != nil {
+				return err
+			}
+			t.atom(class)
+			i = next
+			continue
+		case c == '.':
+			t.atom(".")
+		case c == '*':
+			if t.lastAtom < 0 {
+				if t.dialect.extended {
+					return errors.New("repetition operator * has no preceding expression")
+				}
+				t.literal('*')
+			} else if err := t.quantify("*"); err != nil {
+				return err
+			}
+		case c == '^':
+			if t.dialect.extended || t.branchStart {
+				t.assertion("^")
+			} else {
+				t.literal('^')
+			}
+		case c == '$':
+			rest := p[i+1:]
+			if t.dialect.extended || rest == "" || strings.HasPrefix(rest, `\)`) || strings.HasPrefix(rest, `\|`) {
+				t.assertion("$")
+			} else {
+				t.literal('$')
+			}
+		case t.dialect.extended && (c == '+' || c == '?'):
+			if t.lastAtom < 0 {
+				return fmt.Errorf("repetition operator %c has no preceding expression", c)
+			}
+			if err := t.quantify(string(c)); err != nil {
+				return err
+			}
+		case t.dialect.extended && c == '{':
+			if t.lastAtom < 0 && t.dialect.sed {
+				return errors.New("invalid preceding regular expression")
+			}
+			interval, next, ok, err := posixInterval(p, i+1, "}")
+			if err != nil {
+				return err
+			}
+			if !ok {
+				t.literal('{')
+				break
+			}
+			if t.lastAtom < 0 {
+				return errors.New("interval {...} has no preceding expression")
+			}
+			if err := t.quantify(interval); err != nil {
+				return err
+			}
+			i = next
+			continue
+		case t.dialect.extended && c == '(':
+			t.open()
+		case t.dialect.extended && c == ')':
+			if err := t.close(); err != nil {
+				return err
+			}
+		case t.dialect.extended && c == '|':
+			t.alternate()
+		default:
+			r, width := utf8.DecodeRuneInString(p[i:])
+			t.literal(r)
+			i += width
+			continue
+		}
+		i++
+	}
+	if len(t.groups) > 0 {
+		return errors.New("unmatched ( or \\(")
+	}
+	return nil
+}
+
+func (t *posixTranslator) open() {
+	t.groups = append(t.groups, t.out.Len())
+	t.out.WriteByte('(')
+	t.lastAtom, t.quantified, t.branchStart = -1, false, true
+}
+
+func (t *posixTranslator) close() error {
+	if len(t.groups) == 0 {
+		return errors.New("unmatched ) or \\)")
+	}
+	start := t.groups[len(t.groups)-1]
+	t.groups = t.groups[:len(t.groups)-1]
+	t.out.WriteByte(')')
+	t.lastAtom, t.quantified, t.branchStart = start, false, false
+	return nil
+}
+
+func (t *posixTranslator) alternate() {
+	t.out.WriteByte('|')
+	t.lastAtom, t.quantified, t.branchStart = -1, false, true
+}
+
+// escape translates the escape whose character is at i and returns the
+// offset after it.
+func (t *posixTranslator) escape(i int) (int, error) {
+	p := t.pattern
+	c := p[i]
+	if !t.dialect.extended {
+		switch c {
+		case '(':
+			t.open()
+			return i + 1, nil
+		case ')':
+			return i + 1, t.close()
+		case '|':
+			t.alternate()
+			return i + 1, nil
+		case '{':
+			if t.lastAtom < 0 {
+				// GNU grep reads a leading \{ as a literal brace.
+				if t.dialect.sed {
+					return 0, errors.New("invalid preceding regular expression")
+				}
+				t.literal('{')
+				return i + 1, nil
+			}
+			interval, next, ok, err := posixInterval(p, i+1, `\}`)
+			if err != nil {
+				return 0, err
+			}
+			if !ok {
+				return 0, errors.New("unmatched \\{ or invalid interval")
+			}
+			return next, t.quantify(interval)
+		case '+', '?':
+			if t.lastAtom < 0 {
+				t.literal(rune(c))
+				return i + 1, nil
+			}
+			return i + 1, t.quantify(string(c))
+		}
+	}
+	switch c {
+	case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return 0, errors.New("regex backreferences are unsupported. " + t.dialect.backreferenceHint)
+	case '<', '>':
+		kind := wordStartAssertion
+		if c == '>' {
+			kind = wordEndAssertion
+		}
+		t.markers++
+		t.assertion(wordMarker(kind, t.markers))
+		return i + 1, nil
+	case 'b', 'B':
+		t.assertion(`\` + string(c))
+		return i + 1, nil
+	case '`':
+		t.assertion(`\A`)
+		return i + 1, nil
+	case '\'':
+		t.assertion(`\z`)
+		return i + 1, nil
+	case 'w':
+		t.atom(`[0-9A-Za-z_]`)
+		return i + 1, nil
+	case 'W':
+		t.atom(`[^0-9A-Za-z_]`)
+		return i + 1, nil
+	case 's':
+		t.atom(`[\t\n\v\f\r ]`)
+		return i + 1, nil
+	case 'S':
+		t.atom(`[^\t\n\v\f\r ]`)
+		return i + 1, nil
+	}
+	if t.dialect.sed {
+		if r, next, ok := sedCharacterEscape(p, i); ok {
+			t.literal(r)
+			return next, nil
+		}
+	}
+	// Any other escaped character stands for itself.
+	r, width := utf8.DecodeRuneInString(p[i:])
+	t.literal(r)
+	return i + width, nil
+}
+
+// sedCharacterEscape reads GNU sed's escapes for a single character, with
+// the escape letter at i.
+func sedCharacterEscape(p string, i int) (rune, int, bool) {
+	switch p[i] {
+	case 'n':
+		return '\n', i + 1, true
+	case 't':
+		return '\t', i + 1, true
+	case 'r':
+		return '\r', i + 1, true
+	case 'f':
+		return '\f', i + 1, true
+	case 'v':
+		return '\v', i + 1, true
+	case 'a':
+		return '\a', i + 1, true
+	case 'c':
+		if i+1 < len(p) && p[i+1] < utf8.RuneSelf {
+			return rune(unicode.ToUpper(rune(p[i+1])) ^ 0x40), i + 2, true
+		}
+	case 'd', 'o', 'x':
+		base, width := 10, 3
+		digits := "0123456789"
+		switch p[i] {
+		case 'o':
+			base, digits = 8, "01234567"
+		case 'x':
+			base, width, digits = 16, 2, "0123456789abcdefABCDEF"
+		}
+		end := i + 1
+		for end < len(p) && end < i+1+width && strings.IndexByte(digits, p[end]) >= 0 {
+			end++
+		}
+		if end == i+1 {
+			return 0, 0, false
+		}
+		value, err := strconv.ParseUint(p[i+1:end], base, 32)
+		if err != nil || value > 0xff {
+			return 0, 0, false
+		}
+		return rune(value), end, true
+	}
+	return 0, 0, false
+}
+
+// posixInterval reads "m}", "m,}", "m,n}" or the GNU ",n}" after an opening
+// brace, where close is the closing spelling. ok is false when the text is
+// not an interval at all.
+func posixInterval(p string, i int, close string) (string, int, bool, error) {
+	end := strings.Index(p[i:], close)
+	if end < 0 {
+		return "", 0, false, nil
+	}
+	body := p[i : i+end]
+	low, high, comma := strings.Cut(body, ",")
+	isNumber := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for j := 0; j < len(s); j++ {
+			if s[j] < '0' || s[j] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	if !(isNumber(low) || comma && low == "") || high != "" && !isNumber(high) || !comma && low == "" {
+		return "", 0, false, nil
+	}
+	const maxRepeat = 1000
+	parse := func(s string) (int, error) {
+		value, err := strconv.Atoi(s)
+		if err != nil || value > maxRepeat {
+			return 0, fmt.Errorf("regex repetition count %s exceeds the supported maximum of %d", s, maxRepeat)
+		}
+		return value, nil
+	}
+	lowValue := 0
+	if low != "" {
+		var err error
+		if lowValue, err = parse(low); err != nil {
+			return "", 0, false, err
+		}
+	}
+	interval := "{" + strconv.Itoa(lowValue)
+	if comma {
+		interval += ","
+		if high != "" {
+			highValue, err := parse(high)
+			if err != nil {
+				return "", 0, false, err
+			}
+			if highValue < lowValue {
+				return "", 0, false, errors.New("invalid content of \\{\\}: the minimum exceeds the maximum")
+			}
+			interval += strconv.Itoa(highValue)
+		}
+	}
+	return interval + "}", i + end + len(close), true, nil
+}
+
+var posixClassNames = map[string]bool{
+	"alpha": true, "upper": true, "lower": true, "digit": true, "xdigit": true, "alnum": true,
+	"space": true, "blank": true, "punct": true, "print": true, "graph": true, "cntrl": true,
+}
+
+var errUnmatchedBracket = errors.New("unmatched [, [^, [:, [., or [=")
+
+// posixBracketEnd returns the offset after the bracket expression opening at
+// start, without validating its contents.
+func posixBracketEnd(p string, start int) (int, bool) {
+	i := start + 1
+	if i < len(p) && p[i] == '^' {
+		i++
+	}
+	if i < len(p) && p[i] == ']' {
+		i++
+	}
+	for i < len(p) {
+		switch {
+		case p[i] == ']':
+			return i + 1, true
+		case p[i] == '[' && i+1 < len(p) && strings.IndexByte(":=.", p[i+1]) >= 0:
+			end := strings.Index(p[i+2:], string(p[i+1])+"]")
+			if end < 0 {
+				return 0, false
+			}
+			i += end + 4
+			continue
+		}
+		i++
+	}
+	return 0, false
+}
+
+// posixBracket translates a POSIX bracket expression. Backslash is an
+// ordinary member, except for GNU sed's character escapes.
+func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
+	i := start + 1
+	var class strings.Builder
+	class.WriteByte('[')
+	if i < len(p) && p[i] == '^' {
+		class.WriteByte('^')
+		i++
+	}
+	member := func(first bool) (rune, bool, error) {
+		if i >= len(p) {
+			return 0, false, errUnmatchedBracket
+		}
+		if p[i] == '[' && i+1 < len(p) && strings.IndexByte(":=.", p[i+1]) >= 0 {
+			kind := p[i+1]
+			end := strings.Index(p[i+2:], string(kind)+"]")
+			if end < 0 {
+				return 0, false, errUnmatchedBracket
+			}
+			name := p[i+2 : i+2+end]
+			i += end + 4
+			if kind == ':' {
+				if !posixClassNames[name] {
+					return 0, false, fmt.Errorf("invalid character class name %q", name)
+				}
+				class.WriteString("[:" + name + ":]")
+				return 0, false, nil
+			}
+			r, width := utf8.DecodeRuneInString(name)
+			if width == 0 || width != len(name) {
+				return 0, false, errors.New("invalid collation character")
+			}
+			return r, true, nil
+		}
+		if sedEscapes && p[i] == '\\' && i+1 < len(p) {
+			if r, next, ok := sedCharacterEscape(p, i+1); ok {
+				i = next
+				return r, true, nil
+			}
+		}
+		r, width := utf8.DecodeRuneInString(p[i:])
+		i += width
+		return r, true, nil
+	}
+	for first := true; ; first = false {
+		if i >= len(p) {
+			return "", 0, errUnmatchedBracket
+		}
+		if p[i] == ']' && !first {
+			class.WriteByte(']')
+			return class.String(), i + 1, nil
+		}
+		low, isChar, err := member(first)
+		if err != nil {
+			return "", 0, err
+		}
+		if !isChar {
+			continue
+		}
+		fmt.Fprintf(&class, `\x{%X}`, low)
+		if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
+			i++
+			if p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
+				return "", 0, errors.New("invalid range end")
+			}
+			high, _, err := member(false)
+			if err != nil {
+				return "", 0, err
+			}
+			if high < low {
+				return "", 0, errors.New("invalid range end")
+			}
+			fmt.Fprintf(&class, `-\x{%X}`, high)
+		}
+	}
+}

@@ -1,0 +1,152 @@
+package shell
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// Shell builtins change the state of the running script rather than the
+// workspace, so they reach the script through Call.shell.
+func builtinCommands() map[string]Command {
+	return map[string]Command{"exit": exitBuiltin, "set": setBuiltin, "export": exportBuiltin}
+}
+
+// exitBuiltin stops the script, or the pipeline element running it, with the
+// given status or, without an operand, the status of the previous command.
+func exitBuiltin(_ context.Context, c *Call) error {
+	status := c.status
+	switch len(c.Args) {
+	case 0:
+	case 1:
+		n, err := strconv.ParseInt(c.Args[0], 10, 64)
+		if err != nil {
+			if err := writeText(c.Stderr, fmt.Sprintf("exit: numeric argument required: %q\n", c.Args[0])); err != nil {
+				return err
+			}
+			return exitRequest{2}
+		}
+		status = int(uint8(n))
+	default:
+		if err := writeText(c.Stderr, "exit: too many arguments\n"); err != nil {
+			return err
+		}
+		return exitRequest{1}
+	}
+	return exitRequest{status}
+}
+
+var shellOptions = map[string]byte{"errexit": 'e', "nounset": 'u', "pipefail": 'p'}
+
+// setBuiltin supports the errexit, nounset and pipefail options. Any other use
+// of set stops the script, as an error in a special builtin does in sh, so no
+// later command runs without the options the script asked for.
+func setBuiltin(_ context.Context, c *Call) error {
+	if c.shell == nil {
+		return fmt.Errorf("set is only available in a shell script")
+	}
+	changes := make(map[byte]bool)
+	err := func() error {
+		if len(c.Args) == 0 {
+			return fmt.Errorf("listing variables is unsupported")
+		}
+		for i := 0; i < len(c.Args); i++ {
+			arg := c.Args[i]
+			if arg == "--" && i == len(c.Args)-1 {
+				continue // no positional parameters to clear
+			}
+			if len(arg) < 2 || arg[0] != '-' && arg[0] != '+' || arg == "--" {
+				return fmt.Errorf("setting positional parameters (%q) is unsupported", arg)
+			}
+			enable := arg[0] == '-'
+			for _, letter := range []byte(arg[1:]) {
+				switch letter {
+				case 'e', 'u':
+					changes[letter] = enable
+				case 'o':
+					if i+1 == len(c.Args) {
+						return fmt.Errorf("listing options with %co is unsupported", arg[0])
+					}
+					i++
+					option, ok := shellOptions[c.Args[i]]
+					if !ok {
+						return fmt.Errorf("option %q is unsupported", c.Args[i])
+					}
+					changes[option] = enable
+				default:
+					return fmt.Errorf("option %q is unsupported", string(arg[0])+string(letter))
+				}
+			}
+		}
+		return nil
+	}()
+	if err != nil {
+		message := fmt.Sprintf("set: %v (supported form: %s); stopping the script\n", err, commandForms["set"])
+		if err := writeText(c.Stderr, message); err != nil {
+			return err
+		}
+		return exitRequest{2}
+	}
+	for option, enable := range changes {
+		switch option {
+		case 'e':
+			c.shell.errexit = enable
+		case 'u':
+			c.shell.nounset = enable
+		case 'p':
+			c.shell.pipefail = enable
+		}
+	}
+	return nil
+}
+
+// exportBuiltin assigns variables. Every session variable is visible to the
+// commands the shell runs, so export NAME only checks the name.
+func exportBuiltin(ctx context.Context, c *Call) error {
+	args := c.Args
+	if len(args) > 0 && args[0] == "-p" {
+		args = args[1:]
+		if len(args) > 0 {
+			return usageErrorf("-p takes no operands")
+		}
+		var listing strings.Builder
+		env := c.FS.State.Env
+		for _, name := range slices.Sorted(maps.Keys(env)) {
+			fmt.Fprintf(&listing, "export %s='%s'\n", name, strings.ReplaceAll(env[name], "'", `'\''`))
+		}
+		return writeText(c.Stdout, listing.String())
+	}
+	if len(args) == 0 {
+		c.Args = []string{"-p"}
+		return exportBuiltin(ctx, c)
+	}
+	if args[0] == "--" {
+		args = args[1:]
+	} else if strings.HasPrefix(args[0], "-") {
+		return usageErrorf("unsupported option %q", args[0])
+	}
+	var invalid error
+	for _, arg := range args {
+		name, value, assigned := strings.Cut(arg, "=")
+		if !validName(name) {
+			invalid = fmt.Errorf("%q: not a valid identifier", name)
+			if err := writeText(c.Stderr, fmt.Sprintf("export: %v\n", invalid)); err != nil {
+				return err
+			}
+			continue
+		}
+		if assigned {
+			if c.FS.State.Env == nil {
+				c.FS.State.Env = make(map[string]string)
+			}
+			c.FS.State.Env[name] = value
+		}
+	}
+	if invalid != nil {
+		return Exit(1)
+	}
+	return nil
+}

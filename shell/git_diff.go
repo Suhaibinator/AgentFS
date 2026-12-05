@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"path"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -47,11 +48,11 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 	if len(args) > 1 || (len(args) == 1 && strings.HasPrefix(args[0], "-")) {
 		return gitArgumentError("show", args, "git show HEAD or git show HEAD:<file>")
 	}
-	ref := "HEAD"
+	spec := "HEAD"
 	if len(args) == 1 {
-		ref = args[0]
+		spec = args[0]
 	}
-	ref, file, hasFile := strings.Cut(ref, ":")
+	ref, file, hasFile := strings.Cut(spec, ":")
 	if ref == "" {
 		if !hasFile {
 			return fmt.Errorf("empty git show revision. Use git show HEAD")
@@ -61,10 +62,17 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 	if ref == "@" || strings.ContainsAny(ref, "~^") || strings.Contains(ref, "@{") || strings.Contains(ref, "..") {
 		return fmt.Errorf("unsupported git show revision %q. Use git log -n 5 to find a commit ID, then git show <commit>", ref)
 	}
+	// The checked-out branch names HEAD, including unpublished local commits.
+	if branch := r.mount.Branch; branch != "" && (ref == branch || ref == "heads/"+branch || ref == "refs/heads/"+branch) {
+		ref = "HEAD"
+	}
+	// A trailing slash requires the object to be a tree.
+	wantTree := false
 	if hasFile {
-		if strings.HasSuffix(file, "/") || strings.HasSuffix(file, "/.") {
+		if strings.HasSuffix(file, "/.") || strings.HasPrefix(file, "/") {
 			return fmt.Errorf("invalid Git object path %q. Use git show HEAD:<file>", file)
 		}
+		wantTree = strings.HasSuffix(file, "/")
 		if strings.HasPrefix(file, "./") || strings.HasPrefix(file, "../") {
 			absolute := r.call.FS.Abs(file)
 			if !gitWithin(absolute, r.root) {
@@ -72,7 +80,8 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 			}
 			file = r.relative(absolute)
 		}
-		if !fs.ValidPath(file) || file == "." || strings.ContainsRune(file, 0) {
+		file = strings.TrimSuffix(file, "/")
+		if file != "" && (!fs.ValidPath(file) || file == "." || strings.ContainsRune(file, 0)) {
 			return fmt.Errorf("invalid Git object path %q. Use git show HEAD:<file>", file)
 		}
 	}
@@ -80,7 +89,7 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 	pending := state.Pending[r.root]
 	localIndex := -1
 	for i, p := range slices.Backward(pending) {
-		if (ref == "HEAD" && i == len(pending)-1) || (ref != "" && strings.HasPrefix(p.ID, ref)) {
+		if (ref == "HEAD" && i == len(pending)-1) || (ref != "HEAD" && strings.HasPrefix(p.ID, ref)) {
 			if localIndex >= 0 {
 				return fmt.Errorf("ambiguous commit %q", ref)
 			}
@@ -90,17 +99,32 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 	if localIndex >= 0 {
 		commit := pending[localIndex]
 		if hasFile {
-			item, err := r.localFile(ctx, pending[:localIndex+1], path.Join(r.root, file))
+			target := path.Join(r.root, file)
+			if file != "" {
+				item, err := r.localFile(ctx, pending[:localIndex+1], target)
+				if err != nil {
+					return err
+				}
+				if item.found {
+					if wantTree {
+						return fmt.Errorf("path %q is not a tree in %s", file, ref)
+					}
+					_, err = r.call.Stdout.Write(item.data)
+					return err
+				}
+			}
+			entries, err := r.localTree(ctx, pending[:localIndex+1], target)
 			if err != nil {
 				return err
 			}
-			if !item.found {
-				return fs.ErrNotExist
+			if len(entries) == 0 && file != "" {
+				return fmt.Errorf("path %q does not exist in %s", file, ref)
 			}
-			_, err = r.call.Stdout.Write(item.data)
+			return r.printTreeObject(spec, entries)
+		}
+		if err := r.printCommit(commit.ID, commit.Message, false); err != nil {
 			return err
 		}
-		r.printCommit(commit.ID, commit.Message, false)
 		for _, p := range gitPaths(commit.Changes) {
 			old, err := r.localFile(ctx, pending[:localIndex], p)
 			if err != nil {
@@ -123,6 +147,36 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 		}
 	}
 	if hasFile {
+		isTree := file == ""
+		if !isTree {
+			parent := path.Dir(file)
+			if parent == "." {
+				parent = ""
+			}
+			entries, err := r.provider.ReadDir(ctx, r.mount.Repository, id, parent)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			for _, entry := range entries {
+				if entry.Name == path.Base(file) && entry.Mode.IsDir() {
+					isTree = true
+				}
+			}
+		}
+		if isTree {
+			entries, err := r.provider.ReadDir(ctx, r.mount.Repository, id, file)
+			if err != nil {
+				return err
+			}
+			tree := make(map[string]fs.FileMode, len(entries))
+			for _, entry := range entries {
+				tree[entry.Name] = entry.Mode
+			}
+			return r.printTreeObject(spec, tree)
+		}
+		if wantTree {
+			return fmt.Errorf("path %q is not a tree in %s", file, ref)
+		}
 		data, err := r.provider.ReadFile(ctx, r.mount.Repository, id, file)
 		if err != nil {
 			return err
@@ -138,12 +192,94 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 		return fmt.Errorf("commit %q not found", ref)
 	}
 	commit := commits[0]
-	r.printCommit(commit.ID, commit.Message, false)
+	if err := r.printCommit(commit.ID, commit.Message, false); err != nil {
+		return err
+	}
 	parent := ""
 	if len(commit.Parents) > 0 {
 		parent = commit.Parents[0]
 	}
 	return r.showTree(ctx, parent, id, "")
+}
+
+// printTreeObject lists a tree as git show does: the object name, a blank
+// line, then each entry in Git tree order with a slash after directories.
+// Names are printed as stored, without quoting.
+func (r gitRepo) printTreeObject(spec string, entries map[string]fs.FileMode) error {
+	names := make([]string, 0, len(entries))
+	for name, mode := range entries {
+		if mode.IsDir() {
+			name += "/"
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var text strings.Builder
+	fmt.Fprintf(&text, "tree %s\n\n", spec)
+	for _, name := range names {
+		directory := strings.HasSuffix(name, "/")
+		name = strings.TrimSuffix(name, "/")
+		text.WriteString(name)
+		if directory {
+			text.WriteByte('/')
+		}
+		text.WriteByte('\n')
+	}
+	_, err := io.WriteString(r.call.Stdout, text.String())
+	return err
+}
+
+// localTree lists a directory in the snapshot after the given unpublished
+// commits. Git has no empty directories, so a directory whose files were all
+// deleted disappears.
+func (r gitRepo) localTree(ctx context.Context, commits []vfs.LocalCommit, dir string) (map[string]fs.FileMode, error) {
+	out := make(map[string]fs.FileMode)
+	entries, err := r.provider.ReadDir(ctx, r.mount.Repository, r.mount.Commit, r.relative(dir))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	for _, entry := range entries {
+		out[entry.Name] = entry.Mode
+	}
+	prefix := strings.TrimSuffix(dir, "/") + "/"
+	check := make(map[string]bool)
+	for _, commit := range commits {
+		// Apply deletions before additions so a replacement in one commit wins.
+		for _, deletions := range []bool{true, false} {
+			for p, node := range commit.Changes {
+				rest, ok := strings.CutPrefix(p, prefix)
+				if !ok || rest == "" || (node.Kind == vfs.Delete) != deletions {
+					continue
+				}
+				first, _, nested := strings.Cut(rest, "/")
+				switch {
+				case deletions && nested:
+					check[first] = true
+				case deletions:
+					delete(out, first)
+				case nested:
+					if !out[first].IsDir() {
+						out[first] = fs.ModeDir | 0o755
+					}
+				default:
+					out[first] = node.Mode
+				}
+			}
+		}
+	}
+	for name := range check {
+		if !out[name].IsDir() {
+			continue
+		}
+		children, err := r.localTree(ctx, commits, path.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		if len(children) == 0 {
+			delete(out, name)
+		}
+	}
+	return out, nil
 }
 
 func (r gitRepo) localFile(ctx context.Context, commits []vfs.LocalCommit, p string) (gitFile, error) {
