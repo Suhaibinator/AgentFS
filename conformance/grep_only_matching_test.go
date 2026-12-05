@@ -33,6 +33,11 @@ func TestGrepOnlyMatching(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) { compareFiles(t, tc.script, files...) })
 	}
+	if runtime.GOOS == "linux" {
+		t.Run("binary invert preserves the diagnostic", func(t *testing.T) {
+			compareFiles(t, "grep -ov alpha mixed.bin", extraFile{name: "mixed.bin", data: "alpha\x00other\n"})
+		})
+	}
 	t.Run("invert is silent but selects lines", func(t *testing.T) {
 		script := "grep -ov alpha matches.txt; echo $?"
 		reference := script

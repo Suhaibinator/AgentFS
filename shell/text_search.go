@@ -415,9 +415,6 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					return err
 				}
 				if !flags['c'] {
-					if flags['o'] && flags['v'] {
-						return nil
-					}
 					return writeText(c.Stderr, fmt.Sprintf("grep: %s: binary file matches\n", name))
 				}
 			}

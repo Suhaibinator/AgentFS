@@ -25,7 +25,7 @@ func TestGrepOnlyMatchingPositions(t *testing.T) {
 		{"explicit word assertions", []string{"-oE", `\<ab\>`}, "ab,ab ab_x", "ab\nab\n", "", 0},
 		{"case ignores preserving bytes", []string{"-oFi", "é"}, "é É", "é\nÉ\n", "", 0},
 		{"binary", []string{"-o", "a"}, "ab\x00a\n", "", "grep: (standard input): binary file matches\n", 0},
-		{"binary invert", []string{"-ov", "a"}, "ab\x00b\n", "", "", 0},
+		{"binary invert", []string{"-ov", "a"}, "ab\x00b\n", "", "grep: (standard input): binary file matches\n", 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var out, diag bytes.Buffer
