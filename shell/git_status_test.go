@@ -98,7 +98,7 @@ func TestGitLogPrintsWholeHistory(t *testing.T) {
 	filesystem, provider, id := gitFixture(t)
 	for i := range gitLogPage*2 + 3 {
 		var err error
-		id, err = provider.Publish(ctx, "project", "main", id, []scm.Change{{Path: "file.txt", Data: []byte(fmt.Sprint(i))}}, fmt.Sprintf("remote %d", i))
+		id, err = provider.Publish(ctx, "project", "main", id, []scm.Change{{Path: "file.txt", Data: fmt.Append(nil, i)}}, fmt.Sprintf("remote %d", i))
 		if err != nil {
 			t.Fatal(err)
 		}

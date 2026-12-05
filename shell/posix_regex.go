@@ -356,7 +356,10 @@ func (t *posixTranslator) quantify(q string) error {
 		inner := t.out.String()[t.lastAtom:]
 		prefix := t.out.String()[:t.lastAtom]
 		t.out.Reset()
-		t.out.WriteString(prefix + "(?:" + inner + ")")
+		t.out.WriteString(prefix)
+		t.out.WriteString("(?:")
+		t.out.WriteString(inner)
+		t.out.WriteString(")")
 	}
 	t.out.WriteString(q)
 	t.quantified = true
@@ -711,7 +714,7 @@ func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
 		class.WriteByte('^')
 		i++
 	}
-	member := func(first bool) (rune, bool, error) {
+	member := func() (rune, bool, error) {
 		if i >= len(p) {
 			return 0, false, errUnmatchedBracket
 		}
@@ -727,7 +730,9 @@ func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
 				if !posixClassNames[name] {
 					return 0, false, fmt.Errorf("invalid character class name %q", name)
 				}
-				class.WriteString("[:" + name + ":]")
+				class.WriteString("[:")
+				class.WriteString(name)
+				class.WriteString(":]")
 				return 0, false, nil
 			}
 			r, width := utf8.DecodeRuneInString(name)
@@ -754,7 +759,7 @@ func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
 			class.WriteByte(']')
 			return class.String(), i + 1, nil
 		}
-		low, isChar, err := member(first)
+		low, isChar, err := member()
 		if err != nil {
 			return "", 0, err
 		}
@@ -767,7 +772,7 @@ func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
 			if p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
 				return "", 0, errors.New("invalid range end")
 			}
-			high, _, err := member(false)
+			high, _, err := member()
 			if err != nil {
 				return "", 0, err
 			}
