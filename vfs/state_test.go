@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -98,6 +99,32 @@ func TestStateValidation(t *testing.T) {
 		"commit scope": func(s *State) {
 			s.Pending["/code/repo"][0].Changes["/code/repository/file"] = Node{Kind: Delete}
 		},
+		"future version": func(s *State) { s.Version = StateVersion + 1 },
+		"detached label on a branch": func(s *State) {
+			mount := s.Mounts["/code/repo"]
+			mount.Branch, mount.DetachedAt = "main", "v1.0"
+			s.Mounts["/code/repo"] = mount
+		},
+		"control character in detached label": func(s *State) {
+			mount := s.Mounts["/code/repo"]
+			mount.Branch, mount.DetachedAt = "", "v1\n"
+			s.Mounts["/code/repo"] = mount
+		},
+		"space in detached label": func(s *State) {
+			mount := s.Mounts["/code/repo"]
+			mount.Branch, mount.DetachedAt = "", "v 1"
+			s.Mounts["/code/repo"] = mount
+		},
+		"invalid UTF-8 in detached label": func(s *State) {
+			mount := s.Mounts["/code/repo"]
+			mount.Branch, mount.DetachedAt = "", "v\xff"
+			s.Mounts["/code/repo"] = mount
+		},
+		"long detached label": func(s *State) {
+			mount := s.Mounts["/code/repo"]
+			mount.Branch, mount.DetachedAt = "", strings.Repeat("v", maxDetachedLabel+1)
+			s.Mounts["/code/repo"] = mount
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := fixtureState()
@@ -110,7 +137,7 @@ func TestStateValidation(t *testing.T) {
 }
 
 func TestLegacyStateWritesCurrentSnapshot(t *testing.T) {
-	for _, version := range []int{1, 2} {
+	for _, version := range []int{1, 2, 3} {
 		t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
 			legacy := fixtureState()
 			legacy.Version = version
@@ -138,6 +165,64 @@ func TestLegacyStateWritesCurrentSnapshot(t *testing.T) {
 				t.Fatalf("legacy state changed during migration: %+v", restored)
 			}
 		})
+	}
+}
+
+func TestVersion3SnapshotLoadsAndSavesCurrentVersion(t *testing.T) {
+	data := []byte(`{"version":3,"cwd":"/repo","mounts":{"/repo":{"provider":"memory","repository":"r","commit":"c","branch":"main"}},"modified":{"/repo/a":1},"modification_clock":1}`)
+	var restored State
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	restored.InitMaps()
+	if err := restored.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := json.Marshal(restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current State
+	if err := json.Unmarshal(saved, &current); err != nil {
+		t.Fatal(err)
+	}
+	if current.Version != 4 || current.Mounts["/repo"].Branch != "main" || current.Modified["/repo/a"] != 1 {
+		t.Fatalf("version 3 snapshot saved as %s", saved)
+	}
+}
+
+func TestDetachedLabelRoundTrips(t *testing.T) {
+	s := fixtureState()
+	mount := s.Mounts["/code/repo"]
+	mount.Branch, mount.DetachedAt = "", "refs/heads/main"
+	s.Mounts["/code/repo"] = mount
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"detached_at":"refs/heads/main"`) {
+		t.Fatalf("snapshot omits the detached label: %s", data)
+	}
+	var restored State
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.Mounts["/code/repo"]; got != mount {
+		t.Fatalf("restored mount = %+v, want %+v", got, mount)
+	}
+	if got := restored.Clone().Mounts["/code/repo"].DetachedAt; got != "refs/heads/main" {
+		t.Fatalf("cloned label = %q", got)
+	}
+	attached := fixtureState()
+	data, err = json.Marshal(attached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "detached_at") {
+		t.Fatalf("attached mount wrote a detached label: %s", data)
 	}
 }
 
