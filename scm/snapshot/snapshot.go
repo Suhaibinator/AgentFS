@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"path"
@@ -24,30 +26,65 @@ import (
 // empty for a rootless archive. StripTopLevel infers a single enclosing
 // directory and requires an empty Prefix. The wrapper closes Body.
 //
-// An honest archive can differ from the commit's tree in two ways. It holds
-// a submodule (a gitlink entry, mode 160000) as an empty directory, and it
-// leaves out paths with the export-ignore attribute. Where the archive alone
-// does not hash to TreeID, the wrapper calls ReadTree for the Git tree object
-// of each directory that differs, and checks that every answer hashes to the
-// ID it asked for, so TreeID stays the only trusted input. It then lists a
-// submodule as the adapters do, as an entry of mode fs.ModeIrregular, and
-// reads the paths the archive left out from the wrapped provider. Any other
-// difference rejects the archive, as every difference does without ReadTree.
+// An honest archive can differ from the commit's tree in three ways. It
+// holds a submodule (a gitlink entry, mode 160000) as an empty directory, it
+// leaves out paths with the export-ignore attribute, and it rewrites files
+// with the export-subst, ident or eol attributes. Where the archive alone
+// does not hash to TreeID, the wrapper reads the commit's tree objects and
+// checks that each hashes to the ID it is known by, so TreeID stays the only
+// trusted input. It then lists a submodule as the adapters do, as an entry
+// of mode fs.ModeIrregular, and serves an archived file only if its bytes
+// hash to its blob ID in the tree. Any other difference rejects the archive,
+// as every difference does without a tree reader.
+//
+// ReadTreeRecursive returns every entry below the tree id in one call, with
+// Name holding the slash-separated path from that tree. It may return only
+// part of a large tree, as GitHub does. ReadTree returns the entries of the
+// one tree object id. The wrapper calls it for the directories that differ
+// and that ReadTreeRecursive did not cover, at most 32 times per archive.
+// Set both where the provider has both: an archive that lacks a file in each
+// of a hundred directories then costs one request to verify instead of a
+// hundred, and one over the limit is still verified.
+//
+// ReadBlob returns the content of the blob id. The wrapper reads the files
+// that the archive left out or rewrote with it, serves only content that
+// hashes to id, and keeps that content with the cached archive. It calls
+// ReadBlob after Authorize, for as long as it caches the archive. Without
+// ReadBlob these files are read by path from the wrapped provider.
 type Archive struct {
-	Body          io.ReadCloser
-	TreeID        string
-	Prefix        string
-	StripTopLevel bool
-	ReadTree      func(ctx context.Context, id string) ([]TreeEntry, error)
+	Body              io.ReadCloser
+	TreeID            string
+	Prefix            string
+	StripTopLevel     bool
+	ReadTree          func(ctx context.Context, id string) ([]TreeEntry, error)
+	ReadTreeRecursive func(ctx context.Context, id string) ([]TreeEntry, error)
+	ReadBlob          func(ctx context.Context, id string) ([]byte, error)
 }
 
-// TreeEntry is an entry of a Git tree object: one path component, Git's
-// octal mode (100644, 100755, 120000, 40000 for a tree or 160000 for a
-// submodule) and the hexadecimal ID of the blob, tree or submodule commit.
+// TreeEntry is an entry of a Git tree object: a name, Git's octal mode
+// (100644, 100755, 120000, 40000 for a tree or 160000 for a submodule) and
+// the hexadecimal ID of the blob, tree or submodule commit. Name is one path
+// component from ReadTree and a path from ReadTreeRecursive.
 type TreeEntry struct {
 	Name string
 	Mode string
 	ID   string
+}
+
+// Differences describes how a verified archive differs from its commit's
+// tree.
+type Differences struct {
+	// OnDemand counts the files and directories that the commit's tree has
+	// and the archive does not serve. Each is read from the provider when a
+	// command first needs it: one request for a file with Archive.ReadBlob,
+	// and several without.
+	OnDemand int
+	// Rewritten lists the files among them whose archived bytes are not the
+	// commit's blob, as the export-subst, ident and eol attributes cause.
+	Rewritten []string
+	// TreeRequests counts the ReadTreeRecursive and ReadTree calls that
+	// verification made.
+	TreeRequests int
 }
 
 // Config controls archive loading. FetchArchive must access only the configured
@@ -59,16 +96,24 @@ type TreeEntry struct {
 // Nonpositive limits use defaults of 64 MiB cache, 32 MiB compressed and 64 MiB
 // decompressed per archive, 32,768 entries, and 16 MiB per regular file.
 //
-// Rejected, if set, is called each time an archive could not be used, with
-// the reason: FetchArchive failed, or the archive was malformed, over a
+// Rejected, if set, is called each time a search could not use an archive,
+// with the reason: FetchArchive failed, or the archive was malformed, over a
 // limit, or did not match the commit's tree. Reads then use the wrapped
 // provider, which can cost one request per file, so a host should log or
-// count these calls. It is not called for a cancelled search. It runs on the
-// searching goroutine and must not call the wrapper.
+// count these calls. An archive that is over a limit or does not match its
+// tree stays so for a pinned commit. The wrapper remembers the latest 1024
+// such commits and does not fetch their archives again: a later search of
+// one calls Rejected with the same reason. Rejected is not called for a
+// cancelled search. It runs on the searching goroutine and must not call
+// the wrapper.
+//
+// Accepted, if set, is called under the same rules, once for each archive
+// that was verified and cached although it differs from the commit's tree.
 type Config struct {
 	FetchArchive         func(ctx context.Context, repo, commit string) (Archive, error)
 	Authorize            func(ctx context.Context, repo string) error
 	Rejected             func(repo, commit string, reason error)
+	Accepted             func(repo, commit string, differences Differences)
 	MaxCacheBytes        int64
 	MaxCompressedBytes   int64
 	MaxUncompressedBytes int64
@@ -85,10 +130,19 @@ type tree struct {
 	size  int64
 	dirs  map[string][]scm.Entry
 	files map[string][]byte
-	// absent holds the files and directories that the commit's tree has
-	// and the archive left out. They and the paths below them are read
-	// from the wrapped provider.
-	absent map[string]struct{}
+	// blobs holds the blob IDs of the files that the commit's tree has and
+	// the archive does not serve, because it left them out or rewrote them.
+	// They are read with readBlob and checked against their ID.
+	blobs map[string][]byte
+	// absent holds the files and directories that the commit's tree has,
+	// the archive left out and blobs does not cover. They and the paths
+	// below them are read from the wrapped provider.
+	absent   map[string]struct{}
+	readBlob func(ctx context.Context, id string) ([]byte, error)
+	newHash  func() hash.Hash
+	// fetched holds the blobs read so far. The provider's mu guards it, and
+	// size includes it.
+	fetched map[string][]byte
 }
 
 // leftOut reports whether name is, or is below, a path the archive left out.
@@ -102,15 +156,42 @@ func (t *tree) leftOut(name string) bool {
 	return false
 }
 
+// maxRejections bounds the commits whose rejection a wrapper remembers.
+const maxRejections = 1024
+
+type rejected struct {
+	key    key
+	reason error
+}
+
+// flight is one load of a commit's archive, which other searches of that
+// commit wait for. Its fields are set before done is closed.
+type flight struct {
+	done    chan struct{}
+	reason  error // why the archive cannot be used, if it cannot
+	aborted bool  // the load stopped early, so a waiter starts its own
+}
+
 type provider struct {
 	scm.Provider
 	config Config
-	load   chan struct{}
+	// load bounds the archives being downloaded and parsed to one.
+	// Verifying an archive against tree objects from the network happens
+	// outside it.
+	load chan struct{}
+	// freed tells the holder of load that reserved shrank.
+	freed chan struct{}
 
-	mu    sync.Mutex
-	used  int64
-	lru   list.List
-	items map[key]*list.Element
+	mu sync.Mutex
+	// used is the size of the cached archives plus reserved, which is the
+	// size of the parsed archives that are being verified outside load.
+	// used never exceeds MaxCacheBytes.
+	used, reserved int64
+	lru            list.List
+	items          map[key]*list.Element
+	flights        map[key]*flight
+	rejections     list.List
+	rejected       map[key]*list.Element
 }
 
 // New wraps a provider for lazy archive loading by recursive searches. Both
@@ -139,7 +220,10 @@ func New(base scm.Provider, config Config) scm.Provider {
 		Provider: base,
 		config:   config,
 		load:     make(chan struct{}, 1),
+		freed:    make(chan struct{}, 1),
 		items:    make(map[key]*list.Element),
+		flights:  make(map[key]*flight),
+		rejected: make(map[key]*list.Element),
 	}
 }
 
@@ -177,46 +261,161 @@ func (p *provider) PrepareSearch(ctx context.Context, repo, commit string) error
 		return err
 	}
 	k := key{repo: repo, commit: commit}
-	if p.get(k) != nil {
+	for {
+		p.mu.Lock()
+		if elem := p.items[k]; elem != nil {
+			p.lru.MoveToFront(elem)
+			p.mu.Unlock()
+			return nil
+		}
+		if elem := p.rejected[k]; elem != nil {
+			p.rejections.MoveToFront(elem)
+			reason := elem.Value.(rejected).reason
+			p.mu.Unlock()
+			p.reject(k, reason)
+			return nil
+		}
+		// One search loads a commit's archive and the others wait for it.
+		f := p.flights[k]
+		if f == nil {
+			f = &flight{done: make(chan struct{}), aborted: true}
+			p.flights[k] = f
+			p.mu.Unlock()
+			return p.fly(ctx, k, f)
+		}
+		p.mu.Unlock()
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := p.check(ctx, repo); err != nil {
+			return err
+		}
+		if f.aborted {
+			continue
+		}
+		if f.reason != nil {
+			p.reject(k, f.reason)
+		}
 		return nil
 	}
-	// Bound concurrent parsing and share a successful fetch among waiters.
-	select {
-	case p.load <- struct{}{}:
-		defer func() { <-p.load }()
-	case <-ctx.Done():
-		return ctx.Err()
+}
+
+func (p *provider) reject(k key, reason error) {
+	if p.config.Rejected != nil {
+		p.config.Rejected(k.repo, k.commit, reason)
 	}
-	if err := p.check(ctx, repo); err != nil {
+}
+
+// fly loads the archive of k as f and wakes the searches that wait for it.
+func (p *provider) fly(ctx context.Context, k key, f *flight) error {
+	defer func() {
+		p.mu.Lock()
+		delete(p.flights, k)
+		p.mu.Unlock()
+		close(f.done)
+	}()
+	reason, err := p.loadArchive(ctx, k)
+	if err != nil {
 		return err
 	}
-	if p.get(k) != nil {
-		return nil
+	f.reason, f.aborted = reason, false
+	if reason != nil {
+		p.reject(k, reason)
 	}
-	archive, err := p.config.FetchArchive(ctx, repo, commit)
-	if archive.Body != nil {
-		defer archive.Body.Close()
+	return nil
+}
+
+// loadArchive fetches, verifies and caches the archive of k. It returns why
+// the archive cannot be used as reason, and a cancelled or unauthorized
+// search as err.
+//
+// One archive at a time is downloaded and parsed, under p.load. A parsed
+// archive that does not hash to the commit's tree is then verified against
+// tree objects from the network. That can take seconds, so it happens
+// outside p.load, where it does not hold up searches of other repositories,
+// with the archive's size reserved in the cache.
+func (p *provider) loadArchive(ctx context.Context, k key) (reason, err error) {
+	select {
+	case p.load <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	var verified *tree
+	loading := true
+	unlock := func() {
+		if loading {
+			loading = false
+			<-p.load
+		}
+	}
+	defer unlock()
+	if err := p.check(ctx, k.repo); err != nil {
+		return nil, err
+	}
+	archive, err := p.config.FetchArchive(ctx, k.repo, k.commit)
+	var v *verifier
 	switch {
 	case err != nil:
 		err = fmt.Errorf("fetching the archive: %w", err)
 	case archive.Body == nil:
 		err = errors.New("the provider returned no archive")
 	default:
-		verified, err = parse(ctx, k, archive, p.config)
+		v, err = parse(ctx, k, archive, p.config)
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if archive.Body != nil {
+		archive.Body.Close()
 	}
-	if err != nil {
-		if p.config.Rejected != nil {
-			p.config.Rejected(repo, commit, err)
+	var reserved int64
+	if err == nil {
+		// The holder of p.load waits while the archives that are being
+		// verified leave no room for this one.
+		for !p.reserve(v.size) {
+			select {
+			case <-p.freed:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
-		return nil
+		reserved = v.size
+		if !v.matches() {
+			unlock()
+			err = v.reconcile()
+		}
 	}
-	p.put(verified)
-	return nil
+	switch {
+	case ctx.Err() != nil:
+		p.release(reserved)
+		return nil, ctx.Err()
+	case err != nil:
+		p.release(reserved)
+		if errors.As(err, new(*rejection)) {
+			p.remember(k, err)
+		}
+		return err, nil
+	case !p.put(v.tree, reserved):
+		// Verification added the tree's paths to the archive, and other
+		// archives took the room for them meanwhile.
+		return errors.New("the archive cache is full of archives that are being verified"), nil
+	}
+	if differences := v.differences(); differences != nil && p.config.Accepted != nil {
+		p.config.Accepted(k.repo, k.commit, *differences)
+	}
+	return nil, nil
+}
+
+// remember keeps a rejection that holds for every download of the archive.
+func (p *provider) remember(k key, reason error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rejected[k] != nil {
+		return
+	}
+	for p.rejections.Len() >= maxRejections {
+		delete(p.rejected, p.rejections.Remove(p.rejections.Back()).(rejected).key)
+	}
+	k = key{repo: strings.Clone(k.repo), commit: strings.Clone(k.commit)}
+	p.rejected[k] = p.rejections.PushFront(rejected{key: k, reason: reason})
 }
 
 func (p *provider) ReadDir(ctx context.Context, repo, commit, name string) ([]scm.Entry, error) {
@@ -248,11 +447,57 @@ func (p *provider) ReadFile(ctx context.Context, repo, commit, name string) ([]b
 		if data, ok := archived.files[name]; ok {
 			return bytes.Clone(data), nil
 		}
+		if id, ok := archived.blobs[name]; ok {
+			return p.blob(ctx, archived, name, id)
+		}
 		if !archived.leftOut(name) {
 			return nil, fs.ErrNotExist
 		}
 	}
 	return p.Provider.ReadFile(ctx, repo, commit, name)
+}
+
+// blob reads a file that the archive does not serve by its blob ID in the
+// commit's tree, and returns only content that hashes to that ID.
+func (p *provider) blob(ctx context.Context, t *tree, name string, id []byte) ([]byte, error) {
+	p.mu.Lock()
+	data, ok := t.fetched[name]
+	p.mu.Unlock()
+	if ok {
+		return bytes.Clone(data), nil
+	}
+	data, err := t.readBlob(ctx, hex.EncodeToString(id))
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading blob %x of %q: %w", id, name, err)
+	}
+	if !bytes.Equal(objectID(t.newHash, "blob", data), id) {
+		return nil, fmt.Errorf("the provider's content for blob %x of %q does not hash to it", id, name)
+	}
+	p.keep(t, name, bytes.Clone(data))
+	return data, nil
+}
+
+// keep adds a verified blob to a cached archive, if there is room for it.
+func (p *provider) keep(t *tree, name string, data []byte) {
+	size := int64(len(data))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	elem := p.items[t.key]
+	if elem == nil || elem.Value.(*tree) != t {
+		return
+	}
+	if _, kept := t.fetched[name]; kept || size > p.config.MaxEntryBytes || size > p.config.MaxCacheBytes-p.reserved-t.size {
+		return
+	}
+	// The archive is now the most recently used, so this evicts others.
+	p.lru.MoveToFront(elem)
+	p.evict(size)
+	t.fetched[name] = data
+	t.size += size
+	p.used += size
 }
 
 func (p *provider) get(k key) *tree {
@@ -266,16 +511,64 @@ func (p *provider) get(k key) *tree {
 	return elem.Value.(*tree)
 }
 
-func (p *provider) put(t *tree) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for t.size > p.config.MaxCacheBytes-p.used {
+// evict drops the least recently used archives until size more bytes fit.
+// The caller holds mu and has checked that size fits beside the
+// reservations and the archives it wants to keep.
+func (p *provider) evict(size int64) {
+	for size > p.config.MaxCacheBytes-p.used {
 		old := p.lru.Remove(p.lru.Back()).(*tree)
 		delete(p.items, old.key)
 		p.used -= old.size
 	}
+}
+
+// reserve sets size bytes of the cache aside for a parsed archive, unless
+// the other reservations leave no room for it.
+func (p *provider) reserve(size int64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if size > p.config.MaxCacheBytes-p.reserved {
+		return false
+	}
+	p.evict(size)
+	p.used += size
+	p.reserved += size
+	return true
+}
+
+// release returns a reservation.
+func (p *provider) release(size int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.used -= size
+	p.reserved -= size
+	p.wake()
+}
+
+// wake tells the holder of load, if it waits for room, to look again.
+func (p *provider) wake() {
+	select {
+	case p.freed <- struct{}{}:
+	default:
+	}
+}
+
+// put caches a verified archive in place of its reservation. It reports
+// false, with the reservation released, if the archive outgrew the
+// reservation and the other reservations leave no room for it.
+func (p *provider) put(t *tree, reserved int64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.used -= reserved
+	p.reserved -= reserved
+	p.wake()
+	if t.size > p.config.MaxCacheBytes-p.reserved {
+		return false
+	}
+	p.evict(t.size)
 	p.items[t.key] = p.lru.PushFront(t)
 	p.used += t.size
+	return true
 }
 
 func validPath(name string) bool {

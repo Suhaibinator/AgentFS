@@ -275,8 +275,6 @@ func TestArchiveVerificationStaysStrict(t *testing.T) {
 		{"added file", submoduleArchive(t, archiveEntry{"export/added", "x\n", tar.TypeReg, 0o664}), honest, `the archive has "added", which the commit's tree does not`},
 		{"files in a submodule", submoduleArchive(t, archiveEntry{"export/mod/file", "x\n", tar.TypeReg, 0o664}), honest, `content at "mod", which is a submodule`},
 		{"file for a submodule", archiveBytes(t, archiveEntry{"export/mod", "x\n", tar.TypeReg, 0o664}, archivedModA, archivedModB, archivedVendor, archivedVendorLib, archivedReadme), honest, `content at "mod", which is a submodule`},
-		{"changed blob", archiveBytes(t, archivedMod, archiveEntry{"export/mod-a", "A\n", tar.TypeReg, 0o664}, archivedModB, archivedVendor, archivedVendorLib, archivedReadme), honest, `"mod-a" differs from blob 78981922613b2afb6025042ff6bd878ac1994e85`},
-		{"changed blob below", archiveBytes(t, archivedMod, archivedModA, archivedModB, archivedVendorLib, archiveEntry{"export/vendor/readme", "other\n", tar.TypeReg, 0o664}), honest, `"vendor/readme" differs from blob`},
 		{"changed mode", archiveBytes(t, archivedMod, archiveEntry{"export/mod-a", "a\n", tar.TypeReg, 0o775}, archivedModB, archivedVendor, archivedVendorLib, archivedReadme), honest, `"mod-a" has another type or mode`},
 		{"symbolic link for a file", archiveBytes(t, archivedMod, archiveEntry{"export/mod-a", "a\n", tar.TypeSymlink, 0o777}, archivedModB, archivedVendor, archivedVendorLib, archivedReadme), honest, `"mod-a" has another type or mode`},
 		{"file for a directory", archiveBytes(t, archivedMod, archivedModA, archivedModB, archiveEntry{"export/vendor", "x\n", tar.TypeReg, 0o664}), honest, `"vendor" has another type or mode`},
@@ -310,8 +308,8 @@ func TestArchiveVerificationStaysStrict(t *testing.T) {
 	}
 }
 
-// The limits on entries and on tree lookups hold for what the tree adds to
-// the archive.
+// The limits on entries and on the cache hold for what the tree adds to the
+// archive.
 func TestArchiveReconciliationIsBounded(t *testing.T) {
 	ctx := context.Background()
 	base, pin := submoduleBase(t)
@@ -321,7 +319,7 @@ func TestArchiveReconciliationIsBounded(t *testing.T) {
 		reason string
 	}{
 		// The archive has one entry, and the root tree three more.
-		{"entries", snapshot.Config{MaxEntries: 3}, "more than 3 entries"},
+		{"entries", snapshot.Config{MaxEntries: 3}, "the commit's tree has more than 3 entries"},
 		{"cache", snapshot.Config{MaxCacheBytes: 1400}, "exceeds the cache of 1400 bytes"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

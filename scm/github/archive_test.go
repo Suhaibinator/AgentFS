@@ -1,15 +1,23 @@
 package github
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -172,5 +180,137 @@ func TestGitHubArchiveRedirects(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A tree entry of every mode lists and reads the same from the archive
+// snapshot as from the adapter alone. That includes mode 100664, which old
+// repositories hold and which the adapter lists as neither a directory nor
+// a regular file, as it lists a submodule.
+func TestArchiveSnapshotListsModesAsTheAdapterDoes(t *testing.T) {
+	objectID := func(kind string, data []byte) string {
+		sum := sha1.Sum(append(fmt.Appendf(nil, "%s %d\x00", kind, len(data)), data...))
+		return hex.EncodeToString(sum[:])
+	}
+	// treeObject takes entries in Git's order.
+	treeObject := func(entries []treeEntry) string {
+		var data []byte
+		for _, entry := range entries {
+			id, _ := hex.DecodeString(entry.SHA)
+			data = append(fmt.Appendf(data, "%s %s\x00", strings.TrimPrefix(entry.Mode, "0"), entry.Path), id...)
+		}
+		return objectID("tree", data)
+	}
+	blob := objectID("blob", []byte("content\n"))
+	target := objectID("blob", []byte("file"))
+	trees := map[string][]treeEntry{}
+	dir := []treeEntry{{Path: "f", Mode: "100644", Type: "blob", SHA: blob}}
+	trees[treeObject(dir)] = dir
+	root := []treeEntry{
+		{Path: "dir", Mode: "040000", Type: "tree", SHA: treeObject(dir)},
+		{Path: "exec", Mode: "100755", Type: "blob", SHA: blob},
+		{Path: "file", Mode: "100644", Type: "blob", SHA: blob},
+		{Path: "legacy", Mode: "100664", Type: "blob", SHA: blob},
+		{Path: "link", Mode: "120000", Type: "blob", SHA: target},
+		{Path: "mod", Mode: "160000", Type: "commit", SHA: strings.Repeat("7", 40)},
+	}
+	rootID := treeObject(root)
+	trees[rootID] = root
+
+	var tarball bytes.Buffer
+	zipped := gzip.NewWriter(&tarball)
+	archive := tar.NewWriter(zipped)
+	for _, entry := range []tar.Header{
+		{Name: "owner-repo-1234567/dir/f", Typeflag: tar.TypeReg, Mode: 0o664},
+		{Name: "owner-repo-1234567/exec", Typeflag: tar.TypeReg, Mode: 0o775},
+		{Name: "owner-repo-1234567/file", Typeflag: tar.TypeReg, Mode: 0o664},
+		{Name: "owner-repo-1234567/legacy", Typeflag: tar.TypeReg, Mode: 0o664},
+		{Name: "owner-repo-1234567/link", Typeflag: tar.TypeSymlink, Mode: 0o777, Linkname: "file"},
+		{Name: "owner-repo-1234567/mod/", Typeflag: tar.TypeDir, Mode: 0o775},
+	} {
+		if entry.Typeflag == tar.TypeReg {
+			entry.Size = int64(len("content\n"))
+		}
+		if err := archive.WriteHeader(&entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.Typeflag == tar.TypeReg {
+			io.WriteString(archive, "content\n")
+		}
+	}
+	if err := errors.Join(archive.Close(), zipped.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	commit := strings.Repeat("1", 40)
+	p := fakeProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		const api = "/api/v3/repos/owner/repo/"
+		kind, id, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, api+"git/"), "/")
+		switch {
+		case r.URL.Path == api+"git/commits/"+commit:
+			fmt.Fprintf(w, `{"sha":%q,"tree":{"sha":%q}}`, commit, rootID)
+		case r.URL.Path == api+"tarball/"+commit:
+			w.Header().Set("Location", "/archive")
+			w.WriteHeader(http.StatusFound)
+		case kind == "trees" && trees[id] != nil && r.URL.Query().Get("recursive") == "":
+			json.NewEncoder(w).Encode(map[string]any{"sha": id, "tree": trees[id]})
+		case kind == "trees" && id == rootID:
+			// The whole tree by path: the root's entries and dir/f.
+			listing := append(slices.Clone(root), treeEntry{Path: "dir/f", Mode: "100644", Type: "blob", SHA: blob})
+			json.NewEncoder(w).Encode(map[string]any{"sha": id, "tree": listing})
+		case kind == "blobs" && id == blob:
+			fmt.Fprint(w, `{"content":"Y29udGVudAo=","encoding":"base64"}`)
+		case kind == "blobs" && id == target:
+			fmt.Fprint(w, `{"content":"ZmlsZQ==","encoding":"base64"}`)
+		default:
+			t.Errorf("unexpected API path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	err := p.WithArchiveDownloads(ArchiveConfig{DownloadClient: &http.Client{Transport: localTransport(func(*http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		w.Write(tarball.Bytes())
+		return w.Result(), nil
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var differences []snapshot.Differences
+	wrapped := snapshot.New(p, snapshot.Config{
+		Authorize:    func(context.Context, string) error { return nil },
+		FetchArchive: p.FetchArchive,
+		Rejected:     func(_, _ string, err error) { t.Errorf("archive rejected: %v", err) },
+		Accepted:     func(_, _ string, d snapshot.Differences) { differences = append(differences, d) },
+	})
+	if err := wrapped.(scm.SearchPreparer).PrepareSearch(ctx, "owner/repo", commit); err != nil {
+		t.Fatal(err)
+	}
+	// The archive serves every file: nothing is read on demand.
+	if len(differences) != 1 || differences[0].OnDemand != 0 {
+		t.Fatalf("differences = %+v", differences)
+	}
+	for _, dir := range []string{"", "dir"} {
+		direct, err := p.ReadDir(ctx, "owner/repo", commit, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archived, err := wrapped.ReadDir(ctx, "owner/repo", commit, dir)
+		if err != nil || !slices.Equal(archived, direct) {
+			t.Fatalf("ReadDir(%q) from the archive = %v, %v, from the adapter %v", dir, archived, err, direct)
+		}
+		if i := slices.IndexFunc(direct, func(e scm.Entry) bool { return e.Name == "legacy" }); dir == "" && direct[i].Mode != fs.ModeIrregular {
+			t.Fatalf("mode 100664 lists as %v", direct[i].Mode)
+		}
+	}
+	for _, name := range []string{"dir/f", "exec", "file", "legacy", "link"} {
+		direct, err := p.ReadFile(ctx, "owner/repo", commit, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archived, err := wrapped.ReadFile(ctx, "owner/repo", commit, name)
+		if err != nil || !bytes.Equal(archived, direct) {
+			t.Fatalf("ReadFile(%s) from the archive = %q, %v, from the adapter %q", name, archived, err, direct)
+		}
 	}
 }
