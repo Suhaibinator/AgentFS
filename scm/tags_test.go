@@ -125,12 +125,15 @@ func TestListTagsRequiresTagLister(t *testing.T) {
 }
 
 func TestValidTagName(t *testing.T) {
-	for _, name := range []string{"v1.0", "release/2024", "V0.9", "v2.0-rc1", "a@b", "café", "x.lockx"} {
+	// Git accepts "@" as a tag name; "refs/tags/@" is unambiguous.
+	for _, name := range []string{"v1.0", "release/2024", "V0.9", "v2.0-rc1", "a@b", "café", "x.lockx", "@", "origin/t", strings.Repeat("x", 1024)} {
 		if !ValidTagName(name) {
 			t.Errorf("ValidTagName(%q) = false", name)
 		}
 	}
-	for _, name := range []string{"", "@", "-v1", "/v1", "v1/", "v1.", "a..b", "a@{b", "a//b", ".hidden", "a/.b", "x.lock", "a/x.lock/b",
+	// C1 controls, invalid UTF-8 and names longer than a detached HEAD label
+	// are valid in git but cannot be shown or recorded safely.
+	for _, name := range []string{"", "-v1", "v\u0085x", "v\u009b31m", "v\xff", strings.Repeat("x", 1025), "/v1", "v1/", "v1.", "a..b", "a@{b", "a//b", ".hidden", "a/.b", "x.lock", "a/x.lock/b",
 		"a b", "a~b", "a^b", "a:b", "a?b", "a*b", "a[b", `a\b`, "a\tb", "a\x7fb", "a\nb"} {
 		if ValidTagName(name) {
 			t.Errorf("ValidTagName(%q) = true", name)

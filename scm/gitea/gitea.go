@@ -304,13 +304,15 @@ func (p *Provider) Branches(ctx context.Context, repo string) ([]string, error) 
 	}
 }
 
-// Tags lists the repository's tags with the commits they point to, sorted by name.
+// Tags lists the repository's tags with the commits they point to, sorted by
+// name. It skips tags whose names fail scm.ValidTagName.
 func (p *Provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
 	endpoint, err := repoPath(repo, "tags")
 	if err != nil {
 		return nil, err
 	}
 	var tags []scm.Tag
+	listed := 0
 	for page := 1; ; page++ {
 		var response []struct {
 			Name   string `json:"name"`
@@ -323,13 +325,17 @@ func (p *Provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
 		if err != nil {
 			return nil, err
 		}
+		listed += len(response)
 		for _, tag := range response {
-			if !scm.ValidTagName(tag.Name) || (tag.Commit.SHA != "" && !validComponent(tag.Commit.SHA)) {
-				return nil, fmt.Errorf("Gitea returned an invalid tag %q", tag.Name)
+			if tag.Commit.SHA != "" && !validComponent(tag.Commit.SHA) {
+				return nil, fmt.Errorf("Gitea returned an invalid commit for tag %q", tag.Name)
+			}
+			if !scm.ValidTagName(tag.Name) {
+				continue
 			}
 			tags = append(tags, scm.Tag{Name: tag.Name, Commit: tag.Commit.SHA})
 		}
-		if !hasNext(headers, len(tags), len(response), pageSize) {
+		if !hasNext(headers, listed, len(response), pageSize) {
 			sort.Slice(tags, func(i, j int) bool { return tags[i].Name < tags[j].Name })
 			return tags, nil
 		}

@@ -106,9 +106,10 @@ func parseGitSwitch(command string, args []string) (gitSwitchRequest, error) {
 
 // gitTarget is a resolved checkout target.
 type gitTarget struct {
-	kind   string // head, branch, qualified (refs/heads/B), tag or commit
-	commit string
-	name   string // the branch or tag name
+	kind      string // head, branch, qualified (refs/heads/B), tag or commit
+	commit    string
+	name      string // the branch or tag name
+	ambiguous bool   // a branch that shares its name with a tag
 }
 
 func gitHex(s string) bool {
@@ -122,7 +123,8 @@ func gitRevisionSyntax(ref string) bool {
 
 // resolveTarget finds what ref names, in git's order of preference: HEAD, a
 // full commit ID, a branch, a qualified branch, a tag, then an abbreviated
-// commit ID. found is false when nothing matches.
+// commit ID. A branch that is also a tag is marked ambiguous. found is false
+// when nothing matches.
 func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref string) (target gitTarget, found bool, err error) {
 	if ref == "HEAD" {
 		return gitTarget{kind: "head", commit: r.mount.Commit, name: r.mount.Branch}, true, nil
@@ -151,7 +153,8 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 	var branches []string
 	listed := false
 	branchCommit := func(name string) (string, bool, error) {
-		if name == r.mount.Branch {
+		// A detached mount has no branch, and an empty name is never one.
+		if name != "" && name == r.mount.Branch {
 			return r.mount.Commit, true, nil
 		}
 		if !listed {
@@ -168,8 +171,23 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 		id, err := r.provider.Resolve(ctx, repo, "refs/heads/"+name)
 		return id, err == nil, err
 	}
+	tagCommit := func(tag string) (string, bool, error) {
+		if !scm.ValidTagName(tag) {
+			return "", false, nil
+		}
+		id, err := r.provider.Resolve(ctx, repo, "refs/tags/"+tag)
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", false, nil
+		}
+		return id, err == nil, err
+	}
 	if id, ok, err := branchCommit(ref); ok || err != nil {
-		return gitTarget{kind: "branch", commit: id, name: ref}, ok, err
+		if err != nil {
+			return target, false, err
+		}
+		// Git warns when the name is also a tag.
+		_, ambiguous, err := tagCommit(ref)
+		return gitTarget{kind: "branch", commit: id, name: ref, ambiguous: ambiguous}, err == nil, err
 	}
 	for _, prefix := range []string{"refs/heads/", "heads/"} {
 		if name, ok := strings.CutPrefix(ref, prefix); ok && name != "" {
@@ -177,6 +195,14 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 				return gitTarget{kind: "qualified", commit: id, name: name}, ok, err
 			}
 		}
+	}
+	// As in git, refs/tags/X wins over a remote-tracking spelling of X.
+	tag := strings.TrimPrefix(ref, "refs/tags/")
+	if tag == ref {
+		tag = strings.TrimPrefix(ref, "tags/")
+	}
+	if id, ok, err := tagCommit(tag); ok || err != nil {
+		return gitTarget{kind: "tag", commit: id, name: tag}, ok, err
 	}
 	for _, prefix := range []string{"refs/remotes/", "remotes/", "origin/"} {
 		if rest, ok := strings.CutPrefix(ref, prefix); ok {
@@ -190,24 +216,29 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 			return target, false, fmt.Errorf("unsupported git %s revision %q. The workspace reads branches from the remote, so use git %s --detach %s", req.command, ref, req.command, branch)
 		}
 	}
-	tag := strings.TrimPrefix(ref, "refs/tags/")
-	if tag == ref {
-		tag = strings.TrimPrefix(ref, "tags/")
-	}
-	if scm.ValidTagName(tag) {
-		id, err := r.provider.Resolve(ctx, repo, "refs/tags/"+tag)
-		if err == nil {
-			return gitTarget{kind: "tag", commit: id, name: tag}, true, nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return target, false, err
-		}
-	}
 	if gitHex(ref) && len(ref) >= 4 && len(ref) != 40 && len(ref) != 64 {
 		id, ok, err := commitID(ref)
 		return gitTarget{kind: "commit", commit: id}, ok, err
 	}
 	return target, false, nil
+}
+
+// tracked reports whether pathspec names a file or directory in the
+// mount's index or HEAD commit, which git checkout would restore.
+func (r gitRepo) tracked(ctx context.Context, pathspec string) (bool, error) {
+	p := r.call.FS.Abs(pathspec)
+	if p == r.root || !r.owns(p) {
+		return false, nil
+	}
+	if node, ok := r.call.FS.State.Index[p]; ok && node.Kind == vfs.File {
+		return true, nil
+	}
+	if _, err := r.call.FS.BaseStat(ctx, p); err != nil {
+		// Only the diagnostic depends on this, so a failed lookup reports
+		// the pathspec error unless the call was canceled.
+		return false, ctx.Err()
+	}
+	return true, nil
 }
 
 // fatal reports an error in git's format with git's exit status.
@@ -245,6 +276,12 @@ func (r gitRepo) checkout(ctx context.Context, command string, args []string) er
 	if !req.hasRef {
 		ref = "HEAD"
 	}
+	if ref == "" {
+		if command == "switch" || req.dashdash {
+			return r.fatal(128, "fatal: invalid reference: \n")
+		}
+		return r.fatal(128, "fatal: empty string is not a valid pathspec. please use . instead if you meant to match all paths\n")
+	}
 	target, found, err := r.resolveTarget(ctx, req, ref)
 	if err != nil {
 		return err
@@ -255,16 +292,33 @@ func (r gitRepo) checkout(ctx context.Context, command string, args []string) er
 			return r.fatal(128, "fatal: invalid reference: %s\n", ref)
 		case req.detach:
 			return r.fatal(128, "fatal: git checkout: --detach does not take a path argument '%s'\n", ref)
-		default:
-			return r.fatal(1, "error: pathspec '%s' did not match any file(s) known to git. %s\n", ref, gitRefHint)
 		}
+		if tracked, err := r.tracked(ctx, ref); err != nil || tracked {
+			if err != nil {
+				return err
+			}
+			p := r.relative(r.call.FS.Abs(ref))
+			return fmt.Errorf("unsupported git checkout path %q: this workspace cannot restore files with git checkout. Use git show HEAD:%s > %s to discard edits", ref, p, ref)
+		}
+		return r.fatal(1, "error: pathspec '%s' did not match any file(s) known to git. %s\n", ref, gitRefHint)
 	}
 	if command == "switch" && !req.detach && target.kind != "branch" {
-		got := map[string]string{"tag": "tag ", "commit": "commit "}[target.kind] + "'" + ref + "'"
-		if target.kind == "qualified" || (target.kind == "head" && target.name != "") {
+		got := "'" + ref + "'"
+		switch {
+		case target.kind == "tag":
+			got = "tag '" + target.name + "'"
+		case target.kind == "commit":
+			got = "commit " + got
+		case target.kind == "qualified" || (target.kind == "head" && target.name != ""):
 			got = "'refs/heads/" + target.name + "'"
 		}
 		return r.fatal(128, "fatal: a branch is expected, got %s\nhint: If you want to detach HEAD at the commit, try again with the --detach option.\n", got)
+	}
+	if target.ambiguous {
+		// Git warns even with --quiet.
+		if err := writeText(r.call.Stderr, fmt.Sprintf("warning: refname '%s' is ambiguous.\n", ref)); err != nil {
+			return err
+		}
 	}
 	current := r.mount
 	if target.kind == "head" && !req.detach {
@@ -279,10 +333,15 @@ func (r gitRepo) checkout(ctx context.Context, command string, args []string) er
 	switch {
 	case target.kind == "branch" && !req.detach:
 		next.Branch = target.name
+	case target.ambiguous:
+		// Git cannot name an ambiguous ref, so it shows the commit.
 	case target.kind == "branch" || target.kind == "qualified":
 		next.DetachedAt = "refs/heads/" + target.name
 	case target.kind == "tag":
 		next.DetachedAt = target.name
+	}
+	if next.DetachedAt != "" && !vfs.ValidDetachedLabel(next.DetachedAt) {
+		return fmt.Errorf("cannot record %q as the detached HEAD label. Check out its commit ID instead with git %s --detach <commit>", next.DetachedAt, command)
 	}
 	// Collect commit subjects before the state changes, so that a provider
 	// failure leaves the workspace where it was.

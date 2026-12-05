@@ -562,4 +562,17 @@ func TestDetachedCheckoutPersistsBetweenCalls(t *testing.T) {
 	if got := execOK(t, writer, scope, "return", "git checkout -q main && git status --short && cat f"); got != "two\n" {
 		t.Fatalf("return to branch = %q", got)
 	}
+	// A branch name too long to record as a detached HEAD label fails the
+	// git command, not the call, so the other effects of the call persist.
+	long := strings.Repeat("b", 1100)
+	if err := remote.CreateBranch(repo, long, base); err != nil {
+		t.Fatal(err)
+	}
+	script := "echo note > /n; git checkout --detach " + long + " 2>/dev/null; echo status=$?"
+	if got := execOK(t, writer, scope, "long", script); got != "status=1\n" {
+		t.Fatalf("checkout of an unrecordable label = %q", got)
+	}
+	if got := execOK(t, reader, scope, "after long", "cat /n && git status | head -n 1"); got != "note\nOn branch main\n" {
+		t.Fatalf("after refused checkout = %q", got)
+	}
 }

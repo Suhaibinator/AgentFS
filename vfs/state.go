@@ -72,7 +72,10 @@ type Mount struct {
 // maxDetachedLabel bounds the ref name recorded for a detached HEAD.
 const maxDetachedLabel = 1024
 
-func validDetachedLabel(label string) bool {
+// ValidDetachedLabel reports whether label can be recorded as a mount's
+// DetachedAt: valid UTF-8 of at most 1024 bytes without spaces or control
+// characters.
+func ValidDetachedLabel(label string) bool {
 	if len(label) > maxDetachedLabel || !utf8.ValidString(label) {
 		return false
 	}
@@ -305,7 +308,7 @@ func (s *State) Validate() error {
 		if !validStatePath(root) || mount.Provider == "" || mount.Repository == "" || mount.Commit == "" || inDeviceDir(root) {
 			return fmt.Errorf("invalid mount %q", root)
 		}
-		if mount.DetachedAt != "" && (mount.Branch != "" || !validDetachedLabel(mount.DetachedAt)) {
+		if mount.DetachedAt != "" && (mount.Branch != "" || !ValidDetachedLabel(mount.DetachedAt)) {
 			return fmt.Errorf("invalid detached HEAD label at mount %q", root)
 		}
 		if root != "/" {

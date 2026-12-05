@@ -48,11 +48,31 @@ func TestTagsAndTagResolve(t *testing.T) {
 	}
 }
 
-func TestTagsRejectInvalidName(t *testing.T) {
+// Names that git accepts but the workspace cannot show are skipped, and the
+// skipped entries still count toward X-Total-Count.
+func TestTagsSkipUnrepresentableNames(t *testing.T) {
 	p := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `[{"name":"-option","commit":{"sha":"c1"}}]`)
+		w.Header().Set("X-Total-Count", "4")
+		switch r.URL.Query().Get("page") {
+		case "1":
+			io.WriteString(w, `[{"name":"-option","commit":{"sha":"c1"}},{"name":"v\u0085x","commit":{"sha":"c1"}}]`)
+		case "2":
+			io.WriteString(w, `[{"name":"@","commit":{"sha":"c2"}},{"name":"v1","commit":{"sha":"c1"}}]`)
+		default:
+			t.Errorf("unexpected tags page %s", r.URL)
+		}
+	})
+	tags, err := p.Tags(context.Background(), "team/project")
+	if want := []scm.Tag{{Name: "@", Commit: "c2"}, {Name: "v1", Commit: "c1"}}; err != nil || !reflect.DeepEqual(tags, want) {
+		t.Fatalf("Tags = %v, %v", tags, err)
+	}
+}
+
+func TestTagsRejectInvalidCommit(t *testing.T) {
+	p := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `[{"name":"v1","commit":{"sha":"a/b"}}]`)
 	})
 	if tags, err := p.Tags(context.Background(), "team/project"); err == nil {
-		t.Fatalf("Tags accepted an invalid name: %v", tags)
+		t.Fatalf("Tags accepted an invalid commit: %v", tags)
 	}
 }

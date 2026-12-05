@@ -198,7 +198,10 @@ func TestGitCheckoutResolvesRefs(t *testing.T) {
 		{[]string{"checkout", f.base[:4]}, f.base, "", "", true},
 		{[]string{"checkout", strings.ToUpper(f.tip[:7])}, f.tip, "", "", true},
 		{[]string{"checkout", "--detach", "v1.0"}, f.base, "", "v1.0", false},
-		{[]string{"checkout", "-d", "other"}, f.base, "", "refs/heads/other", false},
+		// A name that is both a branch and a tag is ambiguous, so git shows
+		// the commit rather than the ref.
+		{[]string{"checkout", "-d", "other"}, f.base, "", "", false},
+		{[]string{"checkout", "-d", "heads/other"}, f.base, "", "refs/heads/other", false},
 		{[]string{"checkout", "v1.0", "--"}, f.base, "", "v1.0", true},
 		{[]string{"switch", "--detach"}, f.tip, "", "", false},
 		{[]string{"switch", "-d", f.base}, f.base, "", "", false},
@@ -246,6 +249,16 @@ func TestGitCheckoutErrors(t *testing.T) {
 		{[]string{"switch"}, 128, "fatal: missing branch or commit argument\n", ""},
 		{[]string{"switch", "-q"}, 128, "fatal: missing branch or commit argument\n", ""},
 		{[]string{"switch", "v1.0"}, 128, "fatal: a branch is expected, got tag 'v1.0'\nhint: If you want to detach HEAD at the commit, try again with the --detach option.\n", ""},
+		{[]string{"switch", "tags/v1.0"}, 128, "fatal: a branch is expected, got tag 'v1.0'\n", ""},
+		{[]string{"switch", "refs/tags/v2.0"}, 128, "fatal: a branch is expected, got tag 'v2.0'\n", ""},
+		{[]string{"checkout", ""}, 128, gitEmptyPathspec, ""},
+		{[]string{"checkout", "--detach", ""}, 128, gitEmptyPathspec, ""},
+		{[]string{"checkout", "", "--"}, 128, "fatal: invalid reference: \n", ""},
+		{[]string{"switch", ""}, 128, "fatal: invalid reference: \n", ""},
+		{[]string{"switch", "--detach", ""}, 128, "fatal: invalid reference: \n", ""},
+		{[]string{"checkout", "untracked"}, 1, "error: pathspec 'untracked' did not match any file(s) known to git.", ""},
+		{[]string{"checkout", "file.txt"}, 0, "", `unsupported git checkout path "file.txt": this workspace cannot restore files with git checkout. Use git show HEAD:file.txt > file.txt to discard edits`},
+		{[]string{"checkout", "dir"}, 0, "", `unsupported git checkout path "dir"`},
 		{[]string{"switch", f.base[:7]}, 128, "fatal: a branch is expected, got commit '" + f.base[:7] + "'\n", ""},
 		{[]string{"switch", "heads/main"}, 128, "fatal: a branch is expected, got 'refs/heads/main'\n", ""},
 		{[]string{"switch", "HEAD"}, 128, "fatal: a branch is expected, got 'refs/heads/main'\n", ""},
@@ -277,6 +290,115 @@ func TestGitCheckoutErrors(t *testing.T) {
 			t.Fatalf("git %q changed the mount to %+v", tc.args, f.mount())
 		}
 	}
+}
+
+const gitEmptyPathspec = "fatal: empty string is not a valid pathspec. please use . instead if you meant to match all paths\n"
+
+// An empty ref is never the current branch, even when HEAD is detached and
+// the mount has no branch.
+func TestGitCheckoutEmptyRefWhileDetached(t *testing.T) {
+	f := newSwitchFixture(t)
+	f.ok("checkout", "v1.0")
+	detached := f.mount()
+	for _, tc := range []struct {
+		args   []string
+		stderr string
+	}{
+		{[]string{"checkout", ""}, gitEmptyPathspec},
+		{[]string{"checkout", "--detach", ""}, gitEmptyPathspec},
+		{[]string{"checkout", "-q", ""}, gitEmptyPathspec},
+		{[]string{"checkout", "", "--"}, "fatal: invalid reference: \n"},
+		{[]string{"switch", ""}, "fatal: invalid reference: \n"},
+		{[]string{"switch", "--detach", ""}, "fatal: invalid reference: \n"},
+	} {
+		stdout, stderr, err := f.git(tc.args...)
+		if err != Exit(128) || stdout != "" || stderr != tc.stderr {
+			t.Errorf("git %q: error %v, stdout %q, stderr %q; want %q", tc.args, err, stdout, stderr, tc.stderr)
+		}
+		f.expectHead(strings.Join(tc.args, " "), detached)
+	}
+}
+
+// Git warns about a name that is both a branch and a tag, checks out the
+// branch, and labels a detached HEAD there with the commit.
+func TestGitCheckoutAmbiguousRef(t *testing.T) {
+	f := newSwitchFixture(t)
+	onMain := f.mount()
+	const warning = "warning: refname 'other' is ambiguous.\n"
+	_, stderr := f.ok("checkout", "other")
+	if !strings.HasPrefix(stderr, warning+"Switched to branch 'other'\n") {
+		t.Errorf("checkout other stderr = %q", stderr)
+	}
+	if got := f.mount(); got.Branch != "other" || got.Commit != f.base {
+		t.Errorf("checkout other: mount %+v", got)
+	}
+	f.ok("checkout", "main")
+	if stdout, stderr := f.ok("checkout", "-q", "other"); stdout != "" || stderr != warning {
+		t.Errorf("quiet checkout other: stdout %q stderr %q", stdout, stderr)
+	}
+	f.ok("checkout", "main")
+	_, stderr = f.ok("switch", "--detach", "other")
+	if want := warning + "HEAD is now at " + gitAbbrev(f.base) + " Initial commit\n"; stderr != want {
+		t.Errorf("switch --detach other stderr = %q, want %q", stderr, want)
+	}
+	want := onMain
+	want.Branch, want.Commit = "", f.base
+	f.expectHead("ambiguous detach", want)
+	if got, _ := f.ok("status"); !strings.HasPrefix(got, "HEAD detached at "+gitAbbrev(f.base)+"\n") {
+		t.Errorf("status = %q", got)
+	}
+	if _, stderr := f.ok("checkout", "main"); strings.Contains(stderr, "warning") {
+		t.Errorf("checkout main stderr = %q", stderr)
+	}
+	if _, stderr := f.ok("checkout", "heads/other"); strings.Contains(stderr, "warning") {
+		t.Errorf("checkout heads/other stderr = %q", stderr)
+	}
+}
+
+// A tag whose name starts with origin/ is checked out like any other tag.
+func TestGitCheckoutTagNamedLikeRemoteBranch(t *testing.T) {
+	f := newSwitchFixture(t)
+	if err := f.provider.CreateTag("project", "origin/t", f.base); err != nil {
+		t.Fatal(err)
+	}
+	onMain := f.mount()
+	f.ok("checkout", "origin/t")
+	want := onMain
+	want.Branch, want.Commit, want.DetachedAt = "", f.base, "origin/t"
+	f.expectHead("checkout origin/t", want)
+	f.ok("checkout", "main")
+	if _, _, err := f.git("checkout", "origin/main"); err == nil || !strings.Contains(err.Error(), "use git checkout --detach main") {
+		t.Fatalf("checkout origin/main: %v", err)
+	}
+}
+
+// A branch name that cannot be recorded as a detached HEAD label is refused
+// with an ordinary error before anything changes.
+func TestGitCheckoutRefusesUnrecordableLabels(t *testing.T) {
+	f := newSwitchFixture(t)
+	onMain := f.mount()
+	for _, name := range []string{strings.Repeat("b", 1100), "a b", "a\x1bb", "c\u0085d"} {
+		if err := f.provider.CreateBranch("project", name, f.base); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"checkout", "--detach", name}, {"switch", "-d", "refs/heads/" + name}} {
+			stdout, stderr, err := f.git(args...)
+			var exit exitError
+			if err == nil || errors.As(err, &exit) || !strings.Contains(err.Error(), "cannot record") || stdout != "" || stderr != "" {
+				t.Errorf("git %q: error %v, stdout %q, stderr %q", args, err, stdout, stderr)
+			}
+			f.expectHead("unrecordable label", onMain)
+		}
+	}
+	// Every valid tag name fits the label.
+	long := strings.Repeat("t", scm.MaxTagName)
+	if err := f.provider.CreateTag("project", long, f.base); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("checkout", "-q", long)
+	want := onMain
+	want.Branch, want.Commit, want.DetachedAt = "", f.base, long
+	f.expectHead("longest tag", want)
 }
 
 func TestGitCheckoutGuardsAndAtomicity(t *testing.T) {

@@ -108,8 +108,12 @@ func (p *Provider) Resolve(ctx context.Context, repo, ref string) (string, error
 		}
 		return result[0].id()
 	}
-	ref = strings.TrimPrefix(ref, "refs/")
-	if ref == "" || ref == "." || ref == ".." {
+	// GitHub resolves heads/B but answers tags/T with 422, so a tag keeps its
+	// full refs/tags/ name.
+	if !strings.HasPrefix(ref, "refs/tags/") {
+		ref = strings.TrimPrefix(ref, "refs/")
+	}
+	if ref == "" || ref == "." || ref == ".." || ref == "refs/tags/" {
 		return "", fs.ErrInvalid
 	}
 	var resolved object
@@ -304,7 +308,8 @@ func (p *Provider) Branches(ctx context.Context, repo string) ([]string, error) 
 	}
 }
 
-// Tags lists the repository's tags with the commits they point to, sorted by name.
+// Tags lists the repository's tags with the commits they point to, sorted by
+// name. It skips tags whose names fail scm.ValidTagName.
 func (p *Provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
 	endpoint, err := repoPath(repo)
 	if err != nil {
@@ -323,8 +328,11 @@ func (p *Provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
 			return nil, err
 		}
 		for _, tag := range batch {
-			if !scm.ValidTagName(tag.Name) || (tag.Commit.SHA != "" && !validSegment(tag.Commit.SHA)) {
-				return nil, fmt.Errorf("github returned an invalid tag %q", tag.Name)
+			if tag.Commit.SHA != "" && !validSegment(tag.Commit.SHA) {
+				return nil, fmt.Errorf("github returned an invalid commit for tag %q", tag.Name)
+			}
+			if !scm.ValidTagName(tag.Name) {
+				continue
 			}
 			tags = append(tags, scm.Tag{Name: tag.Name, Commit: tag.Commit.SHA})
 		}

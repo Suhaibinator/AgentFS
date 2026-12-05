@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrConflict means that the branch no longer points at the expected parent.
@@ -97,8 +99,10 @@ type Tag struct {
 	Commit string
 }
 
-// TagLister optionally lists a repository's tags, sorted by name. Wrappers
-// that embed a Provider must forward Tags to the provider they wrap.
+// TagLister optionally lists a repository's tags, sorted by name.
+// Implementations should skip tags whose names fail ValidTagName, so that one
+// such tag does not hide the others. Wrappers that embed a Provider must
+// forward Tags to the provider they wrap.
 type TagLister interface {
 	Tags(ctx context.Context, repo string) ([]Tag, error)
 }
@@ -113,18 +117,26 @@ func ListTags(ctx context.Context, provider Provider, repo string) ([]Tag, error
 	return lister.Tags(ctx, repo)
 }
 
-// ValidTagName reports whether name is an acceptable tag name, following
+// MaxTagName bounds a tag name in bytes, so that it fits the detached HEAD
+// label recorded in session state.
+const MaxTagName = 1024
+
+// ValidTagName reports whether name is an acceptable tag name. It follows
 // the reference name rules of git check-ref-format: no control characters,
 // space or any of ~^:?*[\, no "..", "@{" or "//", no component that starts
-// with "." or ends with ".lock", and no leading "-" or "/" or trailing "/" or ".".
+// with "." or ends with ".lock", and no leading "/" or trailing "/" or ".".
+// It also rejects names git accepts but the workspace cannot show or record
+// safely: a leading "-", invalid UTF-8, C1 control characters and names
+// longer than MaxTagName bytes. Providers skip tags with such names.
 func ValidTagName(name string) bool {
-	if name == "" || name == "@" || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "/") ||
+	if name == "" || len(name) > MaxTagName || !utf8.ValidString(name) ||
+		strings.HasPrefix(name, "-") || strings.HasPrefix(name, "/") ||
 		strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") ||
 		strings.Contains(name, "..") || strings.Contains(name, "@{") || strings.Contains(name, "//") {
 		return false
 	}
-	for i := range len(name) {
-		if c := name[i]; c < 0x20 || c == 0x7f || strings.IndexByte(" ~^:?*[\\", c) >= 0 {
+	for _, c := range name {
+		if unicode.IsControl(c) || strings.ContainsRune(" ~^:?*[\\", c) {
 			return false
 		}
 	}

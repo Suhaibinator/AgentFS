@@ -51,15 +51,29 @@ func TestTagsAndQualifiedResolve(t *testing.T) {
 	}
 }
 
-func TestTagsRejectInvalidName(t *testing.T) {
+func TestTagsSkipUnrepresentableNames(t *testing.T) {
 	client := testClient(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `[{"name":"bad..name","commit":{"id":"c1"}}]`)
+		fmt.Fprint(w, `[{"name":"bad..name","commit":{"id":"c1"}},{"name":"v\u009b31m","commit":{"id":"c1"}},{"name":"v1","commit":{"id":"c1"}}]`)
+	})
+	provider, err := New("https://gitlab.test/api/v4", "", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, err := provider.Tags(context.Background(), "group/project")
+	if want := []scm.Tag{{Name: "v1", Commit: "c1"}}; err != nil || !reflect.DeepEqual(tags, want) {
+		t.Fatalf("Tags = %v, %v", tags, err)
+	}
+}
+
+func TestTagsRejectInvalidCommit(t *testing.T) {
+	client := testClient(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"name":"v1","commit":{"id":"a/b"}}]`)
 	})
 	provider, err := New("https://gitlab.test/api/v4", "", client)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if tags, err := provider.Tags(context.Background(), "group/project"); err == nil {
-		t.Fatalf("Tags accepted an invalid name: %v", tags)
+		t.Fatalf("Tags accepted an invalid commit: %v", tags)
 	}
 }

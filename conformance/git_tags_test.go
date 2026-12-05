@@ -79,7 +79,7 @@ func gitFeedback(s string) string {
 	var lines []string
 	for i, line := range strings.Split(strings.TrimSuffix(s, "\n"), "\n") {
 		keep := i == 0 && (strings.HasPrefix(line, "fatal: ") || strings.HasPrefix(line, "error: "))
-		for _, prefix := range []string{"Note: switching to", "HEAD is now at", "Previous HEAD position was", "Switched to branch", "Already on", "hint: If you want to detach"} {
+		for _, prefix := range []string{"warning: refname", "Note: switching to", "HEAD is now at", "Previous HEAD position was", "Switched to branch", "Already on", "hint: If you want to detach"} {
 			keep = keep || strings.HasPrefix(line, prefix)
 		}
 		if !keep {
@@ -114,7 +114,7 @@ func (g *gitOracle) compareHead(label string) {
 	g.compare(label+": history", gitSubjects, "log", "--oneline")
 }
 
-var gitListingTags = strings.Fields("V0.9 release/2024 v1.0 v1.1 v1.10 v1.2 v10.0 v2.0 v2.0-rc1")
+var gitListingTags = strings.Fields("@ V0.9 origin/t release/2024 v1.0 v1.1 v1.10 v1.2 v10.0 v2.0 v2.0-rc1")
 
 func TestVirtualGitTagListing(t *testing.T) {
 	g := newGitOracle(t)
@@ -181,6 +181,8 @@ func TestVirtualGitDetachedCheckout(t *testing.T) {
 	secondLocal, secondVirtual := g.head()
 	g.tagAt("v1.1", secondLocal, secondVirtual, true)
 	g.branchAt("other", firstLocal, firstVirtual)
+	g.tagAt("origin/t", firstLocal, firstVirtual, false)
+	g.tagAt("@", secondLocal, secondVirtual, false)
 	same := func(label string, args ...string) {
 		t.Helper()
 		g.compareSwitch(label, args, args)
@@ -211,11 +213,23 @@ func TestVirtualGitDetachedCheckout(t *testing.T) {
 	same("switch -- branch", "switch", "--", "main")
 	same("checkout --", "checkout", "--")
 	same("switch HEAD on a branch", "switch", "HEAD")
+	same("empty ref on a branch", "checkout", "")
+	same("empty ref with --detach on a branch", "checkout", "--detach", "")
+	same("switch to an empty ref on a branch", "switch", "")
+	g.compareHead("empty refs on a branch")
 
 	each("full commit ID", []string{"checkout"}, firstLocal, firstVirtual)
 	g.compareHead("full commit ID")
 	same("HEAD while detached", "checkout", "HEAD")
 	same("switch HEAD while detached", "switch", "HEAD")
+	// An empty ref is not the missing branch of a detached HEAD.
+	same("empty ref while detached", "checkout", "")
+	same("quiet empty ref while detached", "checkout", "-q", "")
+	same("empty ref with --detach while detached", "checkout", "--detach", "")
+	same("empty ref before -- while detached", "checkout", "", "--")
+	same("switch to an empty ref while detached", "switch", "")
+	same("switch --detach to an empty ref while detached", "switch", "--detach", "")
+	g.compareHead("empty refs while detached")
 	same("detach at a branch", "checkout", "--detach", "main")
 	g.compareHead("detached at a branch")
 	same("switch back", "switch", "main")
@@ -243,6 +257,11 @@ func TestVirtualGitDetachedCheckout(t *testing.T) {
 	g.compareHead("refs/heads/ prefix")
 	same("back to main", "checkout", "main")
 	g.compareHead("back to main")
+	same("tag named like a remote branch", "checkout", "origin/t")
+	g.compareHead("tag named like a remote branch")
+	same("tag named @", "checkout", "tags/@")
+	g.compareHead("tag named @")
+	same("main again", "checkout", "main")
 
 	// Errors leave HEAD where it is.
 	same("unknown ref", "checkout", "nosuch")
@@ -250,6 +269,8 @@ func TestVirtualGitDetachedCheckout(t *testing.T) {
 	same("unknown ref before --", "checkout", "nosuch", "--")
 	same("unknown tag", "checkout", "tags/nosuch")
 	same("switch to a tag", "switch", "v1.0")
+	same("switch to a tags/ tag", "switch", "tags/v1.0")
+	same("switch to a refs/tags/ tag", "switch", "refs/tags/v1.1")
 	same("switch to an unknown ref", "switch", "nosuch")
 	same("switch --detach to an unknown ref", "switch", "--detach", "nosuch")
 	same("switch without a ref", "switch")
@@ -270,9 +291,22 @@ func TestVirtualGitAmbiguousRefAndGuards(t *testing.T) {
 	g.tagAt("dup", secondLocal, secondVirtual, false)
 	g.tagAt("v1.0", firstLocal, firstVirtual, true)
 
-	// A branch wins over a tag with the same name.
+	// A branch wins over a tag with the same name, with a warning.
 	g.compareSwitch("ambiguous name", []string{"checkout", "dup"}, []string{"checkout", "dup"})
 	g.compareHead("ambiguous name")
+	g.compareSwitch("return before quiet", []string{"checkout", "main"}, []string{"checkout", "main"})
+	g.compareSwitch("quiet ambiguous name", []string{"checkout", "-q", "dup"}, []string{"checkout", "-q", "dup"})
+	g.compareSwitch("switch away", []string{"switch", "main"}, []string{"switch", "main"})
+	g.compareSwitch("switch to an ambiguous name", []string{"switch", "dup"}, []string{"switch", "dup"})
+	g.compareSwitch("leave the ambiguous branch", []string{"switch", "main"}, []string{"switch", "main"})
+	// Git cannot name an ambiguous ref, so status shows the commit.
+	g.compareSwitch("detach at an ambiguous name", []string{"checkout", "--detach", "dup"}, []string{"checkout", "--detach", "dup"})
+	g.compareHead("detached at an ambiguous name")
+	g.compareSwitch("switch --detach at an ambiguous name", []string{"switch", "--detach", "dup"}, []string{"switch", "--detach", "dup"})
+	g.compareHead("switch --detach at an ambiguous name")
+	g.compareSwitch("detach at the qualified branch", []string{"checkout", "--detach", "heads/dup"}, []string{"checkout", "--detach", "heads/dup"})
+	g.compareHead("detached at the qualified branch")
+	g.compareSwitch("back to main", []string{"checkout", "main"}, []string{"checkout", "main"})
 	g.compareSwitch("qualified tag", []string{"checkout", "tags/dup"}, []string{"checkout", "tags/dup"})
 	g.compareHead("qualified tag")
 	g.compareSwitch("return", []string{"checkout", "main"}, []string{"checkout", "main"})

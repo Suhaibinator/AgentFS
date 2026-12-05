@@ -104,8 +104,13 @@ func (r gitRepo) tag(ctx context.Context, args []string) error {
 	seen := make(map[string]bool, len(tags))
 	names := make([]string, 0, len(tags))
 	for _, tag := range tags {
-		if !scm.ValidTagName(tag.Name) || seen[tag.Name] {
-			return fmt.Errorf("provider %q returned an invalid or duplicate tag name %q", r.mount.Provider, tag.Name)
+		// A name the workspace cannot show or check out is left out, as the
+		// providers do, so that one such tag does not hide the others.
+		if !scm.ValidTagName(tag.Name) {
+			continue
+		}
+		if seen[tag.Name] {
+			return fmt.Errorf("provider %q returned a duplicate tag name %q", r.mount.Provider, tag.Name)
 		}
 		seen[tag.Name] = true
 		matched := len(patterns) == 0
@@ -137,6 +142,10 @@ func (r gitRepo) tag(ctx context.Context, args []string) error {
 // following the documented rules of strverscmp: digit runs compare as
 // integers, and a run with leading zeros sorts as a fraction before one
 // without. It returns a negative, zero or positive result.
+//
+// It is adapted from musl libc's MIT-licensed strverscmp
+// (src/string/strverscmp.c); see THIRD_PARTY_NOTICES. It is not derived
+// from git's GPL versioncmp.c.
 func gitVersionCompare(l, r string) int {
 	at := func(s string, i int) byte {
 		if i < len(s) {

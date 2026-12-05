@@ -37,25 +37,32 @@ func TestTagsFollowPaginationAndSort(t *testing.T) {
 	}
 }
 
-func TestTagsRejectInvalidEntries(t *testing.T) {
-	for _, body := range []string{
-		`[{"name":"bad name","commit":{"sha":"c1"}}]`,
-		`[{"name":"","commit":{"sha":"c1"}}]`,
-		`[{"name":"v1","commit":{"sha":"a/b"}}]`,
-	} {
-		provider := fakeProvider(t, func(w http.ResponseWriter, r *http.Request) {
-			w.Write([]byte(body))
-		})
-		if tags, err := provider.Tags(context.Background(), "owner/repo"); err == nil {
-			t.Errorf("Tags accepted %s: %v", body, tags)
-		}
+func TestTagsSkipUnrepresentableNames(t *testing.T) {
+	provider := fakeProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`[{"name":"bad name","commit":{"sha":"c1"}},{"name":"","commit":{"sha":"c1"}},` +
+			`{"name":"-x","commit":{"sha":"c1"}},{"name":"v\u0085x","commit":{"sha":"c1"}},{"name":"@","commit":{"sha":"c2"}}]`))
+	})
+	tags, err := provider.Tags(context.Background(), "owner/repo")
+	if want := []scm.Tag{{Name: "@", Commit: "c2"}}; err != nil || !reflect.DeepEqual(tags, want) {
+		t.Fatalf("Tags = %v, %v", tags, err)
+	}
+}
+
+func TestTagsRejectInvalidCommit(t *testing.T) {
+	provider := fakeProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`[{"name":"v1","commit":{"sha":"a/b"}}]`))
+	})
+	if tags, err := provider.Tags(context.Background(), "owner/repo"); err == nil {
+		t.Errorf("Tags accepted an invalid commit: %v", tags)
 	}
 }
 
 func TestResolveTagsAndAbbreviatedCommits(t *testing.T) {
 	provider := fakeProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.EscapedPath() {
-		case "/api/v3/repos/owner/repo/commits/tags%2Fv1.0":
+		// GitHub resolves a tag only by its full name: commits/tags%2Fv1.0
+		// is answered with 422.
+		case "/api/v3/repos/owner/repo/commits/refs%2Ftags%2Fv1.0":
 			w.Write([]byte(`{"sha":"peeled"}`))
 		case "/api/v3/repos/owner/repo/commits/heads%2Fmain":
 			w.Write([]byte(`{"sha":"tip"}`))
@@ -64,8 +71,11 @@ func TestResolveTagsAndAbbreviatedCommits(t *testing.T) {
 		case "/api/v3/repos/owner/repo/commits/ffff":
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			w.Write([]byte(`{"message":"No commit found for SHA: ffff"}`))
-		case "/api/v3/repos/owner/repo/commits/tags%2Fmissing":
+		case "/api/v3/repos/owner/repo/commits/refs%2Ftags%2Fmissing":
 			http.NotFound(w, r)
+		case "/api/v3/repos/owner/repo/commits/refs%2Ftags%2Fgone":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			w.Write([]byte(`{"message":"No commit found for SHA: refs/tags/gone"}`))
 		default:
 			t.Errorf("unexpected request %s", r.URL.EscapedPath())
 			http.NotFound(w, r)
@@ -77,7 +87,7 @@ func TestResolveTagsAndAbbreviatedCommits(t *testing.T) {
 			t.Errorf("Resolve(%q) = %q, %v", ref, got, err)
 		}
 	}
-	for _, ref := range []string{"ffff", "refs/tags/missing"} {
+	for _, ref := range []string{"ffff", "refs/tags/missing", "refs/tags/gone"} {
 		if _, err := provider.Resolve(ctx, "owner/repo", ref); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("Resolve(%q) error = %v, want fs.ErrNotExist", ref, err)
 		}

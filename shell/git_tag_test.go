@@ -156,8 +156,7 @@ func TestGitTagProviderFailures(t *testing.T) {
 		"missing interface": {noTagsProvider{}, `provider "memory" cannot list tags`, scm.ErrUnsupported},
 		"unsupported":       {tagsProvider{err: scm.ErrUnsupported}, `provider "memory" cannot list tags`, scm.ErrUnsupported},
 		"provider error":    {tagsProvider{err: errors.New("boom")}, "boom", nil},
-		"invalid name":      {tagsProvider{tags: []scm.Tag{{Name: "bad name"}}}, `invalid or duplicate tag name "bad name"`, nil},
-		"duplicate name":    {tagsProvider{tags: []scm.Tag{{Name: "v1"}, {Name: "v1"}}}, `invalid or duplicate tag name "v1"`, nil},
+		"duplicate name":    {tagsProvider{tags: []scm.Tag{{Name: "v1"}, {Name: "v1"}}}, `duplicate tag name "v1"`, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			filesystem, memory, _ := gitFixture(t)
@@ -184,5 +183,23 @@ func TestGitTagProviderFailures(t *testing.T) {
 				t.Fatalf("error %v does not wrap %v", err, tc.is)
 			}
 		})
+	}
+}
+
+// A tag the workspace cannot show safely is skipped rather than hiding the
+// others or reaching the terminal.
+func TestGitTagSkipsUnrepresentableNames(t *testing.T) {
+	ctx := context.Background()
+	filesystem, memory, _ := gitFixture(t)
+	provider := tagsProvider{Provider: memory, tags: []scm.Tag{
+		{Name: "bad name"}, {Name: "-x"}, {Name: "v\u009b31mred"}, {Name: "v1\u0085x"}, {Name: strings.Repeat("x", 1100)},
+		{Name: "@"}, {Name: "v1"},
+	}}
+	reopened, err := vfs.Open(filesystem.State, map[string]scm.Provider{"memory": provider})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gitRun(t, ctx, reopened, "tag"); got != "@\nv1\n" {
+		t.Fatalf("git tag = %q", got)
 	}
 }

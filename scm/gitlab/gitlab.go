@@ -235,7 +235,8 @@ func (p *Provider) Branches(ctx context.Context, repo string) ([]string, error) 
 	return names, nil
 }
 
-// Tags lists the project's tags with the commits they point to, sorted by name.
+// Tags lists the project's tags with the commits they point to, sorted by
+// name. It skips tags whose names fail scm.ValidTagName.
 func (p *Provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
 	type tag struct {
 		Name   string `json:"name"`
@@ -249,8 +250,11 @@ func (p *Provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
 	}
 	tags := make([]scm.Tag, 0, len(records))
 	for _, record := range records {
-		if !scm.ValidTagName(record.Name) || strings.ContainsAny(record.Commit.ID, "/\x00") {
-			return nil, fmt.Errorf("GitLab returned an invalid tag %q", record.Name)
+		if strings.ContainsAny(record.Commit.ID, "/\x00") {
+			return nil, fmt.Errorf("GitLab returned an invalid commit for tag %q", record.Name)
+		}
+		if !scm.ValidTagName(record.Name) {
+			continue
 		}
 		tags = append(tags, scm.Tag{Name: record.Name, Commit: record.Commit.ID})
 	}
