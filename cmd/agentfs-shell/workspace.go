@@ -379,13 +379,13 @@ func (w *workspace) mount(ctx context.Context, r *remote, state *vfs.State, p, s
 }
 
 // ownFile reports whether p, a path with symlinks resolved, is the state
-// file, the remote file, or one of their temporary files.
+// file, the remote file, the history file, or one of their temporary files.
 func (w *workspace) ownFile(p string) bool {
 	if filepath.Dir(p) != w.stateDir {
 		return false
 	}
 	name, base := filepath.Base(p), filepath.Base(w.statePath)
-	return name == base || name == base+remoteSuffix || strings.HasPrefix(name, base+".") && strings.HasSuffix(name, ".tmp")
+	return name == base || name == base+remoteSuffix || name == base+historySuffix || strings.HasPrefix(name, base+".") && strings.HasSuffix(name, ".tmp")
 }
 
 // readTree reads the files under dir, skipping .git and the paths that skip

@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/term"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -57,9 +59,11 @@ GITHUB_TOKEN, GH_TOKEN or gh auth token and is never saved. A GitHub mount
 stays at the commit it started on, across runs; :reset mounts the latest
 commit of its branch.
 
-There is no history or arrow-key editing. For both, run: rlwrap agentfs-shell
-A macOS terminal accepts at most 1024 bytes in a typed or pasted line; use
-rlwrap, pipe commands to agentfs-shell, or put them in a script file instead.
+In a terminal, lines are edited as in Bash. Left, Right, Home, End, Ctrl-A,
+Ctrl-E, Alt-B and Alt-F move; Backspace, Delete, Ctrl-U, Ctrl-K and Ctrl-W
+delete, and Ctrl-Y puts back what they deleted. Up and Down recall earlier
+commands, a multi-line command as one, and Ctrl-L clears the screen. The
+last 1000 commands are kept in %[1]s` + historySuffix + `.
 `
 
 func main() {
@@ -104,6 +108,13 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		signal.Notify(interrupts, os.Interrupt)
 		defer signal.Stop(interrupts)
 		s.interactive, s.interrupts, s.prompts = true, interrupts, promptWriter(stdout, stderr)
+		s.editor = newLineEditor(stdin, stdout, interrupts, func() *history {
+			hist, err := openHistory(ws.statePath + historySuffix)
+			if err != nil {
+				fmt.Fprintf(stderr, "agentfs-shell: %v; history is not saved\n", err)
+			}
+			return hist
+		})
 		fmt.Fprintln(stderr, banner(ws))
 	}
 	return s.loop(ctx, stdin)
@@ -146,53 +157,101 @@ type session struct {
 	interactive    bool
 	interrupts     <-chan os.Signal // nil when not interactive
 	prompts        io.Writer        // where interactive prompts go
+	editor         lineEditor       // nil without line editing
 	status         int              // status of the last command
 	exited         bool             // the last command ran exit
 	interrupted    bool             // the last command was interrupted
 }
 
 type readResult struct {
-	line string
-	err  error
+	line        string // "" at the end of input
+	interrupted bool   // Ctrl-C at the prompt
+}
+
+// lineEditor reads lines from a terminal with editing and history.
+type lineEditor interface {
+	// readLine shows prompt and reads a line, without its newline. Ctrl-C
+	// returns errInterrupted and Ctrl-D on an empty line returns io.EOF.
+	readLine(prompt string) (string, error)
+	// addHistory adds a command to the history and saves it.
+	addHistory(command string) error
+	// discardInput drops input read but not used yet.
+	discardInput()
+}
+
+var errInterrupted = errors.New("interrupted")
+
+// lines returns next, which shows prompt in an interactive session and reads
+// the next line with its newline, discard, which drops input read ahead of
+// the line that next returned last, and stop, which ends the reading.
+func (s *session) lines(in io.Reader) (next func(prompt string) readResult, discard func(), stop func()) {
+	if s.editor != nil {
+		next = func(prompt string) readResult {
+			line, err := s.editor.readLine(prompt)
+			switch {
+			case errors.Is(err, errInterrupted):
+				return readResult{interrupted: true}
+			case errors.Is(err, io.EOF):
+				return readResult{}
+			case err != nil:
+				fmt.Fprintf(s.stderr, "agentfs-shell: %v\n", err)
+				return readResult{}
+			}
+			return readResult{line: line + "\n"}
+		}
+		return next, s.editor.discardInput, func() {}
+	}
+	// Lines are read on demand, so a line typed while a command runs stays
+	// in the terminal, which discards it on Ctrl-C.
+	reader := bufio.NewReader(in)
+	requests, results := make(chan struct{}), make(chan string)
+	go func() {
+		for range requests {
+			line, _ := reader.ReadString('\n')
+			results <- line
+		}
+	}()
+	reading := false
+	next = func(prompt string) readResult {
+		if s.interactive {
+			fmt.Fprint(s.prompts, prompt)
+		}
+		if !reading {
+			requests <- struct{}{}
+			reading = true
+		}
+		select {
+		case <-s.interrupts:
+			fmt.Fprintln(s.stderr)
+			return readResult{interrupted: true}
+		case line := <-results:
+			reading = false
+			if line != "" && !strings.HasSuffix(line, "\n") {
+				line += "\n"
+			}
+			return readResult{line: line}
+		}
+	}
+	discard = func() { _, _ = reader.Discard(reader.Buffered()) }
+	return next, discard, func() { close(requests) }
 }
 
 // loop reads commands until end of input, :quit or exit, and returns the
 // last command's status. A line that leaves a shell construct incomplete is
 // joined with the following lines.
 func (s *session) loop(ctx context.Context, in io.Reader) int {
-	// Lines are read on demand, so a line typed while a command runs stays
-	// in the terminal, which discards it on Ctrl-C.
-	reader := bufio.NewReader(in)
-	requests, results := make(chan struct{}), make(chan readResult)
-	defer close(requests)
-	go func() {
-		for range requests {
-			line, err := reader.ReadString('\n')
-			results <- readResult{line, err}
-		}
-	}()
-	reading := false
+	next, discard, stop := s.lines(in)
+	defer stop()
 	var pending strings.Builder
 	for {
-		if s.interactive {
-			if pending.Len() > 0 {
-				fmt.Fprint(s.prompts, "> ")
-			} else {
-				fmt.Fprint(s.prompts, s.prompt())
-			}
+		prompt := continuationPrompt
+		if pending.Len() == 0 {
+			prompt = s.prompt()
 		}
-		if !reading {
-			requests <- struct{}{}
-			reading = true
-		}
-		var read readResult
-		select {
-		case <-s.interrupts:
-			fmt.Fprintln(s.stderr)
+		read := next(prompt)
+		if read.interrupted {
 			pending.Reset()
 			continue
-		case read = <-results:
-			reading = false
 		}
 		if read.line == "" {
 			// End of input. Ctrl-D at a continuation prompt drops the
@@ -212,9 +271,6 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 			return s.status
 		}
 		line := read.line
-		if !strings.HasSuffix(line, "\n") {
-			line += "\n"
-		}
 		if pending.Len() == 0 {
 			switch strings.TrimSpace(line) {
 			case "":
@@ -246,13 +302,18 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 		}
 		script := pending.String()
 		pending.Reset()
+		if s.editor != nil {
+			if err := s.editor.addHistory(strings.TrimSuffix(script, "\n")); err != nil {
+				fmt.Fprintf(s.stderr, "agentfs-shell: %v; history is no longer saved\n", err)
+			}
+		}
 		s.execute(ctx, script)
 		if s.exited {
 			return s.status
 		}
 		if s.interrupted {
 			// Drop input that was already read past the interrupted line.
-			_, _ = reader.Discard(reader.Buffered())
+			discard()
 		}
 	}
 }
@@ -332,3 +393,6 @@ func incomplete(src string) bool {
 	backslashes := len(line) - len(strings.TrimRight(line, `\`))
 	return open || backslashes%2 == 1
 }
+
+// isTerminal reports whether f is a terminal.
+func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }

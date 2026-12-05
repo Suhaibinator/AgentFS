@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -368,6 +369,9 @@ func TestStateFileInsideMount(t *testing.T) {
 	if err := os.WriteFile(state+".123.tmp", []byte("partial"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(state+historySuffix, []byte(`"ls"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		want(t, shellRun(t, "", "--state", state, "--mount", "/repo="+dir, "-c", "cd /repo && ls && git status --short"), "a\n", 0)
 	}
@@ -584,4 +588,65 @@ func TestMaxImport(t *testing.T) {
 	// whole limit rather than what was left of it.
 	wantError(t, shellRun(t, "", "--state", statePath(t), "--max-import", "2", "--mount", "/a="+dir, "--mount", "/b="+dir, "-c", "true"), 1,
 		"mount /b: the imported directories hold more than the 2 MiB limit")
+}
+
+// fakeEditor returns scripted lines; "^C" stands for Ctrl-C.
+type fakeEditor struct {
+	lines, prompts, history []string
+	discarded               int
+}
+
+func (f *fakeEditor) readLine(prompt string) (string, error) {
+	f.prompts = append(f.prompts, prompt)
+	if len(f.lines) == 0 {
+		return "", io.EOF
+	}
+	line := f.lines[0]
+	f.lines = f.lines[1:]
+	if line == "^C" {
+		return "", errInterrupted
+	}
+	return line, nil
+}
+
+func (f *fakeEditor) addHistory(command string) error {
+	f.history = append(f.history, command)
+	return nil
+}
+
+func (f *fakeEditor) discardInput() { f.discarded++ }
+
+func TestLineEditorSession(t *testing.T) {
+	ws, err := openWorkspace(context.Background(), statePath(t), nil, defaultMaxImportBytes, false, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interrupts := make(chan os.Signal, 1)
+	ws.engine.Commands["interrupt-me"] = func(ctx context.Context, _ *shell.Call) error {
+		interrupts <- os.Interrupt
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	ed := &fakeEditor{lines: []string{
+		"cd /tmp", "", ":help", "for i in 1 2", "do echo $i", "done",
+		"echo 'open", "^C", "for i in 1 2\ndo echo r$i\ndone", "interrupt-me", "false",
+	}}
+	var stdout, stderr bytes.Buffer
+	s := &session{ws: ws, stdout: &stdout, stderr: &stderr, interactive: true, interrupts: interrupts, prompts: &stdout, editor: ed}
+	code := s.loop(context.Background(), strings.NewReader("ignored\n"))
+	if code != 1 || !strings.HasSuffix(stdout.String(), "1\n2\nr1\nr2\n") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+	}
+	wantHistory := []string{"cd /tmp", "for i in 1 2\ndo echo $i\ndone", "for i in 1 2\ndo echo r$i\ndone", "interrupt-me", "false"}
+	if !slices.Equal(ed.history, wantHistory) {
+		t.Fatalf("history %q, want %q", ed.history, wantHistory)
+	}
+	wantPrompts := []string{"agentfs:/$ ", "agentfs:/tmp$ ", "agentfs:/tmp$ ", "agentfs:/tmp$ ", "> ", "> ",
+		"agentfs:/tmp$ ", "> ", "agentfs:/tmp$ ", "agentfs:/tmp$ ", "agentfs:/tmp [130]$ ", "agentfs:/tmp [1]$ "}
+	if !slices.Equal(ed.prompts, wantPrompts) {
+		t.Fatalf("prompts %q, want %q", ed.prompts, wantPrompts)
+	}
+	if ed.discarded != 1 || !strings.Contains(stderr.String(), "interrupted") {
+		t.Fatalf("discarded %d times, stderr %q", ed.discarded, stderr.String())
+	}
 }
