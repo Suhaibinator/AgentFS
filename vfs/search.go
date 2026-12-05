@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"context"
+	"slices"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 )
@@ -10,8 +11,7 @@ import (
 // whether the pinned repository tree remains visible. A file or tombstone
 // hides older children even if a later change recreates the directory.
 func (v view) directoryLayers(dir string) (start int, useRemote bool) {
-	for i := len(v.layers) - 1; i >= 0; i-- {
-		nodes := v.layers[i]
+	for i, nodes := range slices.Backward(v.layers) {
 		if n := nodes[dir]; n.Kind == Delete || n.Kind == File || ancestorKind(nodes, dir, Delete) || ancestorKind(nodes, dir, File) {
 			return i, false
 		}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,18 +54,11 @@ func containsNewlineLiteral(expression *syntax.Regexp) bool {
 		return false
 	}
 	if expression.Op == syntax.OpLiteral {
-		for _, r := range expression.Rune {
-			if r == '\n' {
-				return true
-			}
-		}
-	}
-	for _, child := range expression.Sub {
-		if containsNewlineLiteral(child) {
+		if slices.Contains(expression.Rune, '\n') {
 			return true
 		}
 	}
-	return false
+	return slices.ContainsFunc(expression.Sub, containsNewlineLiteral)
 }
 
 const (

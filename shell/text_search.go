@@ -271,9 +271,8 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var usage usageError
 		diagnostic := fmt.Sprintf("%s: %s\n", command, err)
-		if errors.As(err, &usage) {
+		if _, ok := errors.AsType[usageError](err); ok {
 			diagnostic += "usage: " + commandForms[command] + "\n"
 		}
 		if writeErr := writeText(c.Stderr, diagnostic); writeErr != nil {
@@ -298,7 +297,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		expressions = append(expressions, pattern)
 	} else {
 		for _, argument := range options.patterns {
-			for _, pattern := range strings.Split(argument, "\n") {
+			for pattern := range strings.SplitSeq(argument, "\n") {
 				if flags['F'] {
 					pattern = regexp.QuoteMeta(pattern)
 				} else {
@@ -489,8 +488,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			return outputErr
 		}
 		if searchErr != nil {
-			var ignoreErr *ripgrepIgnoreError
-			if errors.As(searchErr, &ignoreErr) {
+			if ignoreErr, ok := errors.AsType[*ripgrepIgnoreError](searchErr); ok {
 				return failure(ignoreErr)
 			}
 			searchFailure = failure(searchErr)

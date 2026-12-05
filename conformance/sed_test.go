@@ -62,7 +62,7 @@ func TestUnixSedSweep(t *testing.T) {
 	// generated matrix terminated so repeated printing has the same
 	// semantics across sed implementations.
 	inputs := []string{"a.txt", "dir/a.txt", "empty", "a.txt dir/a.txt", "dir/a.txt a.txt", "empty a.txt empty", "< dir/a.txt"}
-	for i := 0; i < 112; i++ {
+	for i := range 112 {
 		command := "sed"
 		if random.Intn(2) == 0 {
 			command += " -n"

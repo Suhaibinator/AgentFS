@@ -121,7 +121,7 @@ func (c *Client) endpoint(path string, query url.Values) (*url.URL, error) {
 	if err != nil || strings.ContainsAny(decoded, "\\\x00") {
 		return nil, errors.New("invalid SCM API path")
 	}
-	for _, part := range strings.Split(decoded, "/") {
+	for part := range strings.SplitSeq(decoded, "/") {
 		if part == "." || part == ".." {
 			return nil, errors.New("invalid SCM API path")
 		}
@@ -155,8 +155,7 @@ func (e *statusError) Error() string {
 
 // Status returns the API response status, or zero for other errors.
 func Status(err error) int {
-	var status *statusError
-	if errors.As(err, &status) {
+	if status, ok := errors.AsType[*statusError](err); ok {
 		return status.code
 	}
 	return 0

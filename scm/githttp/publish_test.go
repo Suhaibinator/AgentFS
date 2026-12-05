@@ -93,7 +93,7 @@ func TestPublishAgainstGitHTTPBackend(t *testing.T) {
 		IsAncestor: func(_ context.Context, candidate, tip string) (bool, error) {
 			log := git("", "-C", repo, "rev-list", "--parents", "-n", "2", tip)
 			var commits []scm.Commit
-			for _, line := range strings.Split(log, "\n") {
+			for line := range strings.SplitSeq(log, "\n") {
 				fields := strings.Fields(line)
 				commits = append(commits, scm.Commit{ID: fields[0], Parents: fields[1:]})
 			}
