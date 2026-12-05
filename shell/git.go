@@ -949,23 +949,32 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 	}
 	// Without a count, git log prints the whole history. A provider returns
 	// history in a stable order, so each larger request extends the last.
+	// Each asks for one commit more than it prints, which tells whether
+	// the history goes on.
 	printed := 0
-	for request := gitLogPage; ; request *= 2 {
+	for page := gitLogPage; ; page *= 2 {
+		request := page + 1
 		if limit >= 0 {
-			request = limit
+			page, request = limit, limit
 		}
 		commits, err := r.provider.Log(ctx, r.mount.Repository, r.mount.Commit, request)
 		if err != nil {
 			return err
 		}
-		for _, commit := range commits[min(printed, len(commits)):min(request, len(commits))] {
+		for _, commit := range commits[min(printed, len(commits)):min(page, len(commits))] {
 			if err := print(commit.ID, commit.Message, commit.Parents, commit.Author); err != nil {
 				return err
 			}
 			printed++
 		}
-		if limit >= 0 || len(commits) < request {
+		if limit >= 0 || len(commits) <= page {
 			return nil
+		}
+		// There is more to print. In git log | head, head reads what is
+		// printed so far before the next request, which is never made
+		// once head has all it wants.
+		if err := r.call.Flush(); err != nil {
+			return err
 		}
 	}
 }

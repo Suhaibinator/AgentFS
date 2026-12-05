@@ -29,6 +29,15 @@ var specialBuiltins = map[string]bool{
 	"exit": true, "set": true, "export": true, ".": true,
 }
 
+// pipeBuiltins are the commands that a real shell runs itself rather than
+// as a process, so a write of theirs to a finished pipeline reader ends the
+// shell that runs them: the builtins of builtinCommands, and echo, pwd and cd.
+var pipeBuiltins = map[string]bool{
+	":": true, "break": true, "continue": true, "return": true, "exit": true, "set": true, "export": true,
+	"test": true, "[": true, "printf": true, "read": true, "local": true, ".": true, "source": true,
+	"echo": true, "pwd": true, "cd": true,
+}
+
 // exitBuiltin stops the script, or the pipeline element running it, with the
 // given status or, without an operand, the status of the previous command.
 func exitBuiltin(_ context.Context, c *Call) error {

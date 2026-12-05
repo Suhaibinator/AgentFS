@@ -13,6 +13,11 @@ var ErrExecutionLimit = errors.New("shell execution limit exceeded")
 
 type stepBudget struct {
 	used, limit int
+	// running is the pipeline stage that has control, or nil outside
+	// pipelines, and stages counts those started and not finished. The
+	// budget is the one object every shell of a script shares.
+	running *stage
+	stages  int
 }
 
 func (b *stepBudget) take(ctx context.Context) error {
@@ -23,6 +28,13 @@ func (b *stepBudget) take(ctx context.Context) error {
 		return fmt.Errorf("%w: step budget exhausted (%d steps)", ErrExecutionLimit, b.limit)
 	}
 	b.used++
+	if st := b.running; st != nil {
+		// A stage of a pipeline that has stopped takes no further step.
+		if err := st.stopError(); err != nil {
+			return err
+		}
+		st.timeSlice(b.used)
+	}
 	return nil
 }
 
@@ -64,12 +76,13 @@ func isShellFlow(err error) bool {
 	_, exiting := errors.AsType[exitRequest](err)
 	_, returning := errors.AsType[returnRequest](err)
 	_, jumping := errors.AsType[loopRequest](err)
-	return exiting || returning || jumping
+	return exiting || returning || jumping || isBrokenPipe(err)
 }
 
-// Pipeline stages and substitutions run synchronously in a shell with its own
-// variables, functions, options and working directory. The virtual filesystem,
-// step budget and parsed-source cache are shared with the invoking shell.
+// Substitutions run synchronously in a shell with its own variables,
+// functions, options and working directory, as pipeline stages do in turns
+// (see pipe.go). The virtual filesystem, step budget and parsed-source cache
+// are shared with the invoking shell.
 func (r *runner) subshell() (*runner, func()) {
 	state := r.fsys.State
 	cwd, env, functions := state.Cwd, state.Env, state.Functions
@@ -82,6 +95,10 @@ func (r *runner) subshell() (*runner, func()) {
 func subshellStatus(code int, err error) (int, error) {
 	if isLimitError(err) {
 		return 1, err
+	}
+	if isBrokenPipe(err) {
+		// A builtin wrote to a finished reader: SIGPIPE ends this shell.
+		return brokenPipeStatus, nil
 	}
 	if exit, ok := errors.AsType[exitRequest](err); ok {
 		return exit.status, nil
@@ -96,8 +113,10 @@ func subshellStatus(code int, err error) (int, error) {
 	return code, err
 }
 
+// isLimitError reports an error that stops the script: a limit, or the end
+// of a pipeline that another stage's such error stopped.
 func isLimitError(err error) bool {
-	return errors.Is(err, ErrExecutionLimit) || errors.Is(err, ErrIntermediateLimit)
+	return errors.Is(err, ErrExecutionLimit) || errors.Is(err, ErrIntermediateLimit) || errors.Is(err, errPipelineStopped)
 }
 
 func (r *runner) expansion(call *Call) expansion {
@@ -119,7 +138,7 @@ func (r *runner) expansion(call *Call) expansion {
 			io.stdout = checked(buffer)
 			code, err := child.list(ctx, body, io, status, false)
 			code, err = subshellStatus(code, err)
-			return buffer.String(), code, errors.Join(err, io.stdout.err, io.stderr.err)
+			return buffer.String(), code, errors.Join(err, io.stdout.err, writeFailure(io.stderr))
 		},
 	}
 }
