@@ -353,7 +353,8 @@ func (r gitRepo) status(ctx context.Context, format string) error {
 		if len(lines) == 0 {
 			return
 		}
-		text.WriteString(title + ":\n")
+		text.WriteString(title)
+		text.WriteString(":\n")
 		for _, hint := range hints {
 			fmt.Fprintf(&text, "  (use \"%s)\n", hint)
 		}
