@@ -197,6 +197,10 @@ Output matches `gh` without a terminal: tab-separated tables without headers, `k
 
 The service records a prepare time and an invocation identity before it runs a command. If a worker retries an invocation, `gh` checks for its earlier writes and does not repeat them. A retried `pr create` that finds the same head and base with a matching title and body reports the existing pull request. A retried comment or issue matches an identical item by the same account created after the prepare time, allowing 30 seconds of clock skew (`Config.ClockSkew`). Edits, ready, review and merge first compare the current state.
 
+`gh run view --log` and `--log-failed` download Actions logs only after the host calls `WithActionsLogs` on the GitHub provider. GitHub answers a log request with a redirect to a signed storage URL. The provider follows it only to the API origin or a trusted storage origin, which defaults to `*.actions.githubusercontent.com` and `*.blob.core.windows.net` for github.com. It uses a download client that sends no credentials, and errors never include the signed URL. Log output stops at `Config.MaxOutput` with a notice on stderr.
+
+`gh api` sends GET requests only, to `repos/OWNER/REPO/...` paths of authorized repositories. `{owner}`, `{repo}` and `{branch}` expand from the current mount. `--paginate`, `--slurp`, `--jq`, `--template`, `--include` and `--silent` work as in gh. Pagination follows only links within the same repository. `-H` can set only `Accept`, to one of GitHub's media types. Other methods, `-f`, `-F`, `--input`, `--hostname`, GraphQL, absolute URLs and other paths are refused. Redirects are not followed. `--include` shows only an allowlist of response headers, so OAuth scope and token expiration headers stay hidden. JSON responses have control characters replaced with caret notation, as gh does.
+
 Output formats, `--json` field names and help text follow GitHub CLI v2.106.1 (MIT license). The template helpers port go-gh v2.17.1 (MIT license).
 
 ## Register the tool and bind session storage

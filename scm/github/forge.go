@@ -40,6 +40,8 @@ type forgeState struct {
 
 	mu     sync.Mutex
 	cached *scm.Actor
+	// logs enables Actions log downloads (forge_runs.go); guarded by mu.
+	logs *logDownloads
 }
 
 // graphQLRoot returns the root that "/graphql" is appended to. GitHub
