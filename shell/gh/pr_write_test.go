@@ -7,6 +7,7 @@ package gh
 import (
 	"bytes"
 	"context"
+	"io/fs"
 	"slices"
 	"strings"
 	"testing"
@@ -97,7 +98,15 @@ func (p branchProvider) Branches(_ context.Context, repo string) ([]string, erro
 func (p branchProvider) Resolve(_ context.Context, repo, ref string) (string, error) {
 	p.server.Lock()
 	defer p.server.Unlock()
-	return p.server.Repo(repo).Branches[ref], nil
+	// Git checkout resolves qualified refs; the fake model has branches only.
+	if strings.HasPrefix(ref, "refs/tags/") {
+		return "", fs.ErrNotExist
+	}
+	id, ok := p.server.Repo(repo).Branches[strings.TrimPrefix(ref, "refs/heads/")]
+	if !ok {
+		return "", fs.ErrNotExist
+	}
+	return id, nil
 }
 
 // runSwitching runs script with a provider that can switch branches.
@@ -673,16 +682,16 @@ func TestPRCheckout(t *testing.T) {
 	seedPull(e)
 	e.setBranch("/repo", "main")
 	e.server.ResetRequests()
-	e.expectSwitching("gh pr checkout 1", "", "Switched to branch \"feature\"\n", 0)
+	e.expectSwitching("gh pr checkout 1", "Your branch is up to date with 'origin/feature'.\n", "Switched to branch 'feature'\n", 0)
 	if m := e.state.Mounts["/repo"]; m.Branch != "feature" || m.Commit != strings.Repeat("b", 40) {
 		t.Errorf("mount %+v", m)
 	}
 	// Already on the branch: gh fast-forwards it (git merge --ff-only).
 	e.expectSwitching("gh pr co https://github.com/octo/hello/pull/1", "Already up to date.\n", "", 0)
 	e.setBranch("/repo", "main")
-	e.expectSwitching("gh pr checkout feature", "", "Switched to branch \"feature\"\n", 0)
+	e.expectSwitching("gh pr checkout feature", "Your branch is up to date with 'origin/feature'.\n", "Switched to branch 'feature'\n", 0)
 	e.setBranch("/repo", "main")
-	e.expectSwitching("gh pr checkout -R octo/hello 1", "", "Switched to branch \"feature\"\n", 0)
+	e.expectSwitching("gh pr checkout -R octo/hello 1", "Your branch is up to date with 'origin/feature'.\n", "Switched to branch 'feature'\n", 0)
 	e.expectWrites()
 
 	e.setBranch("/repo", "main")

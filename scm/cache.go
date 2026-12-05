@@ -73,6 +73,11 @@ func (c *objectCache) PublishAuthor(repo string) (string, string, bool) {
 // operations are not cached and keep the wrapped provider's authorization.
 func (c *objectCache) Forge() (Forge, bool) { return AsForge(c.Provider) }
 
+// Tags forwards to the wrapped provider, which applies its own access policy.
+func (c *objectCache) Tags(ctx context.Context, repo string) ([]Tag, error) {
+	return ListTags(ctx, c.Provider, repo)
+}
+
 func (c *objectCache) PrepareSearch(ctx context.Context, repo, commit string) error {
 	preparer, ok := c.Provider.(SearchPreparer)
 	if !ok {

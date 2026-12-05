@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"path"
 	"strconv"
 	"strings"
@@ -203,19 +204,22 @@ const (
 	binaryGrep
 )
 
-// splitSearchLines splits text into lines without their terminators.
-func splitSearchLines(data []byte, terminators string) []string {
-	var lines []string
-	for len(data) > 0 {
-		end := bytes.IndexAny(data, terminators)
-		if end < 0 {
-			lines = append(lines, string(data))
-			break
+// splitSearchLines yields lines without their terminators as the search needs them.
+func splitSearchLines(data []byte, terminators string) iter.Seq2[int, string] {
+	return func(yield func(int, string) bool) {
+		rest := data
+		for i := 0; len(rest) > 0; i++ {
+			end := bytes.IndexAny(rest, terminators)
+			if end < 0 {
+				yield(i, string(rest))
+				return
+			}
+			if !yield(i, string(rest[:end])) {
+				return
+			}
+			rest = rest[end+1:]
 		}
-		lines = append(lines, string(data[:end]))
-		data = data[end+1:]
 	}
-	return lines
 }
 
 const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]

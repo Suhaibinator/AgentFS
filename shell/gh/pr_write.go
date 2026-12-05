@@ -22,6 +22,7 @@ package gh
 // close and reopen read the current state and skip work already done.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -338,11 +339,17 @@ func presentFold(want, have []string) []string {
 }
 
 // switchMountQuietly switches the current mount to branch with git
-// checkout's preconditions, discarding its output.
+// switch's preconditions, discarding its progress output. Git's diagnostics
+// are passed through when the switch fails.
 func switchMountQuietly(ctx context.Context, inv *Invocation, branch string) error {
+	var diagnostics bytes.Buffer
 	call := *inv.Call
-	call.Stdout = io.Discard
-	return shell.CheckoutBranch(ctx, &call, branch)
+	call.Stdout, call.Stderr = io.Discard, &diagnostics
+	err := shell.CheckoutBranch(ctx, &call, branch)
+	if err != nil {
+		_, _ = inv.Stderr.Write(diagnostics.Bytes())
+	}
+	return err
 }
 
 // ---- gh pr create ----
@@ -1366,9 +1373,8 @@ func setupPRCheckout(f *FlagSet) Runner {
 			// request's head (git merge --ff-only), printing git's output.
 			return shell.FastForwardBranch(ctx, inv.Call)
 		}
-		// git reports checkout progress on standard error.
-		call := *inv.Call
-		call.Stdout = inv.Stderr
-		return shell.CheckoutBranch(ctx, &call, pr.HeadRefName)
+		// gh runs git switch with its own streams: progress goes to
+		// standard error and the tracking line to standard output.
+		return shell.CheckoutBranch(ctx, inv.Call, pr.HeadRefName)
 	}
 }

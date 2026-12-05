@@ -26,7 +26,10 @@ type Provider struct {
 	publishers sync.Map
 }
 
-var _ scm.Provider = (*Provider)(nil)
+var (
+	_ scm.Provider  = (*Provider)(nil)
+	_ scm.TagLister = (*Provider)(nil)
+)
 
 // New constructs a GitLab provider. baseURL is the REST API root, including
 // /api/v4. An empty URL selects GitLab.com. A nil HTTP client uses the default
@@ -230,6 +233,33 @@ func (p *Provider) Branches(ctx context.Context, repo string) ([]string, error) 
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// Tags lists the project's tags with the commits they point to, sorted by
+// name. It skips tags whose names fail scm.ValidTagName.
+func (p *Provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
+	type tag struct {
+		Name   string `json:"name"`
+		Commit struct {
+			ID string `json:"id"`
+		} `json:"commit"`
+	}
+	records, err := list[tag](ctx, p, repositoryPath(repo)+"/tags", make(url.Values), 0)
+	if err != nil {
+		return nil, err
+	}
+	tags := make([]scm.Tag, 0, len(records))
+	for _, record := range records {
+		if strings.ContainsAny(record.Commit.ID, "/\x00") {
+			return nil, fmt.Errorf("GitLab returned an invalid commit for tag %q", record.Name)
+		}
+		if !scm.ValidTagName(record.Name) {
+			continue
+		}
+		tags = append(tags, scm.Tag{Name: record.Name, Commit: record.Commit.ID})
+	}
+	sort.Slice(tags, func(i, j int) bool { return tags[i].Name < tags[j].Name })
+	return tags, nil
 }
 
 func (p *Provider) Log(ctx context.Context, repo, commit string, limit int) ([]scm.Commit, error) {

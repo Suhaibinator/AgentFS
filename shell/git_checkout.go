@@ -9,8 +9,9 @@ import (
 
 // CheckoutBranch switches the Git mount containing the current directory to
 // an existing remote branch, with the same preconditions and output as git
-// checkout BRANCH: the index must be empty, no commits may be unpublished,
-// and the working tree must be clean. Host-registered commands such as gh pr
+// switch BRANCH: the index must be empty, no commits may be unpublished, and
+// the working tree must be clean. Unlike git checkout, it never detaches at a
+// tag or commit of the same name. Host-registered commands such as gh pr
 // checkout use it.
 func CheckoutBranch(ctx context.Context, call *Call, branch string) error {
 	root, mount, ok := call.FS.MountFor(call.FS.Abs("."))
@@ -21,7 +22,7 @@ func CheckoutBranch(ctx context.Context, call *Call, branch string) error {
 	if r.provider == nil {
 		return errors.New("Git provider unavailable")
 	}
-	return r.checkout(ctx, branch)
+	return r.checkout(ctx, "switch", []string{"--", branch})
 }
 
 // UncommittedChangeCount returns the number of entries git status

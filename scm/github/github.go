@@ -27,7 +27,10 @@ type Provider struct {
 	forge      forgeState
 }
 
-var _ scm.Provider = (*Provider)(nil)
+var (
+	_ scm.Provider  = (*Provider)(nil)
+	_ scm.TagLister = (*Provider)(nil)
+)
 
 // New uses api.github.com when baseURL is empty. An enterprise API root
 // typically ends with /api/v3. A nil client uses the default HTTP transport.
@@ -110,12 +113,20 @@ func (p *Provider) Resolve(ctx context.Context, repo, ref string) (string, error
 		}
 		return result[0].id()
 	}
-	ref = strings.TrimPrefix(ref, "refs/")
-	if ref == "" || ref == "." || ref == ".." {
+	// GitHub resolves heads/B but answers tags/T with 422, so a tag keeps its
+	// full refs/tags/ name.
+	if !strings.HasPrefix(ref, "refs/tags/") {
+		ref = strings.TrimPrefix(ref, "refs/")
+	}
+	if ref == "" || ref == "." || ref == ".." || ref == "refs/tags/" {
 		return "", fs.ErrInvalid
 	}
 	var resolved object
 	_, err = p.request(ctx, http.MethodGet, endpoint+"/commits/"+url.PathEscape(ref), url.Values{"per_page": {"1"}}, nil, &resolved)
+	if rest.Status(err) == http.StatusUnprocessableEntity {
+		// GitHub reports an unknown commit ID as unprocessable.
+		err = fmt.Errorf("%w: %w", fs.ErrNotExist, err)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -298,6 +309,41 @@ func (p *Provider) Branches(ctx context.Context, repo string) ([]string, error) 
 		if !hasNext(header) {
 			sort.Strings(branches)
 			return branches, nil
+		}
+	}
+}
+
+// Tags lists the repository's tags with the commits they point to, sorted by
+// name. It skips tags whose names fail scm.ValidTagName.
+func (p *Provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
+	endpoint, err := repoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{"per_page": {"100"}}
+	var tags []scm.Tag
+	for page := 1; ; page++ {
+		query.Set("page", strconv.Itoa(page))
+		var batch []struct {
+			Name   string `json:"name"`
+			Commit object `json:"commit"`
+		}
+		header, err := p.request(ctx, http.MethodGet, endpoint+"/tags", query, nil, &batch)
+		if err != nil {
+			return nil, err
+		}
+		for _, tag := range batch {
+			if tag.Commit.SHA != "" && !validSegment(tag.Commit.SHA) {
+				return nil, fmt.Errorf("github returned an invalid commit for tag %q", tag.Name)
+			}
+			if !scm.ValidTagName(tag.Name) {
+				continue
+			}
+			tags = append(tags, scm.Tag{Name: tag.Name, Commit: tag.Commit.SHA})
+		}
+		if !hasNext(header) {
+			sort.Slice(tags, func(i, j int) bool { return tags[i].Name < tags[j].Name })
+			return tags, nil
 		}
 	}
 }

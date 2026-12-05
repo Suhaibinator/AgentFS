@@ -12,11 +12,12 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
 // StateVersion identifies the JSON representation written for sessions.
-const StateVersion = 3
+const StateVersion = 4
 
 // Node kinds used by the working tree, index and local commits.
 const (
@@ -56,12 +57,34 @@ func (s State) MarshalJSON() ([]byte, error) {
 }
 
 // Mount binds a path to a repository at an immutable remote commit.
-// Branch is the optional remote ref used for publication.
+// Branch is the optional remote ref used for publication. A mount without
+// a branch has a detached HEAD. DetachedAt then optionally names the ref it
+// was checked out from, such as "v1.0" or "refs/heads/main"; Git shows the
+// abbreviated commit when it is empty.
 type Mount struct {
 	Provider   string `json:"provider"`
 	Repository string `json:"repository"`
 	Commit     string `json:"commit"`
 	Branch     string `json:"branch,omitempty"`
+	DetachedAt string `json:"detached_at,omitempty"`
+}
+
+// maxDetachedLabel bounds the ref name recorded for a detached HEAD.
+const maxDetachedLabel = 1024
+
+// ValidDetachedLabel reports whether label can be recorded as a mount's
+// DetachedAt: valid UTF-8 of at most 1024 bytes without spaces or control
+// characters.
+func ValidDetachedLabel(label string) bool {
+	if len(label) > maxDetachedLabel || !utf8.ValidString(label) {
+		return false
+	}
+	for _, c := range label {
+		if c == ' ' || unicode.IsControl(c) {
+			return false
+		}
+	}
+	return true
 }
 
 // Node represents a directory, file version or deletion. File nodes carry a
@@ -241,7 +264,7 @@ func (s *State) validateNode(p string, node Node) error {
 
 func validateStateVersion(version int) error {
 	switch version {
-	case 1, 2, StateVersion:
+	case 1, 2, 3, StateVersion:
 		return nil
 	default:
 		return fmt.Errorf("unsupported session version %d", version)
@@ -284,6 +307,9 @@ func (s *State) Validate() error {
 	for root, mount := range s.Mounts {
 		if !validStatePath(root) || mount.Provider == "" || mount.Repository == "" || mount.Commit == "" || inDeviceDir(root) {
 			return fmt.Errorf("invalid mount %q", root)
+		}
+		if mount.DetachedAt != "" && (mount.Branch != "" || !ValidDetachedLabel(mount.DetachedAt)) {
+			return fmt.Errorf("invalid detached HEAD label at mount %q", root)
 		}
 		if root != "/" {
 			if outer, ok := s.containingMount(path.Dir(root)); ok {

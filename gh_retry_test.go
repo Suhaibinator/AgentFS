@@ -160,7 +160,7 @@ func TestRetryAdoptsOwnComment(t *testing.T) {
 func TestRetryCloseDeleteBranch(t *testing.T) {
 	s := newGHSession(t, gh.Config{Enable: []string{"pr close", "pr close --delete-branch"}})
 	k := killable(t, s)
-	s.expect("gh pr checkout 1", 0, "Switched to branch \"fix-sum\"\n")
+	s.expect("gh pr checkout 1", 0, "Switched to branch 'fix-sum'\nYour branch is up to date with 'origin/fix-sum'.\n")
 	const cmd = "gh pr close 1 --delete-branch -c Superseded; git status | head -1"
 	crash(t, s, k, "close", cmd, false, func(method, path, _ string) bool {
 		return method == "DELETE" && strings.Contains(path, "/git/refs/")
@@ -234,7 +234,7 @@ func TestRetryCreateThenClose(t *testing.T) {
 // does, so a later push does not fail with "branch has moved".
 func TestPRCheckoutFastForwards(t *testing.T) {
 	s := newGHSession(t, gh.Config{})
-	s.expect("gh pr checkout 1", 0, "Switched to branch \"fix-sum\"\n")
+	s.expect("gh pr checkout 1", 0, "Switched to branch 'fix-sum'\nYour branch is up to date with 'origin/fix-sum'.\n")
 	s.expect("gh pr checkout 1", 0, "Already up to date.\n")
 	ctx := context.Background()
 	tip, _ := s.remote.Resolve(ctx, "octo/hello", "fix-sum")

@@ -25,6 +25,7 @@ type gitResult struct {
 	output      string
 	diagnostics string
 	ok          bool
+	code        int
 }
 
 type gitOracle struct {
@@ -139,7 +140,11 @@ func (g *gitOracle) local(dir string, args ...string) gitResult {
 	if ctx.Err() != nil || (err != nil && (!errors.As(err, &exit) || exit.ExitCode() < 0)) {
 		g.t.Fatalf("local Git %v: execution failed: %v (context: %v)", args, err, ctx.Err())
 	}
-	return gitResult{output.data.String(), diagnostics.data.String(), err == nil}
+	code := 0
+	if err != nil {
+		code = exit.ExitCode()
+	}
+	return gitResult{output.data.String(), diagnostics.data.String(), err == nil, code}
 }
 
 func gitShellQuote(s string) string {
@@ -163,7 +168,7 @@ func (g *gitOracle) command(args ...string) gitResult {
 	if err := g.virtual.State.Validate(); err != nil {
 		g.t.Fatalf("virtual Git %v corrupted state: %v", args, err)
 	}
-	return gitResult{output.data.String(), diagnostics.data.String(), code == 0}
+	return gitResult{output.data.String(), diagnostics.data.String(), code == 0, code}
 }
 
 func (g *gitOracle) require(r gitResult) string {

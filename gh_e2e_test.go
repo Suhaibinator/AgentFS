@@ -215,7 +215,7 @@ func TestGHAgentSessionEndToEnd(t *testing.T) {
 	s.expect("gh api 'repos/{owner}/{repo}/pulls/1' --jq .head.ref", 0, "fix-sum\n")
 
 	// Fix: check out the pull request, edit, commit and push with git.
-	s.expect("gh pr checkout 1", 0, "Switched to branch \"fix-sum\"\n")
+	s.expect("gh pr checkout 1", 0, "Switched to branch 'fix-sum'\nYour branch is up to date with 'origin/fix-sum'.\n")
 	s.expect("cat calc/calc.go", 0, buggyCalc)
 	s.expect("printf 'package calc\\n\\nfunc Sum(a, b int) int { return a + b }\\n' > calc/calc.go && git add calc/calc.go && git commit -m 'Fix off-by-one in Sum'", 0, "~Fix off-by-one in Sum")
 	// Commenting does not need the local commit to be pushed.
@@ -326,7 +326,7 @@ func TestGHCommandSurfaceThroughService(t *testing.T) {
 		{"gh pr merge 1 --squash --delete-branch", 1, "gh pr merge --delete-branch is not allowed: the host has not enabled it for this session\n"},
 		{"gh pr create", 1, "~must provide `--title` and `--body` (or `--fill` or `fill-first` or `--fillverbose`) when not running interactively\n\nUsage:  gh pr create [flags]\n"},
 		{"gh pr create --web", 1, "--web is not supported in AgentFS because there is no browser; omit --web to print the result\n"},
-		{"gh pr checkout 1", 0, "Switched to branch \"fix-sum\"\n"},
+		{"gh pr checkout 1", 0, "Switched to branch 'fix-sum'\nYour branch is up to date with 'origin/fix-sum'.\n"},
 
 		{"gh issue create --title 'Sum overflows' --body 'Large inputs overflow.'", 0, issueURL + "\n"},
 		{"gh issue list", 0, "~2\tOPEN\tSum overflows\t"},

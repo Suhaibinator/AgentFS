@@ -22,7 +22,7 @@ import (
 
 func gitCommands() map[string]Command { return map[string]Command{"git": runGit} }
 
-var gitSubcommands = []string{"status", "diff", "log", "show", "branch", "checkout", "add", "commit", "push"}
+var gitSubcommands = []string{"status", "diff", "log", "show", "branch", "tag", "checkout", "switch", "add", "commit", "push"}
 
 const (
 	gitAddUsage = "Use git add <path> or git add -A"
@@ -80,11 +80,10 @@ func runGit(ctx context.Context, call *Call) error {
 			return gitArgumentError(subcommand, args, "git branch --list")
 		}
 		return r.branch(ctx)
-	case "checkout":
-		if len(args) != 1 || strings.HasPrefix(args[0], "-") {
-			return gitArgumentError(subcommand, args, "git checkout branch")
-		}
-		return r.checkout(ctx, args[0])
+	case "tag":
+		return r.tag(ctx, args)
+	case "checkout", "switch":
+		return r.checkout(ctx, subcommand, args)
 	case "add":
 		return r.add(ctx, args)
 	case "commit":
@@ -377,21 +376,9 @@ func (r gitRepo) status(ctx context.Context, format string) error {
 	}
 	var text strings.Builder
 	if r.mount.Branch == "" {
-		fmt.Fprintf(&text, "HEAD detached at %s\n", r.mount.Commit)
+		fmt.Fprintf(&text, "HEAD detached at %s\n", gitHeadLabel(r.mount))
 	} else {
-		// The mount's published branch is the upstream; status does not fetch.
-		fmt.Fprintf(&text, "On branch %s\n", r.mount.Branch)
-		upstream := "origin/" + r.mount.Branch
-		switch ahead := len(r.call.FS.State.Pending[r.root]); ahead {
-		case 0:
-			fmt.Fprintf(&text, "Your branch is up to date with '%s'.\n\n", upstream)
-		default:
-			plural := "s"
-			if ahead == 1 {
-				plural = ""
-			}
-			fmt.Fprintf(&text, "Your branch is ahead of '%s' by %d commit%s.\n  (use \"git push\" to publish your local commits)\n\n", upstream, ahead, plural)
-		}
+		fmt.Fprintf(&text, "On branch %s\n%s\n", r.mount.Branch, gitTracking(r.mount.Branch, len(r.call.FS.State.Pending[r.root])))
 	}
 	var stagedChanges, unstaged []gitStatusEntry
 	deleted := false
@@ -671,6 +658,9 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 }
 
 func (r gitRepo) commit(ctx context.Context, message string) error {
+	if r.mount.Branch == "" {
+		return fmt.Errorf("cannot commit: HEAD is detached at %s and this workspace cannot create a branch to hold the commit. Switch to a branch first with git switch <branch>", gitHeadLabel(r.mount))
+	}
 	index := r.index()
 	if len(index) == 0 {
 		return fmt.Errorf("nothing staged to commit")
@@ -700,13 +690,13 @@ func (r gitRepo) commit(ctx context.Context, message string) error {
 			delete(state.Overlay, p)
 		}
 	}
-	fmt.Fprintf(r.call.Stdout, "[%s %.12s] %s\n", r.mount.Branch, id, gitSubject(message))
+	fmt.Fprintf(r.call.Stdout, "[%s %s] %s\n", r.mount.Branch, gitAbbrev(id), gitSubject(message))
 	return nil
 }
 
 func (r gitRepo) push(ctx context.Context) error {
 	if r.mount.Branch == "" {
-		return fmt.Errorf("cannot push a detached HEAD")
+		return fmt.Errorf("cannot push a detached HEAD. Switch to a branch with git switch <branch>")
 	}
 	state := r.call.FS.State
 	if len(state.Pending[r.root]) == 0 {
@@ -751,7 +741,7 @@ func (r gitRepo) branch(ctx context.Context) error {
 	}
 	sort.Strings(branches)
 	if r.mount.Branch == "" {
-		fmt.Fprintf(r.call.Stdout, "* (HEAD detached at %s)\n", r.mount.Commit)
+		fmt.Fprintf(r.call.Stdout, "* (HEAD detached at %s)\n", gitHeadLabel(r.mount))
 	}
 	for _, branch := range branches {
 		marker := " "
@@ -761,39 +751,6 @@ func (r gitRepo) branch(ctx context.Context) error {
 		fmt.Fprintf(r.call.Stdout, "%s %s\n", marker, branch)
 	}
 	return nil
-}
-
-func (r gitRepo) checkout(ctx context.Context, branch string) error {
-	if branch == r.mount.Branch {
-		fmt.Fprintf(r.call.Stdout, "Already on %q\n", branch)
-		return nil
-	}
-	if len(r.call.FS.State.Pending[r.root]) != 0 || len(r.index()) != 0 {
-		return fmt.Errorf("checkout requires an empty index and no unpublished commits")
-	}
-	if p, err := r.firstLocalChange(ctx); err != nil {
-		return err
-	} else if p != "" {
-		return fmt.Errorf("checkout would overwrite local changes: %s", r.relative(p))
-	}
-	branches, err := r.provider.Branches(ctx, r.mount.Repository)
-	if err != nil {
-		return err
-	}
-	for _, name := range branches {
-		if name == branch {
-			commit, err := r.provider.Resolve(ctx, r.mount.Repository, branch)
-			if err != nil {
-				return err
-			}
-			if err := r.pin(ctx, commit, branch); err != nil {
-				return err
-			}
-			fmt.Fprintf(r.call.Stdout, "Switched to branch %q\n", branch)
-			return nil
-		}
-	}
-	return fmt.Errorf("unknown branch %q. Use git branch --list to find an existing branch", branch)
 }
 
 // firstLocalChange returns the first path of the mount that differs between
@@ -811,40 +768,13 @@ func (r gitRepo) firstLocalChange(ctx context.Context) (string, error) {
 	return "", nil
 }
 
-// pin points the mount at commit on branch and drops its local overlay. The
-// current directory must exist at commit.
-func (r gitRepo) pin(ctx context.Context, commit, branch string) error {
-	state := r.call.FS.State
-	if state.Cwd != r.root {
-		if _, err := r.provider.ReadDir(ctx, r.mount.Repository, commit, r.relative(state.Cwd)); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("branch %q does not contain the current directory %s", branch, state.Cwd)
-			}
-			return err
-		}
-	}
-	r.mount.Commit, r.mount.Branch = commit, branch
-	state.Mounts[r.root] = r.mount
-	for p := range state.Overlay {
-		if r.owns(p) {
-			delete(state.Overlay, p)
-		}
-	}
-	for p := range state.Modified {
-		if r.owns(p) {
-			delete(state.Modified, p)
-		}
-	}
-	return nil
-}
-
 // fastForward moves a clean mount on its branch to the branch's remote tip,
 // as git merge --ff-only with the remote branch does after a fetch.
 func (r gitRepo) fastForward(ctx context.Context) error {
 	if r.mount.Branch == "" {
 		return errors.New("the mount is not on a branch")
 	}
-	tip, err := r.provider.Resolve(ctx, r.mount.Repository, r.mount.Branch)
+	tip, err := r.provider.Resolve(ctx, r.mount.Repository, "refs/heads/"+r.mount.Branch)
 	if err != nil {
 		return err
 	}
@@ -863,11 +793,13 @@ func (r gitRepo) fastForward(ctx context.Context) error {
 	} else if p != "" {
 		return fmt.Errorf("cannot fast-forward: local changes would be overwritten: %s", r.relative(p))
 	}
-	old := r.mount.Commit
-	if err := r.pin(ctx, tip, r.mount.Branch); err != nil {
+	old := r.mount
+	next := old
+	next.Commit, next.DetachedAt = tip, ""
+	if err := r.switchMount(ctx, next, nil); err != nil {
 		return err
 	}
-	fmt.Fprintf(r.call.Stdout, "Updating %s..%s\nFast-forward\n", shortCommit(old), shortCommit(tip))
+	fmt.Fprintf(r.call.Stdout, "Updating %s..%s\nFast-forward\n", shortCommit(old.Commit), shortCommit(tip))
 	return nil
 }
 
@@ -919,7 +851,7 @@ func gitSubject(message string) string {
 // printCommit prints a commit in git's medium format, or as one line.
 func (r gitRepo) printCommit(id, message string, author scm.Signature, oneLine bool) error {
 	if oneLine {
-		_, err := fmt.Fprintf(r.call.Stdout, "%.12s %s\n", id, gitSubject(message))
+		_, err := fmt.Fprintf(r.call.Stdout, "%s %s\n", gitAbbrev(id), gitSubject(message))
 		return err
 	}
 	identity := "(unknown)"

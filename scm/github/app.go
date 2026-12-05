@@ -46,6 +46,11 @@ type Installation struct {
 	tokens  *installationTokens
 }
 
+var (
+	_ scm.Provider  = (*Installation)(nil)
+	_ scm.TagLister = (*Installation)(nil)
+)
+
 // NewInstallation constructs a provider. The first authenticated request
 // exchanges an App JWT for an installation token; tokens are kept in memory.
 func NewInstallation(config InstallationConfig) (*Installation, error) {

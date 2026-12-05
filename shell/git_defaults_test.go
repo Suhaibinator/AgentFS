@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"io"
 	"io/fs"
 	"strings"
 	"testing"
@@ -107,7 +108,7 @@ func TestGitIgnoreAndUntrackedDirectories(t *testing.T) {
 		t.Errorf("status = %q, want %q", got, want)
 	}
 	var out strings.Builder
-	err := runGit(ctx, &Call{FS: filesystem, Args: []string{"add", "a.log", "dir/file.txt", "build/deep"}, Stdout: &out})
+	err := runGit(ctx, &Call{FS: filesystem, Args: []string{"add", "a.log", "dir/file.txt", "build/deep"}, Stdout: &out, Stderr: io.Discard})
 	if err == nil || !strings.Contains(err.Error(), "a.log\nbuild\n") {
 		t.Errorf("adding ignored paths = %v, want a report naming a.log and build", err)
 	}

@@ -2,7 +2,6 @@
 package agentfs
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -223,7 +222,9 @@ func (s *Service) snapshot(state *vfs.State) ([]byte, error) {
 	if err := state.Validate(); err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(state)
+	// State already returns complete snapshot JSON. Passing it through
+	// json.Marshal again copies and reformats the entire blob payload.
+	data, err := state.MarshalJSON()
 	if err != nil {
 		return nil, err
 	}
@@ -242,6 +243,8 @@ func (s *Service) run(ctx context.Context, scope session.Scope, head uint64, req
 	if err := json.Unmarshal(previous, &state); err != nil {
 		return 0, nil, fmt.Errorf("decode workspace attachment: %w", err)
 	}
+	// Keep only the identity of the old snapshot while running the command.
+	previousSize, previousHash := len(previous), sha256.Sum256(previous)
 	var providers map[string]scm.Provider
 	if s.Providers != nil {
 		providers, err = s.Providers(ctx, scope)
@@ -280,7 +283,7 @@ func (s *Service) run(ctx context.Context, scope session.Scope, head uint64, req
 		fmt.Fprintf(capture.Stderr(), "exec: %v. The previous workspace snapshot is still current.\n", err)
 	case err != nil:
 		return 0, nil, err
-	case !bytes.Equal(snapshot, previous):
+	case len(snapshot) != previousSize || sha256.Sum256(snapshot) != previousHash:
 		head, err = s.Attachments.Put(ctx, scope, session.StateKind, snapshot)
 		if err != nil {
 			return 0, nil, err
