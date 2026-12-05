@@ -42,6 +42,103 @@ func TestGitVersionCompareMatchesGitOrder(t *testing.T) {
 	}
 }
 
+// gitVersionNamedOrder is real git's v:refname order of common release
+// names. Without versionsort.suffix, a pre-release such as v2.0-rc1 sorts
+// after v2.0, and a run of zeros sorts after a longer fraction that it starts
+// (001 before 00).
+var gitVersionNamedOrder = strings.Fields(`000 001 00 01 0 1 1.001 1.00 1.01 1.0 1.0-rc1 1.0.1 1.1
+2.0 10.0 a a001 a00 a01 a0 a1 a2 a10 v0.9 v1.00 v1.010 v1.09 v1.0 v1.1 v1.2 v1.9 v1.10 v1.10.1
+v2.0 v2.0-beta v2.0-rc1 v2.0-rc2 v2.0-rc10 v2.0.0 v10.0`)
+
+func sign(n int) int {
+	switch {
+	case n < 0:
+		return -1
+	case n > 0:
+		return 1
+	}
+	return 0
+}
+
+// Every pair in a git-ordered corpus, not only neighbours, must compare in
+// git's order.
+func TestGitVersionCompareAgreesWithGitPairwise(t *testing.T) {
+	for _, corpus := range [][]string{gitVersionOrder, gitVersionNamedOrder} {
+		for i, a := range corpus {
+			for j, b := range corpus {
+				if got, want := sign(gitVersionCompare(a, b)), sign(i-j); got != want {
+					t.Errorf("gitVersionCompare(%q, %q) has sign %d, want %d", a, b, got, want)
+				}
+			}
+		}
+		names := slices.Clone(corpus)
+		rand.New(rand.NewSource(2)).Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] })
+		slices.SortFunc(names, gitVersionCompare)
+		if !slices.Equal(names, corpus) {
+			t.Errorf("version order:\n got %q\nwant %q", names, corpus)
+		}
+	}
+}
+
+// versionLikeNames returns distinct names built from digits (zeros most
+// often), separators and letters, which reach every branch of the
+// comparison.
+func versionLikeNames(seed int64, n int) []string {
+	const alphabet = "00001239.-_av"
+	rng := rand.New(rand.NewSource(seed))
+	seen := map[string]bool{}
+	names := []string{""}
+	for len(names) < n {
+		b := make([]byte, 1+rng.Intn(6))
+		for i := range b {
+			b[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		if name := string(b); !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func TestGitVersionCompareIsAntisymmetric(t *testing.T) {
+	names := append(versionLikeNames(3, 400), gitVersionOrder...)
+	for _, a := range names {
+		for _, b := range names {
+			ab, ba := sign(gitVersionCompare(a, b)), sign(gitVersionCompare(b, a))
+			if ab != -ba {
+				t.Fatalf("gitVersionCompare(%q, %q) has sign %d but the reverse has sign %d", a, b, ab, ba)
+			}
+			if (ab == 0) != (a == b) {
+				t.Fatalf("gitVersionCompare(%q, %q) has sign %d", a, b, ab)
+			}
+		}
+	}
+}
+
+func TestGitVersionCompareIsTransitive(t *testing.T) {
+	names := versionLikeNames(4, 200)
+	less := make([][]bool, len(names))
+	for i, a := range names {
+		less[i] = make([]bool, len(names))
+		for j, b := range names {
+			less[i][j] = gitVersionCompare(a, b) < 0
+		}
+	}
+	for i := range names {
+		for j := range names {
+			if !less[i][j] {
+				continue
+			}
+			for k := range names {
+				if less[j][k] && !less[i][k] {
+					t.Fatalf("%q < %q and %q < %q, but not %q < %q", names[i], names[j], names[j], names[k], names[i], names[k])
+				}
+			}
+		}
+	}
+}
+
 func tagFixture(t *testing.T, names ...string) (*vfs.FS, *scm.Memory) {
 	t.Helper()
 	filesystem, provider, id := gitFixture(t)
