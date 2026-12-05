@@ -112,6 +112,30 @@ func ripgrepComplement(members string) string {
 	return ranges.String()
 }
 
+// Rust regex reads every unescaped brace outside a class as a counted
+// repetition, where Go would read an invalid one as literal text.
+func ripgrepCountedRepetition(rest string) error {
+	before, _, ok := strings.Cut(rest, "}")
+	if !ok {
+		if rest == "" || rest[0] < '0' || rest[0] > '9' {
+			return errors.New("repetition quantifier expects a valid decimal. Escape a literal brace as \\{")
+		}
+		return errors.New("unclosed counted repetition. Escape a literal brace as \\{")
+	}
+	low, high, _ := strings.Cut(before, ",")
+	for _, bound := range []string{low, high} {
+		for j := 0; j < len(bound); j++ {
+			if bound[j] < '0' || bound[j] > '9' {
+				return errors.New("repetition quantifier expects a valid decimal. Escape a literal brace as \\{")
+			}
+		}
+	}
+	if low == "" {
+		return errors.New("repetition quantifier expects a valid decimal. Escape a literal brace as \\{")
+	}
+	return nil
+}
+
 // Validate escape syntax and translate Unicode escapes into Go spellings.
 func ripgrepEscapes(pattern string, limit int) (string, error) {
 	var converted strings.Builder
@@ -125,7 +149,7 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 		start = end
 		return nil
 	}
-	inClass, firstMember := false, 0
+	inClass, firstMember, markers := false, 0, 0
 	for i := 0; i < len(pattern); i++ {
 		if pattern[i] == '[' {
 			if !inClass {
@@ -149,11 +173,46 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 		if inClass && i+1 < len(pattern) && pattern[i] == pattern[i+1] && strings.ContainsRune("&~-", rune(pattern[i])) {
 			return "", errors.New("regex character class set operations are unsupported. Use a class with explicit characters or ranges")
 		}
+		if pattern[i] == '{' && !inClass {
+			if err := ripgrepCountedRepetition(pattern[i+1:]); err != nil {
+				return "", err
+			}
+			continue
+		}
 		if pattern[i] != '\\' || i+1 == len(pattern) {
 			continue
 		}
 		i++
 		escape := pattern[i]
+		if strings.IndexByte("pPx", escape) >= 0 && i+1 < len(pattern) && pattern[i+1] == '{' {
+			// Skip the braces of \p{...} and \x{...}, which are not repetitions.
+			if close := strings.IndexByte(pattern[i+1:], '}'); close >= 0 {
+				i += close + 1
+			}
+			continue
+		}
+		if !inClass {
+			// ripgrep 14 and later spell word-start and word-end assertions
+			// as \< and \>, or \b{start} and \b{end}.
+			kind, end := noAssertion, i+1
+			switch {
+			case escape == '<' || strings.HasPrefix(pattern[i:], "b{start}"):
+				kind = wordStartAssertion
+			case escape == '>' || strings.HasPrefix(pattern[i:], "b{end}"):
+				kind = wordEndAssertion
+			}
+			if escape == 'b' {
+				end = i + strings.IndexByte(pattern[i:], '}') + 1
+			}
+			if kind != noAssertion {
+				markers++
+				if err := replace(i-1, end, wordMarker(kind, markers)); err != nil {
+					return "", err
+				}
+				i = end - 1
+				continue
+			}
+		}
 		switch {
 		case escape >= '0' && escape <= '9':
 			return "", errors.New("regex backreferences and octal escapes are unsupported. Use -F to match the escape literally, or use \\x{...} for a character value")

@@ -98,7 +98,6 @@ func TestFilesystemUsageDiagnostics(t *testing.T) {
 		diagnostic string
 	}{
 		{"pwd -- -P", `unexpected argument "-P"`},
-		{"cd -", `previous-directory operand "-"`},
 		{"cd / /project", "expected at most one path"},
 		{"ls /project --sort=size", `unsupported option "--sort=size"`},
 		{"tree -L nope", "-L requires a non-negative integer"},

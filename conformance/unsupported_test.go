@@ -42,11 +42,10 @@ func TestUnsupportedCompoundSyntax(t *testing.T) {
 		{"if statement", "cd dir; if true; then echo body >body; fi", "if", "&&"},
 		{"while loop", "AFS_PREFIX=changed; while false; do echo body >body; done", "while", "&&"},
 		{"grouping", "echo prefix >prefix; (echo body >body)", "group", "separate"},
-		{"brace grouping", "echo prefix >prefix; { echo body >body; }", "group", "separate"},
 		{"process substitution", "echo prefix >prefix; cat <(echo body >body)", "substitution", "pipeline"},
 		{"function definition", "echo prefix >prefix; body() { echo body >body; }; body", "function", "separate"},
 		{"background job", "echo prefix >prefix; echo body >body &", "background", ";"},
-		{"unsupported descriptor", "echo prefix >prefix; echo body 2>&1", "redirection", "2>"},
+		{"unsupported descriptor", "echo prefix >prefix; echo body 3>&1", "redirection", "2>"},
 		{"substitution in unquoted heredoc", "echo prefix >prefix; false && cat <<END\n$(echo body >body)\nEND\n", "substitution", "pipeline"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

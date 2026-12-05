@@ -37,12 +37,21 @@ func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileM
 	if directoryOperand(p) {
 		return pathErr("write", p, errors.New("not a regular file path"))
 	}
+	if a == NullDevice && mode.Type() == 0 {
+		return nil
+	}
+	if inDeviceDir(a) {
+		return pathErr("write", a, errDeviceReserved)
+	}
 	if err := f.requireDir(ctx, path.Dir(a)); err != nil {
 		return err
 	}
 	current, err := f.Stat(ctx, a)
 	switch {
 	case err == nil:
+		if current.Mode.IsDir() {
+			return pathErr("write", a, errors.New("is a directory"))
+		}
 		if !current.Mode.IsRegular() && !(mode.Type() == fs.ModeSymlink && current.Mode.Type() == fs.ModeSymlink) {
 			return pathErr("write", a, errors.New("unsupported destination file type"))
 		}
@@ -109,6 +118,11 @@ func (f *FS) mkdirPath(ctx context.Context, a string, parents bool) error {
 		missing = append(missing, dir)
 	}
 	for _, dir := range missing {
+		if inDeviceDir(dir) {
+			return pathErr("mkdir", dir, errDeviceReserved)
+		}
+	}
+	for _, dir := range missing {
 		f.State.Overlay[dir] = Node{Kind: Dir, Mode: fs.ModeDir | 0755}
 	}
 	return nil
@@ -125,6 +139,9 @@ func (f *FS) Remove(ctx context.Context, p string, recursive bool) error {
 	}
 	if f.mountDir(a) {
 		return pathErr("remove", a, errors.New("directory contains a mount or is the workspace root"))
+	}
+	if inDeviceDir(a) {
+		return pathErr("remove", a, errDeviceReserved)
 	}
 	if a == f.State.Cwd || strings.HasPrefix(f.State.Cwd, dirPrefix(a)) {
 		return pathErr("remove", a, errors.New("directory contains the working directory"))

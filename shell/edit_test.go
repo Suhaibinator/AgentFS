@@ -211,3 +211,17 @@ cat renamed && rm original
 		t.Fatalf("original file after rm = %v", err)
 	}
 }
+
+// rm skips "." and ".." operands, as "rm -rf .*" produces, but removes the
+// other operands and exits with status 1.
+func TestRemoveSkipsDotOperands(t *testing.T) {
+	workspace, err := vfs.Open(vfs.NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestTree(t, workspace, map[string]string{"/w/.hidden": "h\n", "/w/visible": "v\n", "/w/.dir/x": "x\n"})
+	stdout, stderr, status := runShellScript(t, workspace, "cd /w; rm -rf .*; echo $?; ls -a; rm ./..; echo $?")
+	if status != 0 || stdout != "1\n.\n..\nvisible\n1\n" || strings.Count(stderr, "refusing to remove") != 3 {
+		t.Fatalf("status %d, stdout %q, stderr %q", status, stdout, stderr)
+	}
+}

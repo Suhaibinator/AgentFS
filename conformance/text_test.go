@@ -4,6 +4,8 @@ package conformance
 
 import (
 	"math/rand"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -143,6 +145,12 @@ func TestUnixTextSearch(t *testing.T) {
 	}
 	for i, script := range scripts {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			// ripgrep 14 made the later of -c and -l win; ripgrep 13 (still
+			// packaged by some Linux distributions) lets -c override -l in
+			// either order. AgentFS follows the current release.
+			if script == "rg -cl beta a.txt b.txt" && referenceRGMajor(t) < 14 {
+				t.Skip("reference ripgrep predates last-wins -c/-l parsing")
+			}
 			if unordered[script] {
 				compareWith(t, script, script, groupRGByFile)
 				return
@@ -169,6 +177,25 @@ func TestUnixTextPipelineSweep(t *testing.T) {
 			compare(t, script)
 		})
 	}
+}
+
+// referenceRGMajor reports the major version of the reference ripgrep, or 0
+// when it is unavailable or its version line cannot be read.
+func referenceRGMajor(t *testing.T) int {
+	t.Helper()
+	out, err := exec.Command(filepath.Join(unixTools, "rg"), "--version").Output()
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) < 2 || fields[0] != "ripgrep" {
+		return 0
+	}
+	major, err := strconv.Atoi(strings.SplitN(fields[1], ".", 2)[0])
+	if err != nil {
+		return 0
+	}
+	return major
 }
 
 // Group parallel rg results by path, keeping each file's line sequence.

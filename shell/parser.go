@@ -15,6 +15,7 @@ type piece struct {
 	value    string
 	variable bool
 	quoted   bool
+	tilde    bool // an unquoted tilde-prefix, which expands to HOME
 }
 
 type word []piece
@@ -24,17 +25,23 @@ type token struct {
 	word     word
 	pos      int
 	body     word
+	fd       int  // the descriptor a redirection operator applies to
+	redirect bool // operator is a redirection
 }
 
 type redirect struct {
-	operator string
+	fd       int
+	operator string // <, <<, <<-, >, >>, or >& (descriptor duplication)
 	target   word
 	body     word
 }
 
+// simpleCommand is a simple command, or a brace group when group is non-nil.
+// A group's redirections apply to every command inside it.
 type simpleCommand struct {
 	words     []word
 	redirects []redirect
+	group     []pipeline
 }
 
 type pipeline struct {
@@ -42,69 +49,168 @@ type pipeline struct {
 	commands  []simpleCommand
 }
 
+const maxGroupDepth = 64
+
+type parser struct {
+	tokens []token
+	i      int
+	depth  int
+}
+
 func parse(script string) ([]pipeline, error) {
 	tokens, err := lex(script)
 	if err != nil {
 		return nil, err
 	}
+	p := parser{tokens: tokens}
+	return p.list(-1)
+}
+
+// list parses and-or lists up to the end of input or, inside a brace group
+// opened at byte open, up to the closing brace in command position.
+func (p *parser) list(open int) ([]pipeline, error) {
 	var result []pipeline
 	connector := ";"
-	for i := 0; i < len(tokens); {
-		if tokens[i].operator == "\n" {
-			i++
-			continue
-		}
-		current := pipeline{connector: connector}
-		for {
-			var command simpleCommand
-			assignmentsAllowed := true
-			for i < len(tokens) {
-				item := tokens[i]
-				switch item.operator {
-				case "":
-					if assignmentsAllowed {
-						_, value, assigned := assignment(item.word)
-						assignmentsAllowed = assigned
-						if assigned && hasTildePrefix(value, true) {
-							return nil, tildeExpansionError(item.pos)
-						}
-					}
-					command.words = append(command.words, item.word)
-					i++
-				case "<", "<<", "<<-", ">", ">>", "2>", "2>>":
-					if i+1 >= len(tokens) || tokens[i+1].operator != "" {
-						return nil, fmt.Errorf("expected a path after %q at byte %d", item.operator, item.pos+1)
-					}
-					command.redirects = append(command.redirects, redirect{item.operator, tokens[i+1].word, item.body})
-					i += 2
-				default:
-					goto commandDone
-				}
+	for {
+		p.i = skipNewlines(p.tokens, p.i)
+		if p.i == len(p.tokens) {
+			if open >= 0 {
+				return nil, fmt.Errorf("expected \"}\" to close the brace group at byte %d", open+1)
 			}
-		commandDone:
-			if len(command.words) == 0 && len(command.redirects) == 0 {
-				if i < len(tokens) {
-					return nil, fmt.Errorf("expected a command before %q at byte %d", tokens[i].operator, tokens[i].pos+1)
-				}
-				return nil, fmt.Errorf("expected a command at end of input")
-			}
-			current.commands = append(current.commands, command)
-			if i == len(tokens) || tokens[i].operator != "|" {
-				break
-			}
-			i = skipNewlines(tokens, i+1)
-		}
-		result = append(result, current)
-		if i == len(tokens) {
 			break
 		}
-		connector = tokens[i].operator
-		i = skipNewlines(tokens, i+1)
-		if i == len(tokens) && (connector == "&&" || connector == "||") {
+		if open >= 0 && p.closingBrace() {
+			break
+		}
+		current, err := p.pipeline(connector)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, current)
+		if p.i == len(p.tokens) {
+			continue
+		}
+		connector = p.tokens[p.i].operator
+		p.i = skipNewlines(p.tokens, p.i+1)
+		if (connector == "&&" || connector == "||") && (p.i == len(p.tokens) || open >= 0 && p.closingBrace()) {
 			return nil, fmt.Errorf("expected a command after %q", connector)
 		}
 	}
+	if open >= 0 && len(result) == 0 {
+		return nil, fmt.Errorf("expected a command inside the brace group at byte %d", open+1)
+	}
 	return result, nil
+}
+
+func (p *parser) pipeline(connector string) (pipeline, error) {
+	current := pipeline{connector: connector}
+	for {
+		command, err := p.command()
+		if err != nil {
+			return pipeline{}, err
+		}
+		current.commands = append(current.commands, command)
+		if p.i == len(p.tokens) || p.tokens[p.i].operator != "|" {
+			return current, nil
+		}
+		p.i = skipNewlines(p.tokens, p.i+1)
+	}
+}
+
+// reservedWord reports whether the current token is the unquoted word w.
+func (p *parser) reservedWord(w string) bool {
+	if p.i == len(p.tokens) || p.tokens[p.i].operator != "" {
+		return false
+	}
+	parts := p.tokens[p.i].word
+	return len(parts) == 1 && !parts[0].quoted && !parts[0].variable && !parts[0].tilde && parts[0].value == w
+}
+
+func (p *parser) closingBrace() bool { return p.reservedWord("}") }
+
+func (p *parser) command() (simpleCommand, error) {
+	var command simpleCommand
+	if p.i < len(p.tokens) && p.tokens[p.i].operator == "" {
+		item := p.tokens[p.i]
+		switch {
+		case p.reservedWord("{"):
+			if p.depth == maxGroupDepth {
+				return command, fmt.Errorf("brace groups are nested more than %d deep at byte %d", maxGroupDepth, item.pos+1)
+			}
+			p.depth++
+			p.i++
+			body, err := p.list(item.pos)
+			if err != nil {
+				return command, err
+			}
+			p.depth--
+			p.i++ // the closing brace
+			command.group = body
+			for p.i < len(p.tokens) && p.tokens[p.i].redirect {
+				if err := p.redirection(&command); err != nil {
+					return command, err
+				}
+			}
+			if p.i < len(p.tokens) && p.tokens[p.i].operator == "" {
+				return command, fmt.Errorf("unexpected word after a brace group at byte %d. Put ; or a newline after \"}\"", p.tokens[p.i].pos+1)
+			}
+			return command, nil
+		case p.closingBrace():
+			return command, fmt.Errorf("unexpected \"}\" at byte %d without an open brace group", item.pos+1)
+		}
+		if err := checkCommandSyntax(item.word, item.pos); err != nil {
+			return command, err
+		}
+	}
+	assignmentsAllowed := true
+	for p.i < len(p.tokens) {
+		item := p.tokens[p.i]
+		switch {
+		case item.operator == "":
+			if assignmentsAllowed {
+				_, _, assigned := assignment(item.word)
+				assignmentsAllowed = assigned
+				if assigned {
+					marked, err := markTildes(item.word, true, item.pos)
+					if err != nil {
+						return command, err
+					}
+					item.word = marked
+				}
+			}
+			command.words = append(command.words, item.word)
+			p.i++
+		case item.redirect:
+			if err := p.redirection(&command); err != nil {
+				return command, err
+			}
+		default:
+			if len(command.words) == 0 && len(command.redirects) == 0 {
+				return command, fmt.Errorf("expected a command before %q at byte %d", item.operator, item.pos+1)
+			}
+			return command, nil
+		}
+	}
+	if len(command.words) == 0 && len(command.redirects) == 0 {
+		return command, fmt.Errorf("expected a command at end of input")
+	}
+	return command, nil
+}
+
+func (p *parser) redirection(command *simpleCommand) error {
+	item := p.tokens[p.i]
+	if p.i+1 >= len(p.tokens) || p.tokens[p.i+1].operator != "" {
+		return fmt.Errorf("expected a path after %q at byte %d", item.operator, item.pos+1)
+	}
+	target := p.tokens[p.i+1].word
+	if item.operator == ">&" {
+		if len(target) != 1 || target[0].quoted || target[0].variable || (target[0].value != "1" && target[0].value != "2") {
+			return fmt.Errorf("redirection \">&\" at byte %d needs descriptor 1 or 2. Use > FILE 2>&1 to send both streams to a file", item.pos+1)
+		}
+	}
+	command.redirects = append(command.redirects, redirect{item.fd, item.operator, target, item.body})
+	p.i += 2
+	return nil
 }
 
 func skipNewlines(tokens []token, i int) int {
@@ -141,14 +247,26 @@ func lex(script string) ([]token, error) {
 		if err := checkOperatorSyntax(script, i); err != nil {
 			return nil, err
 		}
-		matched := false
-		for _, operator := range []string{"2>>", "2>", "&&", "||", ">>", "\n", ";", "|", "<<-", "<<", "<", ">"} {
-			if strings.HasPrefix(script[i:], operator) {
-				tokens = append(tokens, token{operator: operator, pos: i})
-				i += len(operator)
+		duplicateTarget := len(tokens) > 0 && tokens[len(tokens)-1].operator == ">&"
+		if !duplicateTarget {
+			fd, operator, next, ok, err := lexRedirect(script, i)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				tokens = append(tokens, token{operator: operator, pos: i, fd: fd, redirect: true})
 				if isHereDocument(operator) {
 					hereDocuments = append(hereDocuments, len(tokens)-1)
 				}
+				i = next
+				continue
+			}
+		}
+		matched := false
+		for _, operator := range []string{"&&", "||", "\n", ";", "|"} {
+			if strings.HasPrefix(script[i:], operator) {
+				tokens = append(tokens, token{operator: operator, pos: i})
+				i += len(operator)
 				if operator == "\n" {
 					for _, index := range hereDocuments {
 						if tokens[index+1].operator != "" {
@@ -185,21 +303,19 @@ func lex(script string) ([]token, error) {
 			return nil, err
 		}
 		if !delimiter {
-			if hasTildePrefix(parsed, false) {
-				return nil, tildeExpansionError(i)
-			}
 			if hasBraceExpansion(parsed) {
 				return nil, fmt.Errorf("brace expansion is unsupported in the word at byte %d. List the alternatives explicitly or quote the braces for literal text", i+1)
 			}
-		}
-		if !delimiter && (len(tokens) == 0 || isCommandSeparator(tokens[len(tokens)-1].operator)) {
-			if err := checkCommandSyntax(parsed, i); err != nil {
+			if parsed, err = markTildes(parsed, false, i); err != nil {
 				return nil, err
 			}
-		}
-		if next < len(script) && (script[next] == '<' || script[next] == '>') && len(parsed) == 1 &&
-			!parsed[0].quoted && !parsed[0].variable && strings.Trim(parsed[0].value, "0123456789") == "" {
-			return nil, redirectSyntaxError(parsed[0].value+script[next:next+1], i)
+			// Report compound syntax by its keyword before a later byte of
+			// the same construct, such as ")" in a case clause, fails.
+			if commandStart(tokens) {
+				if err := checkCommandSyntax(parsed, i); err != nil {
+					return nil, err
+				}
+			}
 		}
 		tokens = append(tokens, token{word: parsed, pos: i})
 		i = next
@@ -210,13 +326,19 @@ func lex(script string) ([]token, error) {
 	return tokens, nil
 }
 
-func hasTildePrefix(w word, assignmentValue bool) bool {
-	atPrefix := true
+// markTildes replaces each unquoted tilde-prefix with a HOME expansion. A
+// prefix starts a word or, in an assignment, follows "=" or ":", and ends at
+// an unquoted slash, at a ":" in an assignment, or at the end of the word.
+func markTildes(w word, assignmentValue bool, pos int) (word, error) {
+	var result word
+	atPrefix, assigned := !assignmentValue, false
 	for index, p := range w {
-		if p.quoted || p.variable {
+		if p.quoted || p.variable || p.tilde {
+			result = append(result, p)
 			atPrefix = false
 			continue
 		}
+		start := 0
 		for i := 0; i < len(p.value); i++ {
 			c := p.value[i]
 			if atPrefix && c == '~' {
@@ -226,21 +348,34 @@ func hasTildePrefix(w word, assignmentValue bool) bool {
 				}
 				if end == len(p.value) && index == len(w)-1 ||
 					end < len(p.value) && (p.value[end] == '/' || assignmentValue && p.value[end] == ':') {
-					return true
+					if end > i+1 {
+						return nil, tildeExpansionError(p.value[i:end], pos)
+					}
+					if i > start {
+						result = append(result, piece{value: p.value[start:i]})
+					}
+					result = append(result, piece{tilde: true})
+					start, atPrefix = end, false
+					i = end - 1
+					continue
 				}
 			}
-			atPrefix = assignmentValue && c == ':'
+			atPrefix = assignmentValue && (c == ':' && assigned || c == '=' && !assigned)
+			assigned = assigned || c == '='
+		}
+		if start < len(p.value) || len(p.value) == 0 {
+			result = append(result, piece{value: p.value[start:]})
 		}
 	}
-	return false
+	return result, nil
 }
 
 func isTildeNameByte(c byte) bool {
 	return nameByte(c) || c == '-' || c == '+' || c == '.'
 }
 
-func tildeExpansionError(pos int) error {
-	return fmt.Errorf("tilde expansion is unsupported in the word at byte %d. Use an explicit workspace path or quote the tilde for literal text", pos+1)
+func tildeExpansionError(prefix string, pos int) error {
+	return fmt.Errorf("tilde expansion of %q is unsupported in the word at byte %d. Only ~ and ~/PATH expand, using HOME; use an explicit workspace path or quote the tilde for literal text", prefix, pos+1)
 }
 
 var braceRange = regexp.MustCompile(`^(?:-?[0-9]+\.\.-?[0-9]+|[a-zA-Z]\.\.[a-zA-Z])(?:\.\.-?[0-9]+)?$`)
@@ -277,6 +412,21 @@ func hasBraceExpansion(w word) bool {
 	return false
 }
 
+// commandStart reports whether the next word is in command position: at the
+// start, after a separator, or after the "{" that opens a brace group.
+func commandStart(tokens []token) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	last := tokens[len(tokens)-1]
+	if last.operator != "" {
+		return isCommandSeparator(last.operator)
+	}
+	w := last.word
+	return len(w) == 1 && !w[0].quoted && !w[0].variable && !w[0].tilde && w[0].value == "{" &&
+		(len(tokens) == 1 || commandStart(tokens[:len(tokens)-1]))
+}
+
 func isCommandSeparator(operator string) bool {
 	switch operator {
 	case "\n", ";", "&&", "||", "|":
@@ -293,8 +443,8 @@ func checkCommandSyntax(w word, pos int) error {
 	switch keyword := w[0].value; keyword {
 	case "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select":
 		return fmt.Errorf("compound shell syntax %q is unsupported at byte %d. Use separate commands, &&, or ||", keyword, pos+1)
-	case "{", "}", "function":
-		return fmt.Errorf("shell grouping and functions are unsupported at byte %d. Use separate commands or pipelines", pos+1)
+	case "function":
+		return fmt.Errorf("shell functions are unsupported at byte %d. Use separate commands or a brace group { ...; }", pos+1)
 	case "!":
 		return fmt.Errorf("shell negation is unsupported at byte %d. Use || to handle a failed command", pos+1)
 	case "[[", "]]":
@@ -307,7 +457,7 @@ func checkCommandSyntax(w word, pos int) error {
 }
 
 func checkOperatorSyntax(script string, pos int) error {
-	for _, operator := range []string{"&>>", "&>", "<<<", "2>&", "2>|", ">&", "<&", "<>", ">|"} {
+	for _, operator := range []string{"&>>", "&>"} {
 		if strings.HasPrefix(script[pos:], operator) {
 			return redirectSyntaxError(operator, pos)
 		}
@@ -327,7 +477,46 @@ func checkOperatorSyntax(script string, pos int) error {
 }
 
 func redirectSyntaxError(operator string, pos int) error {
-	return fmt.Errorf("redirection %q is unsupported at byte %d. Use <, <<, >, >>, 2>, or 2>>", operator, pos+1)
+	return fmt.Errorf("redirection %q is unsupported at byte %d. Use <, <<, >, >>, 2>, 2>>, 2>&1, or >&2 (descriptors 0, 1, and 2 only)", operator, pos+1)
+}
+
+// lexRedirect reads a redirection operator with an optional descriptor
+// number. Only standard input, output and error can be redirected.
+func lexRedirect(script string, i int) (fd int, operator string, next int, ok bool, err error) {
+	start := i
+	for i < len(script) && script[i] >= '0' && script[i] <= '9' {
+		i++
+	}
+	if i == len(script) || script[i] != '<' && script[i] != '>' {
+		return 0, "", start, false, nil
+	}
+	number := script[start:i]
+	for _, candidate := range []string{"<<<", "<<-", "<<", "<>", "<&", "<", ">>", ">&", ">|", ">"} {
+		if strings.HasPrefix(script[i:], candidate) {
+			operator = candidate
+			break
+		}
+	}
+	next = i + len(operator)
+	spelled := script[start:next]
+	switch operator {
+	case "<<<", "<>", "<&", ">|":
+		return 0, "", start, false, redirectSyntaxError(spelled, start)
+	}
+	fd = 1
+	if operator[0] == '<' {
+		fd = 0
+	}
+	if number != "" {
+		if len(number) > 1 || number[0] > '2' {
+			return 0, "", start, false, redirectSyntaxError(script[start:i+1], start)
+		}
+		fd = int(number[0] - '0')
+		if (fd == 0) != (operator[0] == '<') {
+			return 0, "", start, false, redirectSyntaxError(spelled, start)
+		}
+	}
+	return fd, operator, next, true, nil
 }
 
 func isHereDocument(operator string) bool { return operator == "<<" || operator == "<<-" }
@@ -512,20 +701,20 @@ func variable(script string, start int) (string, int, error) {
 		return "", i, commandSubstitutionError(start)
 	case '[':
 		return "", i, arithmeticError(start)
-	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '@', '*', '#', '$', '!', '-':
-		return "", i, fmt.Errorf("special parameter %q is unsupported at byte %d. Use a named variable or $? for the last status", script[start:i+1], start+1)
-	case '?':
-		return "?", i + 1, nil
+	case '0', '!', '-':
+		return "", i, fmt.Errorf("special parameter %q is unsupported at byte %d. Use a named variable, $? for the last status, or $$", script[start:i+1], start+1)
+	case '1', '2', '3', '4', '5', '6', '7', '8', '9', '?', '@', '*', '#', '$':
+		return script[i : i+1], i + 1, nil
 	case '{':
 		end := strings.IndexByte(script[i+1:], '}')
 		if end >= 0 {
 			end += i + 1
 			name := script[i+1 : end]
-			if validName(name) || name == "?" {
+			if validName(name) || positionalName(name) || len(name) == 1 && strings.Contains("?@*#$", name) {
 				return name, end + 1, nil
 			}
 		}
-		return "", i, fmt.Errorf("unsupported parameter expansion at byte %d. Use $NAME, ${NAME}, or $?", start+1)
+		return "", i, fmt.Errorf("unsupported parameter expansion at byte %d. Use $NAME, ${NAME}, $?, $#, $@, or $1", start+1)
 	}
 	if !nameStart(script[i]) {
 		return "", i, nil
@@ -541,6 +730,11 @@ func commandSubstitutionError(pos int) error {
 
 func arithmeticError(pos int) error {
 	return fmt.Errorf("shell arithmetic and arithmetic substitution are unsupported at byte %d. Compute the value separately and use a literal or named variable", pos+1)
+}
+
+// positionalName reports a positional parameter such as 1 or 10.
+func positionalName(name string) bool {
+	return name != "" && name != "0" && strings.Trim(name, "0123456789") == ""
 }
 
 func validName(name string) bool {

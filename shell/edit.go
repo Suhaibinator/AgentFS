@@ -89,11 +89,18 @@ func remove(ctx context.Context, c *Call) error {
 		return usageErrorf("a path is required")
 	}
 	recursive := options['r'] || options['R']
-	return atomicEdit(c, func() error {
+	// rm refuses a "." or ".." operand, as with "rm -rf .*", but still
+	// removes the other operands and then exits with status 1.
+	refused := false
+	err = atomicEdit(c, func() error {
 		for _, name := range paths {
 			leaf := path.Base(strings.TrimRight(name, "/"))
 			if leaf == "." || leaf == ".." {
-				return fmt.Errorf("cannot remove %q", name)
+				refused = true
+				if err := writeText(c.Stderr, fmt.Sprintf("rm: refusing to remove '.' or '..' directory: skipping %q\n", name)); err != nil {
+					return err
+				}
+				continue
 			}
 			entry, err := c.FS.Stat(ctx, name)
 			if options['f'] && errors.Is(err, fs.ErrNotExist) {
@@ -129,6 +136,10 @@ func remove(ctx context.Context, c *Call) error {
 		}
 		return nil
 	})
+	if err == nil && refused {
+		return Exit(1)
+	}
+	return err
 }
 
 func copyCommand(ctx context.Context, c *Call) error {

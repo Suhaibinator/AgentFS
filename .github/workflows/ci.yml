@@ -10,14 +10,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  linux:
+    # The suite compares AgentFS with native utilities, so Linux runs in a
+    # pinned image with GNU tools rather than on the runner's own userland.
+    name: Test (Linux, GNU tools)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/linux-test.sh
+
+  macos:
+    name: Test (macOS, BSD tools)
+    runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,13 +34,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Install native test tools (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep tree
-      - name: Install native test tools (macOS)
-        if: runner.os == 'macOS'
+      - name: Install native test tools
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: brew install ripgrep tree

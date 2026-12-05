@@ -65,15 +65,8 @@ func TestTextRejectsUnsupportedEscapesAndBackupSuffixes(t *testing.T) {
 	for _, tc := range []struct {
 		script, diagnostic string
 	}{
-		{"echo -e hello", "quoted heredoc"},
-		{"echo -E hello", "quoted heredoc"},
-		{"echo -ne hello", "quoted heredoc"},
-		{"echo -n -e hello", "quoted heredoc"},
 		{"sed -in 's/beta/BETA/' notes", "backup suffix"},
 		{"sed -i.bak 's/beta/BETA/' notes", "backup suffix"},
-		{"sed 's/beta/\\U&/' notes", "unsupported sed replacement escape"},
-		{"sed -i 's/beta/\\x41/' notes", "unsupported sed replacement escape"},
-		{"sed 's/beta/\\0/' notes", "unsupported sed replacement escape"},
 	} {
 		t.Run(tc.script, func(t *testing.T) {
 			var out, diagnostic bytes.Buffer

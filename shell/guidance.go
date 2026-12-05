@@ -21,7 +21,7 @@ func usageErrorf(format string, args ...any) error {
 var commandForms = map[string]string{
 	"help":        "help [COMMAND]",
 	"pwd":         "pwd [-LP]",
-	"cd":          "cd [-LP] [PATH]",
+	"cd":          "cd [-LP] [PATH|-]",
 	"ls":          "ls [-1aAdl] [PATH ...]",
 	"tree":        "tree [-ad] [-L DEPTH] [PATH ...]",
 	"find":        "find [PATH ...] [-name PATTERN] [-type d|f|l] [-mindepth DEPTH] [-maxdepth DEPTH] [-print]",
@@ -33,7 +33,7 @@ var commandForms = map[string]string{
 	"wc":          "wc [-lwcm] [FILE ...]",
 	"sort":        "sort [-rnu] [FILE ...]",
 	"uniq":        "uniq [-cdu] [FILE]",
-	"echo":        "echo [-n] [TEXT ...]",
+	"echo":        "echo [-neE] [TEXT ...]",
 	"true":        "true",
 	"false":       "false",
 	"mkdir":       "mkdir [-p] PATH ...",
@@ -43,6 +43,9 @@ var commandForms = map[string]string{
 	"sed":         "sed [-nEi] [-e SCRIPT ...] [SCRIPT] [FILE ...] (p, d, or s/OLD/NEW/g)",
 	"apply_patch": "apply_patch < PATCH_FILE",
 	"git":         "git <status|diff|log|show|branch|checkout|add|commit|push> [ARG ...]",
+	"exit":        "exit [STATUS]",
+	"set":         "set [-eu] [+eu] [-o errexit|nounset|pipefail] [+o OPTION]",
+	"export":      "export [NAME[=VALUE] ...]",
 }
 
 func (e *Engine) help(_ context.Context, c *Call) error {

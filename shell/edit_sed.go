@@ -6,20 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type sedAddress struct {
 	line       int
 	last       bool
-	pattern    *regexp.Regexp
+	pattern    *lineRegexp
 	expression bool
 }
 
-func (address sedAddress) matches(line []byte, number int, last bool, previous **regexp.Regexp) (bool, error) {
+func (address sedAddress) matches(line []byte, number int, last bool, previous **lineRegexp) (bool, error) {
 	switch {
 	case address.line > 0:
 		return address.line == number, nil
@@ -40,7 +41,7 @@ type sedOperation struct {
 	address     sedAddress
 	end         *sedAddress
 	command     byte
-	pattern     *regexp.Regexp
+	pattern     *lineRegexp
 	replacement string
 	maxGroup    int
 	global      bool
@@ -186,8 +187,6 @@ func parseSed(script string, extended bool) ([]sedOperation, error) {
 					i++
 					if char := operation.replacement[i]; char >= '1' && char <= '9' {
 						operation.maxGroup = max(operation.maxGroup, int(char-'0'))
-					} else if char != delimiter && unsupportedSedReplacementEscape(char, operation.replacement[i+1:]) {
-						return nil, fmt.Errorf("unsupported sed replacement escape \\%c", char)
 					}
 				}
 			}
@@ -211,22 +210,6 @@ func parseSed(script string, extended bool) ([]sedOperation, error) {
 		}
 		operations = append(operations, operation)
 	}
-}
-
-// Case conversion and numeric escapes are dialect-specific. Literal escaped
-// letters without a numeric suffix retain their ordinary replacement meaning.
-func unsupportedSedReplacementEscape(char byte, rest string) bool {
-	switch char {
-	case '0', 'L', 'l', 'U', 'u', 'E':
-		return true
-	case 'x':
-		return rest != "" && strings.ContainsRune("0123456789abcdefABCDEF", rune(rest[0]))
-	case 'o':
-		return rest != "" && rest[0] >= '0' && rest[0] <= '7'
-	case 'd':
-		return rest != "" && rest[0] >= '0' && rest[0] <= '9'
-	}
-	return false
 }
 
 func parseSedAddress(script string, extended bool) (sedAddress, string, error) {
@@ -262,9 +245,18 @@ func parseSedAddress(script string, extended bool) (sedAddress, string, error) {
 	return address, script, nil
 }
 
+// sedField reads a regex or replacement up to an unescaped delimiter. As
+// POSIX specifies, a delimiter inside a bracket expression is literal.
 func sedField(value string, delimiter byte, replacement bool) (string, string, error) {
 	var field strings.Builder
 	for i := 0; i < len(value); i++ {
+		if !replacement && value[i] == '[' {
+			if end, ok := posixBracketEnd(value, i); ok {
+				field.WriteString(value[i:end])
+				i = end - 1
+				continue
+			}
+		}
 		switch value[i] {
 		case delimiter:
 			return field.String(), value[i+1:], nil
@@ -281,21 +273,22 @@ func sedField(value string, delimiter byte, replacement bool) (string, string, e
 	return "", "", errors.New("unterminated sed expression")
 }
 
-func sedRegexp(value string, extended bool) (*regexp.Regexp, error) {
+func sedRegexp(value string, extended bool) (*lineRegexp, error) {
 	if value == "" {
 		return nil, nil
 	}
-	if !extended {
-		value = basicRegexp(value)
+	translated, err := translatePOSIX(value, posixDialect{extended: extended, sed: true, backreferenceHint: "Spell out the repeated text instead"})
+	if err != nil {
+		return nil, err
 	}
-	pattern, err := regexp.Compile(value)
+	pattern, err := compileLineRegexp(translated, asciiWordRune)
 	if err == nil {
 		pattern.Longest()
 	}
 	return pattern, err
 }
 
-func resolveSedRegexp(pattern *regexp.Regexp, previous **regexp.Regexp) (*regexp.Regexp, error) {
+func resolveSedRegexp(pattern *lineRegexp, previous **lineRegexp) (*lineRegexp, error) {
 	if pattern != nil {
 		*previous = pattern
 	}
@@ -305,95 +298,11 @@ func resolveSedRegexp(pattern *regexp.Regexp, previous **regexp.Regexp) (*regexp
 	return *previous, nil
 }
 
-// basicRegexp translates common POSIX basic operators into Go regexp syntax.
-func basicRegexp(value string) string {
-	var expression strings.Builder
-	branchStart, atom := true, false
-	for i := 0; i < len(value); i++ {
-		char := value[i]
-		switch {
-		case char == '[':
-			end := basicClassEnd(value, i)
-			expression.WriteString(value[i:end])
-			i = end - 1
-			atom = true
-		case char == '\\' && i+1 < len(value):
-			i++
-			char = value[i]
-			switch char {
-			case '(', '|':
-				expression.WriteByte(char)
-				branchStart, atom = true, false
-				continue
-			case '+', '?':
-				if !atom {
-					expression.WriteByte('\\')
-				}
-			case ')', '{', '}':
-			default:
-				expression.WriteByte('\\')
-			}
-			expression.WriteByte(char)
-			atom = true
-		default:
-			switch char {
-			case '^':
-				if !branchStart {
-					expression.WriteByte('\\')
-					atom = true
-				}
-			case '$':
-				rest := value[i+1:]
-				if rest != "" && !strings.HasPrefix(rest, `\)`) && !strings.HasPrefix(rest, `\|`) {
-					expression.WriteByte('\\')
-					atom = true
-				}
-			case '*':
-				if !atom {
-					expression.WriteByte('\\')
-				}
-				atom = true
-			default:
-				if strings.ContainsRune("()+?{}|", rune(char)) {
-					expression.WriteByte('\\')
-				}
-				atom = true
-			}
-			expression.WriteByte(char)
-		}
-		branchStart = false
-	}
-	return expression.String()
-}
-
-func basicClassEnd(value string, start int) int {
-	i := start + 1
-	if i < len(value) && value[i] == '^' {
-		i++
-	}
-	if i < len(value) && value[i] == ']' {
-		i++
-	}
-	for i < len(value) {
-		switch {
-		case value[i] == ']':
-			return i + 1
-		case value[i] == '\\' && i+1 < len(value):
-			i++
-		case strings.HasPrefix(value[i:], "[:"):
-			if end := strings.Index(value[i+2:], ":]"); end >= 0 {
-				i += end + 3
-			}
-		}
-		i++
-	}
-	return i
-}
-
 func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperation, quiet bool) error {
 	ranges := make([]bool, len(operations))
 	lineNumber := 0
-	var previous *regexp.Regexp
+	missingNewline := false
+	var previous *lineRegexp
 	process := func(raw string, last bool) error {
 		lineNumber++
 		line := []byte(strings.TrimSuffix(raw, "\n"))
@@ -401,8 +310,15 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 		if !last || strings.HasSuffix(raw, "\n") {
 			ending = "\n"
 		}
+		// GNU sed ends each output of an unterminated last line with a
+		// newline when more output follows it.
 		writeLine := func() error {
-			return writeText(c.Stdout, string(line)+ending)
+			text := string(line) + ending
+			if missingNewline {
+				text = "\n" + text
+			}
+			missingNewline = ending == ""
+			return writeText(c.Stdout, text)
 		}
 		for j, operation := range operations {
 			inRange := ranges[j]
@@ -499,36 +415,68 @@ func (operation sedOperation) substitute(line []byte) ([]byte, bool) {
 	end := 0
 	for _, match := range matches {
 		output.Write(line[end:match[0]])
+		replacement := sedCaseWriter{output: &output}
 		for i := 0; i < len(operation.replacement); i++ {
 			char := operation.replacement[i]
 			switch {
 			case char == '&':
-				output.Write(line[match[0]:match[1]])
+				replacement.write(line[match[0]:match[1]])
 			case char == '\\' && i+1 < len(operation.replacement):
 				i++
 				char = operation.replacement[i]
-				if char >= '1' && char <= '9' {
+				switch {
+				case char >= '0' && char <= '9':
 					group := int(char-'0') * 2
 					if group+1 < len(match) && match[group] >= 0 {
-						output.Write(line[match[group]:match[group+1]])
+						replacement.write(line[match[group]:match[group+1]])
 					}
-				} else {
-					switch char {
-					case 'n':
-						char = '\n'
-					case 'r':
-						char = '\r'
-					case 't':
-						char = '\t'
+				case char == 'U' || char == 'L' || char == 'E':
+					replacement.mode, replacement.next = char, 0
+				case char == 'u' || char == 'l':
+					replacement.next = char
+				default:
+					if r, next, ok := sedCharacterEscape(operation.replacement, i); ok {
+						replacement.write([]byte(string(r)))
+						i = next - 1
+					} else {
+						replacement.write([]byte{char})
 					}
-					output.WriteByte(char)
 				}
 			default:
-				output.WriteByte(char)
+				replacement.write([]byte{char})
 			}
 		}
 		end = match[1]
 	}
 	output.Write(line[end:])
 	return output.Bytes(), true
+}
+
+// sedCaseWriter applies GNU sed's \U, \L, \E, \u, and \l conversions to
+// replacement text.
+type sedCaseWriter struct {
+	output *bytes.Buffer
+	mode   byte // 'U', 'L', or 0 (or 'E') for unchanged text
+	next   byte // 'u' or 'l' converts the next character only
+}
+
+func (w *sedCaseWriter) write(text []byte) {
+	for len(text) > 0 {
+		r, width := utf8.DecodeRune(text)
+		chunk := text[:width]
+		text = text[width:]
+		if r == utf8.RuneError && width <= 1 {
+			w.output.Write(chunk)
+			w.next = 0
+			continue
+		}
+		switch {
+		case w.next == 'u' || w.next == 0 && w.mode == 'U':
+			r = unicode.ToUpper(r)
+		case w.next == 'l' || w.next == 0 && w.mode == 'L':
+			r = unicode.ToLower(r)
+		}
+		w.next = 0
+		w.output.WriteRune(r)
+	}
 }

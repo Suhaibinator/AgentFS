@@ -44,22 +44,45 @@ func cd(ctx context.Context, call *Call) error {
 		}
 		args = args[1:]
 	}
+	previous := false
 	if len(args) != 0 && args[0] == "--" {
 		args = args[1:]
 	} else if len(args) > 0 && args[0] == "-" {
-		return usageErrorf("previous-directory operand %q is unsupported", args[0])
+		previous = true
 	}
 	if len(args) > 1 {
 		return usageErrorf("expected at most one path")
 	}
+	env := call.FS.State.Env
 	target := "/"
-	if len(args) == 1 {
-		target = args[0]
-		if target == "" {
-			return nil
-		}
+	if home, ok := env["HOME"]; ok {
+		target = home
 	}
-	return call.FS.Chdir(ctx, target)
+	switch {
+	case previous:
+		oldpwd, ok := env["OLDPWD"]
+		if !ok {
+			return fmt.Errorf("OLDPWD not set")
+		}
+		target = oldpwd
+	case len(args) == 1:
+		target = args[0]
+	}
+	if target == "" {
+		return nil
+	}
+	from := call.FS.State.Cwd
+	if err := call.FS.Chdir(ctx, target); err != nil {
+		return err
+	}
+	if call.FS.State.Env == nil {
+		call.FS.State.Env = make(map[string]string)
+	}
+	call.FS.State.Env["OLDPWD"] = from
+	if previous {
+		return writeText(call.Stdout, call.FS.State.Cwd+"\n")
+	}
+	return nil
 }
 
 func ls(ctx context.Context, call *Call) error {
@@ -67,6 +90,7 @@ func ls(ctx context.Context, call *Call) error {
 	if err != nil {
 		return err
 	}
+	long := options.flags['l']
 	slices.Sort(targets)
 	type operand struct {
 		name  string
@@ -88,7 +112,7 @@ func ls(ctx context.Context, call *Call) error {
 			dirs = append(dirs, operand{name: target, entry: entry})
 			continue
 		}
-		if err := printListEntry(call, target, entry, options.flags['l']); err != nil {
+		if err := printListEntry(ctx, call, target, target, entry, long); err != nil {
 			return err
 		}
 		printed = true
@@ -114,14 +138,24 @@ func ls(ctx context.Context, call *Call) error {
 		}
 		printed = true
 		if options.flags['a'] {
-			for _, name := range []string{".", ".."} {
-				if err := printListEntry(call, name, dir.entry, options.flags['l']); err != nil {
-					return err
-				}
+			// The C locale sorts . and .. bytewise with the other names, so
+			// names such as +page.svelte precede them.
+			parent, err := call.FS.Stat(ctx, path.Join(dir.name, ".."))
+			if err != nil {
+				return err
+			}
+			entries = append(entries, scm.Entry{Name: ".", Mode: dir.entry.Mode}, scm.Entry{Name: "..", Mode: parent.Mode})
+			slices.SortStableFunc(entries, func(a, b scm.Entry) int { return strings.Compare(a.Name, b.Name) })
+		}
+		if long {
+			// The total counts allocated blocks. Virtual files have no
+			// allocation, so the total is always 0 (as for an empty directory).
+			if _, err := fmt.Fprintln(call.Stdout, "total 0"); err != nil {
+				return err
 			}
 		}
 		for _, child := range entries {
-			if err := printListEntry(call, child.Name, child, options.flags['l']); err != nil {
+			if err := printListEntry(ctx, call, path.Join(dir.name, child.Name), child.Name, child, long); err != nil {
 				return err
 			}
 		}
@@ -129,13 +163,72 @@ func ls(ctx context.Context, call *Call) error {
 	return errors.Join(operandErrors...)
 }
 
-func printListEntry(call *Call, name string, entry scm.Entry, long bool) error {
-	if long {
-		_, err := fmt.Fprintf(call.Stdout, "%s %s\n", entry.Mode, name)
+// printListEntry prints one ls line. The long format is the Unix mode string
+// and the name, followed by " -> target" for a symbolic link.
+func printListEntry(ctx context.Context, call *Call, target, name string, entry scm.Entry, long bool) error {
+	if !long {
+		_, err := fmt.Fprintln(call.Stdout, name)
 		return err
 	}
-	_, err := fmt.Fprintln(call.Stdout, name)
+	line := unixMode(entry.Mode) + " " + name
+	if entry.Mode.Type() == fs.ModeSymlink {
+		link, err := call.FS.ReadBlob(ctx, target)
+		if err != nil {
+			return err
+		}
+		line += " -> " + string(link)
+	}
+	_, err := fmt.Fprintln(call.Stdout, line)
 	return err
+}
+
+// unixMode formats a mode as ls -l does: a type character followed by the
+// permission triplets, including set-ID and sticky bits.
+func unixMode(mode fs.FileMode) string {
+	var b strings.Builder
+	switch {
+	case mode.IsDir():
+		b.WriteByte('d')
+	case mode&fs.ModeSymlink != 0:
+		b.WriteByte('l')
+	case mode&fs.ModeNamedPipe != 0:
+		b.WriteByte('p')
+	case mode&fs.ModeSocket != 0:
+		b.WriteByte('s')
+	case mode&fs.ModeCharDevice != 0:
+		b.WriteByte('c')
+	case mode&fs.ModeDevice != 0:
+		b.WriteByte('b')
+	default:
+		b.WriteByte('-')
+	}
+	special := [3]fs.FileMode{fs.ModeSetuid, fs.ModeSetgid, fs.ModeSticky}
+	for i := range 3 {
+		bits := mode.Perm() >> (6 - 3*i)
+		for j, c := range "rw" {
+			if bits&(4>>j) != 0 {
+				b.WriteRune(c)
+			} else {
+				b.WriteByte('-')
+			}
+		}
+		execute, set := bits&1 != 0, mode&special[i] != 0
+		switch {
+		case set && i == 2 && execute:
+			b.WriteByte('t')
+		case set && i == 2:
+			b.WriteByte('T')
+		case set && execute:
+			b.WriteByte('s')
+		case set:
+			b.WriteByte('S')
+		case execute:
+			b.WriteByte('x')
+		default:
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
 }
 
 func tree(ctx context.Context, call *Call) error {
@@ -182,11 +275,21 @@ func printTree(ctx context.Context, call *Call, target, prefix string, options l
 		if i == len(entries)-1 {
 			branch, indent = "└── ", "    "
 		}
-		if _, err := fmt.Fprintln(call.Stdout, prefix+branch+child.Name); err != nil {
+		childPath := path.Join(target, child.Name)
+		label := child.Name
+		if child.Mode.Type() == fs.ModeSymlink {
+			// tree shows a link's stored target and does not follow it.
+			link, err := call.FS.ReadBlob(ctx, childPath)
+			if err != nil {
+				return err
+			}
+			label += " -> " + string(link)
+		}
+		if _, err := fmt.Fprintln(call.Stdout, prefix+branch+label); err != nil {
 			return err
 		}
 		if child.Mode.IsDir() && (options.maxDepth < 0 || depth < options.maxDepth) {
-			if err := printTree(ctx, call, path.Join(target, child.Name), prefix+indent, options, depth+1); err != nil {
+			if err := printTree(ctx, call, childPath, prefix+indent, options, depth+1); err != nil {
 				return err
 			}
 		}
