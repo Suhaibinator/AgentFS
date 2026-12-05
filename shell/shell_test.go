@@ -53,7 +53,7 @@ func TestShellRun(t *testing.T) {
 		{"unquoted heredoc", "cat <<END | cat\n$VALUE\nEND\necho done", "first   last\ndone\n", 0, ""},
 		{"continued heredoc", "cat <<-$END\n\tvalue=\\\n\t$VALUE\n\t$END", "value=\tfirst   last\n", 0, ""},
 		{"patch heredoc", "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: made\n+hello\n*** End Patch\nPATCH\ncat made", "hello\n", 0, ""},
-		{"parse before effects", "echo bad > file.txt; echo \"", "", 2, "unclosed quote"},
+		{"parse before effects", "echo bad > file.txt; echo \"", "", 2, "without closing quote"},
 		{"effects after parse error", "cat file.txt", "data\nmore\n", 0, ""},
 		{"command substitution", "echo $(pwd)", "/sub\n", 0, ""},
 		{"unregistered command", "/bin/sh", "", 127, "command not found"},
@@ -128,11 +128,11 @@ func TestUnsupportedShellSyntaxIsRejectedBeforeExecution(t *testing.T) {
 	tests := []struct {
 		name, script, diagnostic string
 	}{
-		{"incomplete command substitution", "echo $(pwd", "substitution"},
+		{"incomplete command substitution", "echo $(pwd", "without matching `$(`"},
 		{"backticks", "echo `pwd`", "command substitution"},
-		{"arithmetic expansion", "echo $((2 + 3))", "Compute the value separately"},
+		{"arithmetic assignment", "echo $((VALUE = 2))", "unsupported shell arithmetic expression"},
 		{"arithmetic command", "((2 + 3))", "shell arithmetic"},
-		{"parameter operators", "echo ${VALUE:-fallback}", "Use $NAME"},
+		{"parameter transformation", "echo ${VALUE@Q}", "unsupported parameter expansion"},
 		{"dollar quoting", "echo $'value'", "Use single quotes or double quotes"},
 		{"tilde redirect", "cat <~alice/workspace", "tilde expansion"},
 		{"brace list", "echo prefix{a,b}suffix", "List the alternatives explicitly"},
@@ -154,7 +154,7 @@ func TestUnsupportedShellSyntaxIsRejectedBeforeExecution(t *testing.T) {
 		{"here-string", "cat <<<example", "redirection \"<<<\""},
 		{"process substitution", "cat <(echo example)", "process substitution"},
 		{"stderr pipeline", "echo example |& cat", "Redirect stderr with 2>"},
-		{"heredoc in skipped branch", "true || cat <<END\n$(echo $((1 + 2)))\nEND", "shell arithmetic"},
+		{"heredoc in skipped branch", "true || cat <<END\n$(echo <(pwd))\nEND", "process substitution"},
 		{"heredoc backticks", "cat <<END\n`pwd`\nEND", "command substitution"},
 	}
 	for _, tt := range tests {

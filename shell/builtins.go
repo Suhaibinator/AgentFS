@@ -16,6 +16,8 @@ func builtinCommands() map[string]Command {
 		":":     func(context.Context, *Call) error { return nil },
 		"break": loopBuiltin(false), "continue": loopBuiltin(true), "return": returnBuiltin,
 		"exit": exitBuiltin, "set": setBuiltin, "export": exportBuiltin,
+		"test": testBuiltin, "[": bracketBuiltin, "printf": printfBuiltin,
+		"read": readBuiltin, "local": localBuiltin,
 	}
 }
 

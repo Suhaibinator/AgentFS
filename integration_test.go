@@ -66,7 +66,19 @@ func TestWorkersRestoreShellFunctionsFromLegacySnapshot(t *testing.T) {
 	store := session.NewMemory()
 	scope := session.Scope{OwnerID: 1, SessionID: 10}
 	ctx := t.Context()
-	legacy, err := store.Put(ctx, scope, session.StateKind, []byte(`{"version":1,"cwd":"/"}`))
+	// A snapshot written by the original implementation of function persistence.
+	legacyData, err := json.Marshal(struct {
+		Version   int               `json:"version"`
+		Cwd       string            `json:"cwd"`
+		Env       map[string]string `json:"env"`
+		Functions map[string][]byte `json:"functions"`
+	}{1, "/", map[string]string{"GREETING": "hello"}, map[string][]byte{
+		"saved": []byte(`saved() { echo "$GREETING"; }`),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := store.Put(ctx, scope, session.StateKind, legacyData)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +89,51 @@ func TestWorkersRestoreShellFunctionsFromLegacySnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer, reader := integrationWorker(store), integrationWorker(store)
+	if got := execOK(t, writer, scope, "migrate", "saved; pwd"); got != "hello\n/\n" {
+		t.Fatalf("legacy session output = %q", got)
+	}
+	var migratedHead uint64
+	_, err = store.Apply(ctx, scope, "inspect-migration", "inspect-migration", func(head uint64) (uint64, []byte, error) {
+		migratedHead = head
+		return head, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migratedHead == legacy {
+		t.Fatal("read-only command did not advance the legacy head to version 2")
+	}
+
+	// Apply the version check used by a worker from before this change.
+	// It refuses the snapshot before it can run a command or overwrite it.
+	legacyVersionError := errors.New("unsupported session version")
+	_, err = store.Apply(ctx, scope, "legacy-write", "legacy-write", func(head uint64) (uint64, []byte, error) {
+		data, err := store.Get(ctx, scope, session.StateKind, head, agentfs.DefaultMaxStateBytes)
+		if err != nil {
+			return 0, nil, err
+		}
+		var previousSchema struct{ Version int }
+		if err := json.Unmarshal(data, &previousSchema); err != nil {
+			return 0, nil, err
+		}
+		if previousSchema.Version != 1 {
+			return 0, nil, legacyVersionError
+		}
+		return legacy, nil, nil
+	})
+	if !errors.Is(err, legacyVersionError) {
+		t.Fatalf("legacy worker was not refused: %v", err)
+	}
+	_, err = store.Apply(ctx, scope, "inspect-legacy-attempt", "inspect-legacy-attempt", func(head uint64) (uint64, []byte, error) {
+		if head != migratedHead {
+			return 0, nil, fmt.Errorf("legacy worker changed the head from %d to %d", migratedHead, head)
+		}
+		return head, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	const definition = `emit() { cat <<BODY; } > "$1"; echo defined
 value=$2
 BODY
@@ -84,7 +141,7 @@ BODY
 	if got := execOK(t, writer, scope, "define", definition); got != "defined\n" {
 		t.Fatalf("definition output = %q", got)
 	}
-	if got := execOK(t, reader, scope, "invoke", `emit /out "hello world"; cat /out`); got != "value=hello world\n" {
+	if got := execOK(t, reader, scope, "invoke", `saved; emit /out "hello world"; cat /out`); got != "hello\nvalue=hello world\n" {
 		t.Fatalf("restored function output = %q", got)
 	}
 	other := session.Scope{OwnerID: scope.OwnerID, SessionID: scope.SessionID + 1}

@@ -105,20 +105,25 @@ Keep URLs, credentials, repository names, and mount config under host control. A
 
 ## Shell and Git
 
+AgentFS parses shell scripts with mvdan/sh v3.15.0 and validates the entire syntax tree before executing registered Go commands against the virtual workspace. [Upstream source](https://github.com/mvdan/sh/tree/967d10da4ad3279b595dfe8cb514839b2c443314) · [BSD 3-Clause license](https://github.com/mvdan/sh/blob/967d10da4ad3279b595dfe8cb514839b2c443314/LICENSE)
+
 | Commands | Examples and behavior |
 | --- | --- |
 | `help` | List registered commands. Use `help NAME` for a command's supported form or `help syntax` for control flow and execution limits. |
 | `pwd`, `cd`, `ls`, `tree`, `find` | `ls -la /backend`, `tree -L 2`, `find . -name '*.go'` |
 | `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `sort`, `uniq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
 | `echo`, `true`, `false`, `exit`, `set`, `export` | Write text (`echo -e` interprets backslash escapes) and control execution. `exit [N]` stops the script. `set -e`, `set -u`, and `set -o pipefail` follow POSIX sh, and any other `set` usage stops the script with status 2. |
+| `test`, `[`, `printf`, `read`, `local` | Test values and virtual paths, write formatted text, read a line from standard input, and declare function-local variables. |
 | `:`, `break`, `continue`, `return` | `:` succeeds. `break [N]` and `continue [N]` control enclosing loops. `return [STATUS]` leaves the current function. |
 | `mkdir`, `rm`, `cp`, `mv`, `sed`, `apply_patch` | `mkdir -p /scratch`, `sed -i 's/old/new/g' file.txt`, `apply_patch < /scratch/edit.patch` |
 | `git status`, `git diff`, `git log`, `git show`, `git branch` | Inspect the mount from any directory within it. `git diff` compares the working tree with the index. `git diff --cached` compares the index with HEAD. `git log --oneline -n 5` includes pending commits. `git show HEAD:path/to/file` reads the committed version. Output follows Git's defaults: renames are detected, an untracked directory is listed once, and `git log` shows each commit's author and date. |
 | `git checkout`, `git add`, `git commit`, `git push` | Checkout an existing branch from a clean workspace. Stage snapshots with `git add <path>` or `git add -A`. Save staged content locally with `git commit -m 'Update docs'`, which cleans up whitespace in the message as Git does. Publish pending commits to the checked-out branch with `git push`. |
 
-The shell supports quoting, variables such as `$?`, `$PWD`, and `$$`, tilde expansion from `HOME`, filename globs, pipelines, `&&`, `||`, and brace groups. Redirect descriptors 0, 1, and 2 with `<`, `>`, `>>`, `2>`, `1>>`, `2>&1`, or `>&2`. `/dev/null` reads as empty and discards writes. `cd -` returns to `$OLDPWD`, which persists between calls like the working directory. Assignments before special builtins such as `export`, `set`, and `exit` persist. Assignments before regular commands and functions apply for the duration of the call. `export NAME=value` expands its value as an assignment does. Commands in a brace group share redirected file input, so `{ head -n 1; cat; } < file` prints the whole file. Quote a here-document delimiter to preserve its body verbatim.
+The shell supports quoting, variables such as `$?`, `$PWD`, and `$$`, tilde expansion from `HOME`, filename globs, pipelines, `&&`, `||`, and brace groups. Redirect descriptors 0, 1, and 2 with `<`, `>`, `>>`, `2>`, `1>>`, `2>&1`, or `>&2`. `/dev/null` reads as empty and discards writes. `cd -` returns to `$OLDPWD`, which persists between calls like the working directory. Assignments before special builtins such as `export`, `set`, and `exit` persist. Assignments before regular commands and functions apply for the duration of the call. Commands in a brace group share redirected file input, so `{ head -n 1; cat; } < file` prints the whole file. Quote a here-document delimiter to preserve its body verbatim.
 
 Use `for name in WORD ...; do ...; done`, `while ...; do ...; done`, or `until ...; do ...; done` for loops. `if ...; then ...; elif ...; then ...; else ...; fi` uses the exit status of each condition. `case WORD in PATTERN) ...;; esac` runs the first matching arm.
+
+Use `[ "$i" = 2 ] && break` to stop a loop on a match. `printf 'a\nb\n' | while read -r line; do echo "$line"; done` prints both lines. Use `$((i + 1))` for integer arithmetic, `${NAME:-default}` for a default, and `${#NAME}` for the length of a value. Arithmetic reads numeric variable values. Assign its result with a shell assignment such as `i=$((i + 1))`. `local NAME=value` scopes a variable to the current function call and the functions it invokes.
 
 Define a function with `name() { ...; }`. Definitions persist in the session. Each call has its own positional arguments (`$1`, `$#`, `$@`, `$*`), and `for name; do ...; done` iterates over those arguments. `set --` clears the current arguments. Use `$(...)` to substitute stdout with its trailing newlines removed. Quote the substitution to preserve whitespace. Substitutions and individual pipeline stages have their own working directory, variables, shell options, positional arguments, and function definitions. Their virtual filesystem changes are visible to the enclosing script. The last stage supplies the pipeline status by default.
 
@@ -130,7 +135,7 @@ An input containing a NUL byte is binary. `grep` reports `binary file matches` o
 
 Recursive `rg` honors `.gitignore` (inside a Git repository), `.ignore`, and `.rgignore` files in the searched directories and their parents, with gitignore pattern syntax. Paths named on the command line are always searched. Use `rg --no-ignore -n TODO .` to search without ignore rules. A symlinked ignore file stops the search with status 2. Recursive searches skip hidden paths unless you pass `--hidden`. The `/dev` directory is reserved for the virtual `/dev/null`.
 
-For common `awk` and `cut` tasks, use `grep` or `rg` to filter lines and `sed` substitutions to extract delimited fields. Use `git diff` to review changes in a mounted repository. AgentFS checks the whole script before running any commands and rejects unsupported syntax such as backticks, arithmetic expansion, standalone parenthesized groups, process substitution, and background jobs.
+For common `awk` and `cut` tasks, use `grep` or `rg` to filter lines and `sed` substitutions to extract delimited fields. Use `git diff` to review changes in a mounted repository. The shell rejects constructs outside its virtual execution policy, including arrays, `[[ ... ]]`, backticks, standalone parenthesized groups, process substitution, and background jobs.
 
 `git status` and `git add` honor `.gitignore` files in the mount's working tree, including nested files and negated patterns. Untracked ignored files are never staged, so `git add -A && git commit` leaves them out. Naming an ignored path in `git add` stages the other paths and exits with status 1. Tracked files stay tracked when a pattern matches them.
 
@@ -165,7 +170,7 @@ Register `agentfs.ToolName` with `agentfs.ToolDescription`, `agentfs.InputSchema
 4. Set `Service.InitialState` for initial mounts and `Service.Providers` for scoped provider instances. With the default initial state, sessions start at `/` with writable `/scratch` and `/tmp` directories. Use a stable host-generated request key for one logical invocation and reuse it with the same arguments on delivery retries. A committed receipt replays its result without re-executing the command. Reusing the key with different arguments is rejected. Use a fresh key for a new command or output page.
 5. Keep the current state attachment reachable and retain output attachments for as long as their IDs can be used, including from replayable receipts. Head updates and receipts commit together. Attachment writes can outlive a failed head transaction, so allow for in-flight writes when collecting unreferenced attachments. Keep receipt retention aligned with the host's retry window.
 
-Roll out function support to every worker that saves session state before accepting commands that define functions. A version-1 snapshot without function definitions opens with an empty function table.
+Workers with function support read version-1 and version-2 snapshots and save version 2. Version-1 workers reject a version-2 snapshot before running a command, which protects saved functions during a rolling upgrade. Route sessions that have advanced to version 2 to upgraded workers.
 
 ## Read bounded output
 

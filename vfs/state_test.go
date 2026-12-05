@@ -3,6 +3,7 @@ package vfs
 import (
 	"encoding/json"
 	"io/fs"
+	"reflect"
 	"testing"
 )
 
@@ -104,6 +105,34 @@ func TestStateValidation(t *testing.T) {
 				t.Fatal("accepted invalid state")
 			}
 		})
+	}
+}
+
+func TestLegacyStateWritesCurrentSnapshot(t *testing.T) {
+	legacy := fixtureState()
+	legacy.Version = 1
+	legacy.Functions["emit"] = []byte("emit() { echo '\xff'; }")
+	if err := legacy.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Version != 1 {
+		t.Fatalf("marshal mutated the caller's version: %d", legacy.Version)
+	}
+	var restored State
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.Version != 2 {
+		t.Fatalf("snapshot version = %d, want 2", restored.Version)
+	}
+	restored.InitMaps()
+	restored.Version = legacy.Version
+	if !reflect.DeepEqual(&restored, legacy) {
+		t.Fatalf("legacy state changed during migration: %+v", restored)
 	}
 }
 

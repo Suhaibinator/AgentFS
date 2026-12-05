@@ -15,7 +15,7 @@ import (
 // set -e is ignored inside an and-or list except for its last command. A
 // brace group whose status comes from such an ignored failure does not stop
 // the shell either: POSIX applies errexit to the failed simple command, and
-// both dash and bash-as-sh continue after the group. AgentFS exits.
+// both dash and bash-as-sh continue after the group.
 func TestAdversarialErrexitGroups(t *testing.T) {
 	for _, script := range []string{
 		`set -e; { false && true; }; echo after`,
@@ -25,7 +25,7 @@ func TestAdversarialErrexitGroups(t *testing.T) {
 		`set -e; { false && true; echo in; false && true; }; echo after`,
 		`set -e; { false && true; }; echo after; false; echo not reached`,
 	} {
-		t.Run(script, func(t *testing.T) { knownGap(t); compareStatus(t, script) })
+		t.Run(script, func(t *testing.T) { compareStatus(t, script) })
 	}
 }
 
@@ -106,7 +106,6 @@ func TestAdversarialBashEcho(t *testing.T) {
 // "HOME not set", fails with status 1, and stays in the current directory.
 // The fixture session has no HOME, as a fresh AgentFS session does not.
 func TestAdversarialCdWithoutHome(t *testing.T) {
-	knownGap(t)
 	for _, mounted := range []bool{false, true} {
 		ctx := context.Background()
 		fsys, _ := virtualFixture(t, ctx, mounted, false)
@@ -293,9 +292,8 @@ func TestAdversarialSessionSequences(t *testing.T) {
 	}
 }
 
-// bash reports an unset parameter under set -u as "unbound variable" and
-// exits with status 127 (bash 3.2 and 5 agree). AgentFS exits 2, as dash
-// does.
+// Bash 3.2 and 5 report an unset parameter under set -u as "unbound variable"
+// and exit with status 127.
 func TestAdversarialBashNounsetStatus(t *testing.T) {
 	for _, script := range []string{
 		`set -u; echo $NOPE; echo after`,
@@ -303,7 +301,6 @@ func TestAdversarialBashNounsetStatus(t *testing.T) {
 		`set -u; { echo "$NOPE"; }; echo after`,
 	} {
 		t.Run(script, func(t *testing.T) {
-			knownGap(t)
 			runOracle(t, oracleCase{script: script, exactStatus: true, bash: true})
 		})
 	}
@@ -329,8 +326,7 @@ func TestAdversarialBash5Guards(t *testing.T) {
 	}
 }
 
-// bash accepts echo options as separate words and applies the last of -e and
-// -E. AgentFS rejects options after the first word as ambiguous.
+// Bash accepts echo options as separate words and applies the last of -e and -E.
 func TestAdversarialBashEchoSeparateOptions(t *testing.T) {
 	for _, script := range []string{
 		`echo -n -e 'a\tb'; echo`,
@@ -341,7 +337,6 @@ func TestAdversarialBashEchoSeparateOptions(t *testing.T) {
 		`echo -n -E -e 'c\td'; echo`,
 	} {
 		t.Run(script, func(t *testing.T) {
-			knownGap(t)
 			runOracle(t, oracleCase{script: script, exactStatus: true, bash: true})
 		})
 	}

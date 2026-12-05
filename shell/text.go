@@ -102,21 +102,14 @@ func writeText(w io.Writer, s string) error {
 	return err
 }
 
-// echoCommand reads options from its first word only, as sh's echo does for
-// -n, so "echo -n -n x" prints "-n x". -e interprets backslash escapes as in
-// bash. A later word that bash would read as -e or -E is rejected, because sh
-// prints it while bash consumes it.
+// echoCommand consumes leading option words and applies the last of -e and -E.
 func echoCommand(ctx context.Context, c *Call) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	args := c.Args
 	newline, escapes := true, false
-	isOption := func(arg string) bool { return len(arg) > 1 && arg[0] == '-' && strings.Trim(arg[1:], "neE") == "" }
-	if len(args) > 0 && isOption(args[0]) {
-		if len(args) > 1 && isOption(args[1]) && strings.ContainsAny(args[1], "eE") {
-			return usageErrorf("options after the first word are ambiguous (%q). Combine them in one word, such as -ne", args[1])
-		}
+	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && strings.Trim(args[0][1:], "neE") == "" {
 		for _, option := range args[0][1:] {
 			switch option {
 			case 'n':

@@ -126,3 +126,73 @@ echo reached`},
 		t.Run(tt.name, func(t *testing.T) { compareStatus(t, tt.script) })
 	}
 }
+
+func TestShellLoopIdioms(t *testing.T) {
+	for _, tt := range []struct{ name, script string }{
+		{"test in an and-list stops the loop", `set -e
+for i in 1 2 3; do
+  [ "$i" = 2 ] && break
+  printf '%s\n' "$i" >>out
+done
+cat out`},
+		{"test scalars and virtual file predicates", `set -e
+test -n one
+test -z ''
+[ -f a.txt ] && [ -d dir ] && [ ! -f dir ] && echo yes >out
+cat out`},
+		{"printf pipes literal lines to a read loop", `printf '%s\n' ' a ' 'b\c' '' | while IFS= read -r line; do
+  printf '<%s>\n' "$line" >>out
+done
+cat out`},
+		{"read leaves remaining redirected input available", `{ read -r first; read -r second; printf '%s\n' "$first" "$second"; cat; } <a.txt`},
+		{"read splits fields and keeps the remaining fields in the last name", `printf '%s\n' 'one:two:three:four' | {
+  IFS=: read -r first second remaining
+  printf '%s/%s/%s\n' "$first" "$second" "$remaining"
+}`},
+		{"substitution counts printf lines", `n=$(printf 'a\nb\n' | wc -l); echo $n`},
+		{"counter advances using arithmetic expansion", `i=0
+while [ "$i" -lt 3 ]; do
+  i=$((i+1))
+  printf '%d\n' "$i" >>out
+done
+cat out`},
+	} {
+		t.Run(tt.name, func(t *testing.T) { compareStatus(t, tt.script) })
+	}
+}
+
+func TestShellLocalVariables(t *testing.T) {
+	runOracle(t, oracleCase{exactStatus: true, bash: true, script: `
+AFS_VALUE=global
+inner() {
+  printf 'visible:%s\n' "$AFS_VALUE"
+  local AFS_VALUE='inner value'
+  printf 'inner:%s\n' "$AFS_VALUE"
+  return 7
+}
+outer() {
+  local AFS_VALUE=$1
+  inner || printf 'status:%s\n' "$?"
+  printf 'outer:%s\n' "$AFS_VALUE"
+  local AFS_TEMP=temporary
+}
+outer 'outer value'
+printf 'restored:%s/%s\n' "$AFS_VALUE" "${AFS_TEMP-unset}"`})
+}
+
+func TestShellScalarParameterOperators(t *testing.T) {
+	for _, tt := range []struct{ name, script string }{
+		{"length and default preserve whitespace and distinguish unset from empty", `AFS_EMPTY=; AFS_VALUE='one two'
+printf '%s\n' "${#AFS_VALUE}" "${AFS_MISSING:-two words}" "${AFS_EMPTY-fallback}" "${AFS_EMPTY:-fallback}"`},
+		{"fallback substitutions expand only when selected", `AFS_VALUE=set
+printf '%s\n' "${AFS_VALUE:-$(echo skipped >out)}" "${AFS_MISSING:-$(echo chosen >other; echo result)}"
+cat other`},
+		{"assignment and alternate operate on scalars under nounset", `set -u
+printf '%s\n' "${AFS_VALUE:=chosen}" "${AFS_VALUE:+set}" "${AFS_MISSING:+skipped}"
+printf '<%s>\n' "$AFS_VALUE"`},
+		{"prefix and suffix operators honor shell patterns", `AFS_TARGET=dir/sub/file.txt
+printf '%s\n' "${AFS_TARGET#*/}" "${AFS_TARGET##*/}" "${AFS_TARGET%.*}" "${AFS_TARGET%%/*}"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) { compareStatus(t, tt.script) })
+	}
+}

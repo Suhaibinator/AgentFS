@@ -75,6 +75,7 @@ func (r *runner) subshell() (*runner, func()) {
 	cwd, env, functions := state.Cwd, state.Env, state.Functions
 	state.Env, state.Functions = maps.Clone(env), maps.Clone(functions)
 	child := *r
+	child.locals = maps.Clone(r.locals)
 	return &child, func() { state.Cwd, state.Env, state.Functions = cwd, env, functions }
 }
 
@@ -102,6 +103,7 @@ func isLimitError(err error) bool {
 func (r *runner) expansion(call *Call) expansion {
 	return expansion{
 		fs: r.fsys, status: call.status, nounset: r.nounset, positionals: r.positionals,
+		step: r.budget.take,
 		substitute: func(ctx context.Context, body []pipeline, status int, assigned map[string]string) (string, int, error) {
 			if err := r.budget.take(ctx); err != nil {
 				return "", 1, err
@@ -126,9 +128,13 @@ func (r *runner) expansion(call *Call) expansion {
 func expansionFailure(call *Call, err error) (int, error) {
 	call.compoundStatus = false
 	_, fatal := errors.AsType[unsetError](err)
+	_, failed := errors.AsType[parameterFailure](err)
 	code, err := report(call.Stderr, "", err)
 	if err == nil && fatal {
-		return 2, exitRequest{2}
+		return 127, exitRequest{127}
+	}
+	if err == nil && failed {
+		return 1, exitRequest{1}
 	}
 	return code, err
 }
@@ -254,13 +260,15 @@ func (r *runner) function(name string, source []byte) (*functionDefinition, erro
 	if definition := r.parsed[name]; definition != nil && definition.source == string(source) {
 		return definition, nil
 	}
-	program, err := parse(string(source))
+	text := string(source)
+	program, err := parse(text)
 	if err != nil {
 		return nil, fmt.Errorf("invalid saved function %q: %w", name, err)
 	}
 	if len(program) == 1 && len(program[0].commands) == 1 {
 		definition := program[0].commands[0].function
 		if definition != nil && definition.name == name {
+			definition.source = text // keep the saved bytes as the cache key
 			r.parsed[name] = definition
 			return definition, nil
 		}
@@ -291,6 +299,12 @@ func (r *runner) invoke(ctx context.Context, call *Call, ignoreErrexit bool) (in
 	positionals, loopDepth, inFunction := r.positionals, r.loopDepth, r.inFunction
 	defer func() { r.positionals, r.loopDepth, r.inFunction = positionals, loopDepth, inFunction }()
 	r.positionals, r.loopDepth, r.inFunction = call.Args[1:], 0, true
+	outerLocals := r.locals
+	r.locals = make(map[string]savedVariable)
+	defer func() {
+		restoreVariables(r.fsys.State.Env, r.locals)
+		r.locals = outerLocals
+	}()
 	frame := *call
 	frame.Args = nil
 	code, err := r.command(ctx, definition.command, &frame, ignoreErrexit)

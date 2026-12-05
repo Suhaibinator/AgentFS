@@ -36,6 +36,11 @@ var commandForms = map[string]string{
 	"echo":        "echo [-neE] [TEXT ...]",
 	"true":        "true",
 	"false":       "false",
+	"test":        "test [EXPRESSION]",
+	"[":           "[ [EXPRESSION] ]",
+	"printf":      "printf FORMAT [ARG ...]",
+	"read":        "read [-r] [--] [NAME ...]",
+	"local":       "local [--] [NAME[=VALUE] ...]",
 	"mkdir":       "mkdir [-p] PATH ...",
 	"rm":          "rm [-frR] PATH ...",
 	"cp":          "cp [-frR] SOURCE ... DEST",
@@ -74,6 +79,7 @@ func (e *Engine) help(_ context.Context, c *Call) error {
 					"case WORD in PATTERN) COMMANDS;; esac\n"+
 					"NAME() { COMMANDS; } defines a session function with its own positional arguments.\n"+
 					"$(COMMANDS) substitutes stdout with trailing newlines removed.\n"+
+					"$((EXPR)) expands an integer expression. ${NAME:-WORD} gives a default, and ${#NAME} gives the value's length.\n"+
 					"Each script has a shared limit of %d steps, %s and %d evaluator levels.\n", steps, duration, maxEvaluatorDepth))
 		}
 		if _, ok := e.Commands[name]; !ok {

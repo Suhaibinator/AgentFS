@@ -49,3 +49,19 @@ func TestNestedSyntaxUsesSharedLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestFunctionSourcePreservesLiteralDelimiterAndCarriageReturn(t *testing.T) {
+	script := "capture() { cat <<${END}; echo 'done\r'; }\nvalue=$1\r\n${END}\n"
+	parsed, err := parse(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	definition := parsed[0].commands[0].function
+	if definition.source != script {
+		t.Fatalf("saved definition = %q, want %q", definition.source, script)
+	}
+	body := definition.command.group[0].commands[0].redirects[0].body
+	if len(body) != 3 || body[0].value != "value=" || !body[1].variable || body[1].value != "1" || body[2].value != "\r\n" {
+		t.Fatalf("here-document body = %#v", body)
+	}
+}

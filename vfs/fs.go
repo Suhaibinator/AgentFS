@@ -33,6 +33,7 @@ func Open(state *State, providers map[string]scm.Provider) (*FS, error) {
 			return nil, fmt.Errorf("mount %q: unavailable provider %q", root, m.Provider)
 		}
 	}
+	state.Version = StateVersion
 	state.InitMaps()
 	return &FS{State: state, providers: providers}, nil
 }

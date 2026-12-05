@@ -34,7 +34,7 @@ func TestUnsupportedCompoundSyntax(t *testing.T) {
 	for _, tc := range []struct {
 		name, script, reason, alternative string
 	}{
-		{"arithmetic expansion", "echo prefix >prefix; echo $((1 + 1))", "substitution", "variable"},
+		{"arithmetic command", "echo prefix >prefix; ((value=1))", "arithmetic", ""},
 		{"backticks", "echo prefix >prefix; echo `echo body >body`", "substitution", "pipeline"},
 		{"grouping", "echo prefix >prefix; (echo body >body)", "group", "separate"},
 		{"process substitution", "echo prefix >prefix; cat <(echo body >body)", "substitution", "pipeline"},
@@ -43,7 +43,10 @@ func TestUnsupportedCompoundSyntax(t *testing.T) {
 		{"arithmetic for loop", "echo prefix >prefix; for ((i=0;i<2;i++)); do echo body; done", "arithmetic", "variable"},
 		{"Bash function keyword", "echo prefix >prefix; function body { echo body; }", "function", "unsupported"},
 		{"case fallthrough", "echo prefix >prefix; case word in word) echo body ;& esac", "case", "unsupported"},
-		{"arithmetic in skipped conditional", "echo prefix >prefix; if false; then echo $((1 + 1)); fi", "substitution", "variable"},
+		{"arrays in skipped conditional", "echo prefix >prefix; if false; then values=(one two); fi", "array", ""},
+		{"extended test in unused function", "echo prefix >prefix; body() { [[ word = word ]]; }", "test", ""},
+		{"array index in skipped parameter expansion", "echo prefix >prefix; true || echo ${value[0]:-fallback}", "array", ""},
+		{"process substitution in unselected operand", "echo prefix >prefix; value=present; echo ${value:-$(cat <(echo hidden))}", "substitution", ""},
 		{"process substitution in unused function", "echo prefix >prefix; body() { cat <(echo body); }", "substitution", "pipeline"},
 		{"background job in skipped substitution", "echo prefix >prefix; true || echo $(echo $(echo body >&2 &))", "background", ";"},
 		{"backticks in substitution in skipped heredoc", "echo prefix >prefix; false && cat <<END\n$(echo `echo body`)\nEND\n", "substitution", "pipeline"},

@@ -9,7 +9,7 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 image=agentfs-linux-reference
-docker build --quiet --tag "$image" "$root/.github/linux-reference" >/dev/null
+docker build --quiet --tag "$image" --file "$root/.github/linux-reference/Dockerfile" "$root" >/dev/null
 if [ "$#" -eq 0 ]; then
 	set -- -race -count=1 ./...
 fi

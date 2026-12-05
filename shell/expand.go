@@ -35,6 +35,7 @@ type expansion struct {
 	assigned           map[string]string
 	positionals        []string
 	substitute         func(context.Context, []pipeline, int, map[string]string) (string, int, error)
+	step               func(context.Context) error
 	didSubstitute      bool
 	substitutionStatus int
 }
@@ -46,41 +47,41 @@ const processID = "1"
 // unsetError reports an unset parameter while set -u is active.
 type unsetError struct{ name string }
 
-func (e unsetError) Error() string { return e.name + ": parameter not set" }
+func (e unsetError) Error() string { return e.name + ": unbound variable" }
 
 // parameter returns the scalar value of a named or special parameter.
 func (e *expansion) parameter(name string) (string, error) {
-	switch {
-	case name == "?":
-		return strconv.Itoa(e.status), nil
-	case name == "#":
-		return strconv.Itoa(len(e.positionals)), nil
-	case name == "@" || name == "*":
-		ifs := e.ifs()
-		_, width := utf8.DecodeRuneInString(ifs)
-		return strings.Join(e.positionals, ifs[:width]), nil
-	case name == "$":
-		return processID, nil
-	case name == "PWD":
-		return e.fs.State.Cwd, nil
-	case positionalName(name):
-		index, err := strconv.Atoi(name)
-		if err == nil && index > 0 && index <= len(e.positionals) {
-			return e.positionals[index-1], nil
-		}
-		if e.nounset {
-			return "", unsetError{name}
-		}
-		return "", nil
-	}
-	if value, ok := e.assigned[name]; ok {
-		return value, nil
-	}
-	value, ok := e.fs.State.Env[name]
-	if !ok && e.nounset {
+	value, set := e.lookupParameter(name)
+	if !set && e.nounset {
 		return "", unsetError{name}
 	}
 	return value, nil
+}
+
+func (e *expansion) lookupParameter(name string) (string, bool) {
+	switch {
+	case name == "?":
+		return strconv.Itoa(e.status), true
+	case name == "#":
+		return strconv.Itoa(len(e.positionals)), true
+	case name == "@" || name == "*":
+		return strings.Join(e.positionals, e.ifsSeparator()), true
+	case name == "$":
+		return processID, true
+	case name == "PWD":
+		return e.fs.State.Cwd, true
+	case positionalName(name):
+		index, err := strconv.Atoi(name)
+		if err == nil && index > 0 && index <= len(e.positionals) {
+			return e.positionals[index-1], true
+		}
+		return "", false
+	}
+	if value, ok := e.assigned[name]; ok {
+		return value, true
+	}
+	value, ok := e.fs.State.Env[name]
+	return value, ok
 }
 
 func (e *expansion) ifs() string {
@@ -93,8 +94,14 @@ func (e *expansion) ifs() string {
 	return " \t\n"
 }
 
+func (e *expansion) ifsSeparator() string {
+	ifs := e.ifs()
+	_, width := utf8.DecodeRuneInString(ifs)
+	return ifs[:width]
+}
+
 func assignment(w word) (string, word, bool) {
-	if len(w) == 0 || w[0].quoted || w[0].variable || w[0].substitution != nil {
+	if len(w) == 0 || w[0].quoted || w[0].isExpansion() {
 		return "", nil, false
 	}
 	name, value, ok := strings.Cut(w[0].value, "=")
@@ -170,21 +177,43 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 		}
 		return nil
 	}
+	if err := e.expandParts(ctx, w, split, false, false, func(part expandedPart) error {
+		if part.startsArgument {
+			if !part.quoted && len(ifs) > 0 && strings.ContainsRune(" \t\n", rune(ifs[0])) {
+				// A whitespace separator can combine with an IFS delimiter
+				// at the start of the following argument.
+				pendingWhitespace = true
+			} else {
+				flush(present && !pendingWhitespace)
+			}
+		}
+		return appendValue(part.text, part.quoted, part.expanded)
+	}); err != nil {
+		return nil, err
+	}
+	flush(!split || present && !pendingWhitespace)
+	return fields, nil
+}
+
+type expandedPart struct {
+	text                             string
+	quoted, expanded, startsArgument bool
+}
+
+func (p piece) isExpansion() bool {
+	return p.variable || p.substitution != nil || p.parameter != nil || p.arithmetic != nil
+}
+
+// expandParts keeps quoting and positional argument boundaries until the
+// containing word is split. A selected parameter operand contributes its parts
+// directly so quotes inside ${NAME:-word} survive unquoted use of the expansion.
+func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, operand bool, emit func(expandedPart) error) error {
 	for index, p := range w {
-		if split && p.variable && (p.value == "@" || p.value == "*" && !p.quoted) {
-			whitespaceBoundary := !p.quoted && len(ifs) > 0 && strings.ContainsRune(" \t\n", rune(ifs[0]))
+		partQuoted := quoted || p.quoted
+		if split && p.variable && (p.value == "@" || p.value == "*" && !partQuoted) {
 			for i, arg := range e.positionals {
-				if i > 0 {
-					if whitespaceBoundary {
-						// A whitespace separator can combine with an IFS
-						// delimiter at the start of the following argument.
-						pendingWhitespace = true
-					} else {
-						flush(present && !pendingWhitespace)
-					}
-				}
-				if err := appendValue(arg, p.quoted, true); err != nil {
-					return nil, err
+				if err := emit(expandedPart{arg, partQuoted, true, i > 0}); err != nil {
+					return err
 				}
 			}
 			continue
@@ -195,21 +224,26 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 		if split && opensQuotedAt(w, index) {
 			continue
 		}
+		if p.parameter != nil {
+			if err := e.expandParameter(ctx, p.parameter, split, partQuoted, emit); err != nil {
+				return err
+			}
+			continue
+		}
 		s, err := e.expandPiece(ctx, p)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if err := appendValue(s, p.quoted || p.tilde, p.variable || p.substitution != nil); err != nil {
-			return nil, err
+		if err := emit(expandedPart{s, partQuoted || p.tilde, operand || p.isExpansion(), false}); err != nil {
+			return err
 		}
 	}
-	flush(!split || present && !pendingWhitespace)
-	return fields, nil
+	return nil
 }
 
 func opensQuotedAt(w word, i int) bool {
 	p := w[i]
-	if !p.quoted || p.value != "" || p.variable || p.substitution != nil || i+1 == len(w) {
+	if !p.quoted || p.value != "" || p.isExpansion() || i+1 == len(w) {
 		return false
 	}
 	next := w[i+1]
@@ -218,6 +252,8 @@ func opensQuotedAt(w word, i int) bool {
 
 func (e *expansion) expandPiece(ctx context.Context, p piece) (string, error) {
 	switch {
+	case p.arithmetic != nil:
+		return e.expandArithmetic(ctx, p.arithmetic)
 	case p.substitution != nil:
 		output, status, err := e.substitute(ctx, p.substitution.body, e.status, e.assigned)
 		if err != nil {

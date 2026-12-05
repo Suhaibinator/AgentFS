@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -14,8 +15,10 @@ import (
 	"unicode/utf8"
 )
 
-// StateVersion identifies the JSON representation of a session.
-const StateVersion = 1
+// StateVersion identifies the JSON representation written for sessions.
+const StateVersion = 2
+
+const legacyStateVersion = 1
 
 // Node kinds used by the working tree, index and local commits.
 const (
@@ -38,6 +41,17 @@ type State struct {
 	Index     map[string]Node          `json:"index,omitempty"`
 	Pending   map[string][]LocalCommit `json:"pending,omitempty"`
 	Blobs     map[string][]byte        `json:"blobs,omitempty"`
+}
+
+// MarshalJSON writes the current snapshot format. Older workers reject the
+// new version instead of discarding the function table when they save state.
+func (s State) MarshalJSON() ([]byte, error) {
+	if err := validateStateVersion(s.Version); err != nil {
+		return nil, err
+	}
+	type snapshot State
+	s.Version = StateVersion
+	return json.Marshal(snapshot(s))
 }
 
 // Mount binds a path to a repository at an immutable remote commit.
@@ -223,14 +237,23 @@ func (s *State) validateNode(p string, node Node) error {
 	return nil
 }
 
-// Validate checks the serialized state without contacting a provider. It
-// verifies workspace boundaries and recomputes every stored blob digest.
+func validateStateVersion(version int) error {
+	switch version {
+	case legacyStateVersion, StateVersion:
+		return nil
+	default:
+		return fmt.Errorf("unsupported session version %d", version)
+	}
+}
+
+// Validate checks either supported snapshot version without contacting a
+// provider. It verifies workspace boundaries and every stored blob digest.
 func (s *State) Validate() error {
 	if s == nil {
 		return fmt.Errorf("missing session state")
 	}
-	if s.Version != StateVersion {
-		return fmt.Errorf("unsupported session version %d", s.Version)
+	if err := validateStateVersion(s.Version); err != nil {
+		return err
 	}
 	if !validStatePath(s.Cwd) {
 		return fmt.Errorf("invalid working directory %q", s.Cwd)

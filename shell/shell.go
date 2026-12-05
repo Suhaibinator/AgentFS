@@ -31,9 +31,10 @@ type Call struct {
 	Stdout   io.Writer
 	Stderr   io.Writer
 
-	shell          *runner // the invoking script, for shell builtins
-	status         int     // $? when the command started
-	compoundStatus bool    // a body evaluated errexit for its own commands
+	shell                *runner // the invoking script, for shell builtins
+	status               int     // $? when the command started
+	compoundStatus       bool    // a body evaluated errexit for its own commands
+	temporaryAssignments map[string]savedVariable
 }
 
 // Command implementations must honor context cancellation.
@@ -85,6 +86,7 @@ type runner struct {
 	budget      *stepBudget
 	parsed      map[string]*functionDefinition
 	positionals []string
+	locals      map[string]savedVariable
 	depth       int
 	loopDepth   int
 	inFunction  bool
@@ -276,7 +278,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 	var inputPath string
 	for _, redirect := range command.redirects {
 		if isHereDocument(redirect.operator) {
-			body, err := expansion.fields(ctx, redirect.document.body, false)
+			body, err := expansion.fields(ctx, redirect.body, false)
 			if err != nil {
 				return expansionFailure(call, err)
 			}
@@ -351,22 +353,13 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		// persist in the shell. Before any other command they last only
 		// for that command, which may still change other variables.
 		if len(call.Args) > 0 && !specialBuiltins[call.Args[0]] {
-			previous := make(map[string]*string, len(assignments))
+			call.temporaryAssignments = make(map[string]savedVariable, len(assignments))
 			for name := range assignments {
-				if value, ok := fsys.State.Env[name]; ok {
-					previous[name] = &value
-				} else {
-					previous[name] = nil
-				}
+				value, present := fsys.State.Env[name]
+				call.temporaryAssignments[name] = savedVariable{value, present}
 			}
 			defer func() {
-				for name, value := range previous {
-					if value == nil {
-						delete(fsys.State.Env, name)
-					} else {
-						fsys.State.Env[name] = *value
-					}
-				}
+				restoreVariables(fsys.State.Env, call.temporaryAssignments)
 			}()
 		}
 		maps.Copy(fsys.State.Env, assignments)
