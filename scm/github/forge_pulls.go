@@ -121,7 +121,7 @@ type gqlAuthor struct {
 
 func (a gqlAuthor) actor() scm.Actor { return scm.Actor{ID: a.ID, Login: a.Login, Name: a.Name} }
 
-type gqlComments struct {
+type gqlPullComments struct {
 	Nodes []struct {
 		ID                  string              `json:"id"`
 		Author              gqlAuthor           `json:"author"`
@@ -348,7 +348,7 @@ type gqlPullRequest struct {
 		TotalCount int                `json:"totalCount"`
 	} `json:"projectCards"`
 	Milestone      *scm.Milestone      `json:"milestone"`
-	Comments       gqlComments         `json:"comments"`
+	Comments       gqlPullComments     `json:"comments"`
 	ReactionGroups []scm.ReactionGroup `json:"reactionGroups"`
 	Reviews        gqlReviews          `json:"reviews"`
 	LatestReviews  gqlReviews          `json:"latestReviews"`
@@ -445,7 +445,7 @@ func appendReviews(reviews []scm.Review, page gqlReviews) []scm.Review {
 	return reviews
 }
 
-func appendComments(pr *scm.PullRequest, page gqlComments) {
+func appendComments(pr *scm.PullRequest, page gqlPullComments) {
 	for _, c := range page.Nodes {
 		pr.Comments = append(pr.Comments, scm.Comment{
 			ID: c.ID, Author: c.Author.actor(), AuthorAssociation: c.AuthorAssociation, Body: c.Body,
@@ -618,8 +618,8 @@ func (p *Provider) searchPullRequests(ctx context.Context, owner, name, fragment
 	}
 }
 
-// searchQuote quotes a qualifier value as gh's search.Query does.
-func searchQuote(s string) string {
+// pullSearchQuote quotes a qualifier value as gh's search.Query does.
+func pullSearchQuote(s string) string {
 	if strings.ContainsAny(s, " \"\t\r\n") {
 		return strconv.Quote(s)
 	}
@@ -642,7 +642,7 @@ func pullRequestSearchQuery(repo string, opts scm.PullRequestListOptions) (strin
 		if strings.ContainsAny(value, "\"\\") || strings.ContainsFunc(value, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 			return fmt.Errorf("invalid %s filter %q", key, value)
 		}
-		qualifiers = append(qualifiers, qualifier{key, searchQuote(value)})
+		qualifiers = append(qualifiers, qualifier{key, pullSearchQuote(value)})
 		return nil
 	}
 	var is, state string
@@ -760,7 +760,7 @@ func (p *Provider) completePullRequest(ctx context.Context, owner, name string, 
 	if slices.Contains(fields, "comments") {
 		cursor := g.Comments.PageInfo
 		for page := 0; cursor.HasNextPage && page < nestedPageLimit; page++ {
-			var next gqlComments
+			var next gqlPullComments
 			if err := p.nestedPage(ctx, owner, name, g.Number, "CommentsForPullRequest", "comments", cursor.EndCursor, &next); err != nil {
 				return nil, err
 			}

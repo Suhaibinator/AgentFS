@@ -205,22 +205,6 @@ func pullNotFound(number int) error {
 		Path: []any{"repository", "pullRequest"}}}
 }
 
-func stringVar(v map[string]any, name string) string {
-	s, _ := v[name].(string)
-	return s
-}
-
-func stringsVar(v map[string]any, name string) []string {
-	items, _ := v[name].([]any)
-	out := make([]string, 0, len(items))
-	for _, item := range items {
-		if s, ok := item.(string); ok {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
 func inputVar(v map[string]any) map[string]any {
 	input, _ := v["input"].(map[string]any)
 	if input == nil {
@@ -229,7 +213,7 @@ func inputVar(v map[string]any) map[string]any {
 	return input
 }
 
-func (s *Server) actorNode(login string) any {
+func (s *Server) writeActorNode(login string) any {
 	u := s.User(login)
 	if u == nil {
 		return nil
@@ -261,7 +245,7 @@ func (s *Server) PullWriteNode(repo *Repo, p *Pull) map[string]any {
 	}
 	assignees := []any{}
 	for _, login := range p.Assignees {
-		if node := s.actorNode(login); node != nil {
+		if node := s.writeActorNode(login); node != nil {
 			assignees = append(assignees, node)
 		}
 	}
@@ -274,7 +258,7 @@ func (s *Server) PullWriteNode(repo *Repo, p *Pull) map[string]any {
 			}
 			requests = append(requests, map[string]any{"requestedReviewer": map[string]any{
 				"__typename": "Team", "slug": slug, "name": name, "organization": map[string]any{"login": org}}})
-		} else if node := s.actorNode(reviewer); node != nil {
+		} else if node := s.writeActorNode(reviewer); node != nil {
 			requests = append(requests, map[string]any{"requestedReviewer": node})
 		}
 	}
@@ -283,11 +267,11 @@ func (s *Server) PullWriteNode(repo *Repo, p *Pull) map[string]any {
 		milestone = map[string]any{"title": p.Milestone}
 	}
 	if p.MergedBy != "" {
-		mergedBy = s.actorNode(p.MergedBy)
+		mergedBy = s.writeActorNode(p.MergedBy)
 	}
 	return map[string]any{
 		"id": p.NodeID(repo), "number": p.Number, "title": p.Title, "body": p.Body, "state": p.State,
-		"url": s.PullURL(repo, p), "isDraft": p.Draft, "author": s.actorNode(p.Author),
+		"url": s.PullURL(repo, p), "isDraft": p.Draft, "author": s.writeActorNode(p.Author),
 		"baseRefName": p.Base, "headRefName": p.Head, "headRefOid": p.HeadSHA,
 		"headRepositoryOwner": map[string]any{"login": headOwner},
 		"headRepository":      map[string]any{"nameWithOwner": headOwner + "/" + headName},
@@ -302,7 +286,7 @@ func (s *Server) PullWriteNode(repo *Repo, p *Pull) map[string]any {
 // ReviewWriteNode renders a review for the write reads.
 func (s *Server) ReviewWriteNode(repo *Repo, p *Pull, r *Review) map[string]any {
 	return map[string]any{
-		"id": fmt.Sprintf("PRR_%d", r.ID), "author": s.actorNode(r.Author), "body": r.Body, "state": r.State,
+		"id": fmt.Sprintf("PRR_%d", r.ID), "author": s.writeActorNode(r.Author), "body": r.Body, "state": r.State,
 		"submittedAt": Time(r.SubmittedAt), "commit": map[string]any{"oid": r.CommitSHA},
 		"url": s.WebURL(fmt.Sprintf("%s/pull/%d#pullrequestreview-%d", repo.FullName(), p.Number, r.ID)),
 	}

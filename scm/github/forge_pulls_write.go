@@ -37,13 +37,6 @@ const reviewFields = `id author { login } body state submittedAt commit { oid } 
 // maxConnectionPages bounds paginated metadata reads (100 items a page).
 const maxConnectionPages = 50
 
-type gqlActor struct {
-	Typename string `json:"__typename"`
-	ID       string `json:"id"`
-	Login    string `json:"login"`
-	Name     string `json:"name"`
-}
-
 type gqlPull struct {
 	ID                  string    `json:"id"`
 	Number              int       `json:"number"`
@@ -151,11 +144,6 @@ func (r gqlReview) record() scm.ReviewRecord {
 		out.CommitOID = r.Commit.OID
 	}
 	return out
-}
-
-type pageInfo struct {
-	HasNextPage bool   `json:"hasNextPage"`
-	EndCursor   string `json:"endCursor"`
 }
 
 // multiError keeps the first error's text while matching others with

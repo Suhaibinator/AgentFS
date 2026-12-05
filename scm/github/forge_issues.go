@@ -147,9 +147,10 @@ type gqlIssue struct {
 }
 
 type gqlActor struct {
-	Login string `json:"login"`
-	ID    string `json:"id"`
-	Name  string `json:"name"`
+	Typename string `json:"__typename"`
+	Login    string `json:"login"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
 }
 
 type gqlPageInfo struct {

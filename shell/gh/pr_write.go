@@ -805,13 +805,6 @@ func prEdit(ctx context.Context, inv *Invocation, o *prEditOptions, args []strin
 	return err
 }
 
-func firstArg(args []string) string {
-	if len(args) == 0 {
-		return ""
-	}
-	return args[0]
-}
-
 // ---- gh pr ready ----
 
 func setupPRReady(f *FlagSet) Runner {

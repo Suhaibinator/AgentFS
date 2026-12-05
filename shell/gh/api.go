@@ -13,7 +13,6 @@ package gh
 // logging.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -481,20 +480,4 @@ func isBinary(content []byte) bool {
 		ct = strings.TrimSpace(ct[:i])
 	}
 	return !strings.HasPrefix(ct, "text/")
-}
-
-// containsEscapeSequence is gh's iostreams.ContainsEscapeSequence: an ESC
-// byte or a UTF-8 encoded C1 control character.
-func containsEscapeSequence(b []byte) bool {
-	if bytes.IndexByte(b, 0x1b) >= 0 {
-		return true
-	}
-	for len(b) > 0 {
-		r, size := utf8.DecodeRune(b)
-		if r >= 0x80 && r <= 0x9f {
-			return true
-		}
-		b = b[size:]
-	}
-	return false
 }
