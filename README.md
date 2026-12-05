@@ -4,6 +4,19 @@ AgentFS is an embeddable Go workspace for coding agents. A host exposes one tool
 
 The module path is `github.com/Suhaibinator/AgentFS` and the minimum Go version is 1.27.4. Run `go test -run Example -v .` from this checkout for a working example that mounts a repository, searches it, and reads a second output page. A host can add the checkout to its local Go workspace with `go work use /path/to/AgentFS`.
 
+## Try it interactively
+
+`cmd/agentfs-shell` lets you type commands into a workspace as an agent would, from a terminal:
+
+```sh
+go run ./cmd/agentfs-shell --mount /repo=.
+agentfs:/$ cd /repo && git status
+```
+
+`--mount PATH=DIR` (repeatable) imports DIR's files and executable bits, without `.git`, as one commit on branch `main` of an in-memory repository mounted at PATH. The import is capped at 256 MiB. Host files never change. Every command loads the workspace from the state file (`--state FILE`, default `./agentfs-state.json`), runs, and saves it back, so a later run continues with the same directory, variables, functions, edits and local commits. `git push` publishes to the in-memory repository, which is lost when the program exits. The next run then asks you to start over with `:reset`, as it does when DIR's files have changed.
+
+Type `:help` for help, `:reset` to delete the state and start fresh, and `:quit` or Ctrl-D to leave. Ctrl-C stops a running command and discards its changes. Unfinished input such as an open quote, a here-document or a `for` loop without `done` continues on a `>` prompt. The program has no line editing or history, so run it as `rlwrap go run ./cmd/agentfs-shell` for arrow keys. `-c 'SCRIPT'` runs one script and exits with its status, and commands piped to standard input run without prompts: `printf 'cd /tmp\nls\n' | go run ./cmd/agentfs-shell`.
+
 ## Workspace and providers
 
 A session can mount multiple repositories at distinct absolute paths such as `/backend` and `/frontend`. Resolve a branch to an immutable commit ID before creating each `vfs.Mount`. Advancing a remote branch leaves existing workspace reads pinned. Directory listings and blob reads fetch data on demand and merge it with the session's edits. Scratch files can live outside repository mounts.
