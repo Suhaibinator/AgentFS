@@ -123,7 +123,7 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 			}
 			return r.printTreeObject(spec, entries)
 		}
-		if err := r.printCommit(commit.ID, commit.Message, r.localAuthor(commit), false); err != nil {
+		if err := r.printCommit(commit.ID, commit.Message, nil, r.localAuthor(commit), false); err != nil {
 			return err
 		}
 		var deltas []gitDelta
@@ -194,8 +194,12 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 		return fmt.Errorf("commit %q not found", ref)
 	}
 	commit := commits[0]
-	if err := r.printCommit(commit.ID, commit.Message, commit.Author, false); err != nil {
+	if err := r.printCommit(commit.ID, commit.Message, commit.Parents, commit.Author, false); err != nil {
 		return err
+	}
+	// Git shows a merge as a dense combined diff (--cc).
+	if len(commit.Parents) > 1 {
+		return r.showCombined(ctx, commit.Parents, id)
 	}
 	parent := ""
 	if len(commit.Parents) > 0 {

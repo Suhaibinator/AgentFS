@@ -848,8 +848,9 @@ func gitSubject(message string) string {
 	return strings.Join(subject, " ")
 }
 
-// printCommit prints a commit in git's medium format, or as one line.
-func (r gitRepo) printCommit(id, message string, author scm.Signature, oneLine bool) error {
+// printCommit prints a commit in git's medium format, or as one line. The
+// medium format names a merge's parents on a Merge line.
+func (r gitRepo) printCommit(id, message string, parents []string, author scm.Signature, oneLine bool) error {
 	if oneLine {
 		_, err := fmt.Fprintf(r.call.Stdout, "%s %s\n", gitAbbrev(id), gitSubject(message))
 		return err
@@ -863,7 +864,15 @@ func (r gitRepo) printCommit(id, message string, author scm.Signature, oneLine b
 		date = author.When.Format("Mon Jan 2 15:04:05 2006 -0700")
 	}
 	var text strings.Builder
-	fmt.Fprintf(&text, "commit %s\nAuthor: %s\nDate:   %s\n\n", id, identity, date)
+	fmt.Fprintf(&text, "commit %s\n", id)
+	if len(parents) > 1 {
+		text.WriteString("Merge:")
+		for _, parent := range parents {
+			text.WriteString(" " + gitAbbrev(parent))
+		}
+		text.WriteString("\n")
+	}
+	fmt.Fprintf(&text, "Author: %s\nDate:   %s\n\n", identity, date)
 	for line := range strings.SplitSeq(strings.TrimSuffix(message, "\n"), "\n") {
 		fmt.Fprintf(&text, "    %s\n", line)
 	}
@@ -919,18 +928,18 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 	}
 	// A blank line separates commits in the medium format.
 	shown := false
-	print := func(id, message string, author scm.Signature) error {
+	print := func(id, message string, parents []string, author scm.Signature) error {
 		if shown && !oneLine {
 			if err := writeText(r.call.Stdout, "\n"); err != nil {
 				return err
 			}
 		}
 		shown = true
-		return r.printCommit(id, message, author, oneLine)
+		return r.printCommit(id, message, parents, author, oneLine)
 	}
 	pending := r.call.FS.State.Pending[r.root]
 	for i := len(pending) - 1; i >= 0 && limit != 0; i-- {
-		if err := print(pending[i].ID, pending[i].Message, r.localAuthor(pending[i])); err != nil {
+		if err := print(pending[i].ID, pending[i].Message, nil, r.localAuthor(pending[i])); err != nil {
 			return err
 		}
 		limit--
@@ -950,7 +959,7 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 			return err
 		}
 		for _, commit := range commits[min(printed, len(commits)):min(request, len(commits))] {
-			if err := print(commit.ID, commit.Message, commit.Author); err != nil {
+			if err := print(commit.ID, commit.Message, commit.Parents, commit.Author); err != nil {
 				return err
 			}
 			printed++
