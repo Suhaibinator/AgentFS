@@ -32,6 +32,9 @@ type ignoreRule struct {
 // highest precedence. .gitignore applies only inside a Git repository.
 var ignoreFileNames = [...]string{".gitignore", ".ignore", ".rgignore"}
 
+// utf8BOM is the UTF-8 encoding of the byte order mark U+FEFF.
+const utf8BOM = "\ufeff"
+
 // ignoreRules holds the gitignore-style rules in effect within each loaded
 // directory: those of its parent followed by its own. Later rules take
 // precedence, so deeper files override. Ripgrep also gives precedence to
@@ -56,7 +59,10 @@ func (s ignoreRules) excludes(name string, isDir bool) bool {
 
 // readIgnoreFile parses the ignore file described by entry in dir. Only
 // regular files are read; a symlinked ignore file is reported as unsupported.
-func readIgnoreFile(ctx context.Context, filesystem *vfs.FS, dir string, entry scm.Entry) ([]ignoreRule, error) {
+// A leading UTF-8 byte order mark, which some Windows tools write, is not part
+// of the first pattern: Git skips one, and ripgrep 15, when ripgrep is set,
+// skips any number of them.
+func readIgnoreFile(ctx context.Context, filesystem *vfs.FS, dir string, entry scm.Entry, ripgrep bool) ([]ignoreRule, error) {
 	filename := path.Join(dir, entry.Name)
 	if entry.Mode.Type() == fs.ModeSymlink {
 		return nil, fmt.Errorf("symlinked ignore file %q is unsupported", filename)
@@ -65,7 +71,11 @@ func readIgnoreFile(ctx context.Context, filesystem *vfs.FS, dir string, entry s
 	if err != nil {
 		return nil, fmt.Errorf("cannot check ignore file %q: %w", filename, err)
 	}
-	rules, err := parseIgnoreFile(dir, string(data))
+	content := strings.TrimPrefix(string(data), utf8BOM)
+	if ripgrep {
+		content = strings.TrimLeft(content, utf8BOM)
+	}
+	rules, err := parseIgnoreFile(dir, content)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read ignore file %q: %w", filename, err)
 	}
@@ -115,7 +125,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 					continue
 				}
 			}
-			parsed, err := readIgnoreFile(ctx, filesystem, dir, entry)
+			parsed, err := readIgnoreFile(ctx, filesystem, dir, entry, true)
 			if err != nil {
 				return &ripgrepIgnoreError{fmt.Errorf("%w. Use rg --no-ignore to search without ignore rules", err)}
 			}

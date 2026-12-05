@@ -45,6 +45,7 @@ type memoryRepo struct {
 
 type snapshot struct {
 	commit Commit
+	stamp  time.Time // the timestamp given to identify
 	files  map[string]memoryFile
 }
 
@@ -54,14 +55,36 @@ type memoryFile struct {
 }
 
 // Seed creates a repository and its initial branch. Seeded files are regular
-// files. Publish can add executables and symbolic links.
+// files. Use SeedFiles for executables and symbolic links in the first commit.
 func (m *Memory) Seed(repo, branch string, files map[string][]byte) (string, error) {
+	changes := make([]Change, 0, len(files))
+	for name, data := range files {
+		changes = append(changes, Change{Path: name, Data: data})
+	}
+	return m.SeedFiles(repo, branch, changes)
+}
+
+// SeedFiles is like Seed but takes each file's mode from its change, as
+// Publish does: zero means a regular 0644 file. Deletions are invalid. The
+// commit ID depends only on the files, so seeding the same files into another
+// Memory reproduces it.
+func (m *Memory) SeedFiles(repo, branch string, files []Change) (string, error) {
 	if repo == "" || branch == "" {
 		return "", fmt.Errorf("empty repository or branch: %w", fs.ErrInvalid)
 	}
 	s := &snapshot{files: make(map[string]memoryFile, len(files))}
-	for name, data := range files {
-		s.files[name] = memoryFile{Mode: 0o644, Data: bytes.Clone(data)}
+	for _, file := range files {
+		mode := file.Mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		if file.Delete || !mode.IsRegular() && mode.Type() != fs.ModeSymlink {
+			return "", fmt.Errorf("seed %q: %w", file.Path, fs.ErrInvalid)
+		}
+		if _, dup := s.files[file.Path]; dup {
+			return "", fmt.Errorf("duplicate file %q: %w", file.Path, fs.ErrInvalid)
+		}
+		s.files[file.Path] = memoryFile{Mode: mode, Data: bytes.Clone(file.Data)}
 	}
 	if err := validateTree(s.files); err != nil {
 		return "", err
@@ -85,6 +108,7 @@ func (m *Memory) Seed(repo, branch string, files map[string][]byte) (string, err
 }
 
 func (s *snapshot) identify(parents []string, message string, timestamp time.Time) {
+	s.stamp = timestamp
 	h := sha256.New()
 	// String-keyed maps have deterministic order in JSON.
 	enc := json.NewEncoder(h)

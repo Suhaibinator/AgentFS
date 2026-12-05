@@ -174,16 +174,17 @@ func TestOutputEmptyPagesAndInvalidOptions(t *testing.T) {
 	}
 }
 
-func TestOutputLegacyRecordAndQuietStream(t *testing.T) {
-	var legacy Record
-	if err := json.Unmarshal([]byte(`{"exit_code":3,"combined":"YWJj","stdout_bytes":6,"stderr_bytes":0,"captured_stderr":0}`), &legacy); err != nil {
+func TestOutputPrefixOnlyRecordAndQuietStream(t *testing.T) {
+	// A record can discard bytes without keeping a suffix.
+	var prefixOnly Record
+	if err := json.Unmarshal([]byte(`{"exit_code":3,"combined":"YWJj","stdout_bytes":6,"stderr_bytes":0,"captured_stderr":0}`), &prefixOnly); err != nil {
 		t.Fatal(err)
 	}
 	recorder := NewRecorder(6)
 	io.WriteString(recorder.Stdout(), "abc")
 	io.WriteString(recorder.Stdout(), "def")
 	io.WriteString(recorder.Stderr(), "XYZ")
-	for _, record := range []*Record{&legacy, recorder.Record(3)} {
+	for _, record := range []*Record{&prefixOnly, recorder.Record(3)} {
 		page, err := record.Page("output-id", OutputOptions{Stream: "stdout", Tail: true}, 0)
 		if err != nil || page.Output != "abc" || page.GapStart != 3 || page.GapEnd != 6 || page.HasMore {
 			t.Fatalf("expected the last saved stdout with a gap to EOF: %+v, %v", page, err)

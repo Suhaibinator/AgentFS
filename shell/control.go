@@ -131,10 +131,10 @@ func expansionFailure(call *Call, err error) (int, error) {
 	_, failed := errors.AsType[parameterFailure](err)
 	code, err := report(call.Stderr, "", err)
 	if err == nil && fatal {
-		return 127, exitRequest{127}
+		return 127, exitRequest{status: 127}
 	}
 	if err == nil && failed {
-		return 1, exitRequest{1}
+		return 1, exitRequest{status: 1}
 	}
 	return code, err
 }
@@ -318,8 +318,8 @@ func (r *runner) invoke(ctx context.Context, call *Call, ignoreErrexit bool) (in
 }
 
 func returnBuiltin(_ context.Context, c *Call) error {
-	if !c.shell.inFunction {
-		return usageErrorf("only available in a function")
+	if !c.shell.inFunction && c.shell.sourceDepth == 0 {
+		return usageErrorf("only available in a function or a sourced file")
 	}
 	status := c.status
 	if len(c.Args) > 1 {

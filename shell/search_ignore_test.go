@@ -114,3 +114,46 @@ func TestRipgrepChecksIgnoreFilesInOneWalk(t *testing.T) {
 		t.Errorf("sub was listed %d times, want 1", reads)
 	}
 }
+
+// A UTF-8 byte order mark at the start of an ignore file is not part of the
+// first pattern. Git skips one and ripgrep 15 skips any number; a mark at
+// the start of a later line stays part of that pattern. Expected results
+// were taken from Git 2.47 and 2.54 and ripgrep 15.2 (ripgrep 14 keeps the
+// mark).
+func TestIgnoreFileByteOrderMark(t *testing.T) {
+	ctx := context.Background()
+	filesystem, _, _ := gitFixture(t)
+	if err := filesystem.Mkdir(ctx, "/project/sub", false); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		".gitignore": "\ufeffa.txt\n", "sub/.gitignore": "\ufeff\ufeffb.txt\nc.txt\n\ufeffd.txt\n",
+		"a.txt": "needle\n", "b.txt": "needle\n", "sub/b.txt": "needle\n", "sub/c.txt": "needle\n", "sub/d.txt": "needle\n",
+	} {
+		if err := filesystem.WriteFile(ctx, "/project/"+name, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := "?? .gitignore\n?? b.txt\n?? sub/\n"
+	if got := gitRun(t, ctx, filesystem, "status", "--short"); got != want {
+		t.Errorf("status = %q, want %q", got, want)
+	}
+	gitRun(t, ctx, filesystem, "add", "-A")
+	want = "A  .gitignore\nA  b.txt\nA  sub/.gitignore\nA  sub/b.txt\nA  sub/d.txt\n"
+	if got := gitRun(t, ctx, filesystem, "status", "--short"); got != want {
+		t.Errorf("after add -A = %q, want %q", got, want)
+	}
+
+	engine := New()
+	for _, test := range []struct{ script, want string }{
+		{"rg -l needle | sort", "b.txt\nsub/d.txt\n"},
+		{`printf '\357\273\277\357\273\277b.txt\n' > .ignore; rg -l needle`, "sub/d.txt\n"},
+		{`printf 'x\n\357\273\277b.txt\n' > .ignore; rg -l needle | sort`, "b.txt\nsub/d.txt\n"},
+	} {
+		var out, stderr bytes.Buffer
+		status, err := engine.Run(ctx, filesystem, test.script, &out, &stderr)
+		if err != nil || status != 0 || out.String() != test.want {
+			t.Errorf("Run(%q): status %d, output %q, want %q, stderr %q, error %v", test.script, status, out.String(), test.want, stderr.String(), err)
+		}
+	}
+}

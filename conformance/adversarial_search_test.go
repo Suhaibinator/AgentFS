@@ -4,6 +4,7 @@ package conformance
 
 import (
 	"runtime"
+	"strconv"
 	"testing"
 )
 
@@ -20,6 +21,28 @@ func TestAdversarialRipgrepGitignoreOutsideRepository(t *testing.T) {
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{script: script, reference: script, files: files, exactStatus: true, scratchOnly: true})
+		})
+	}
+}
+
+// ripgrep 15 skips any number of UTF-8 byte order marks at the start of an
+// ignore file, but not one at the start of a later line. ripgrep 14 keeps
+// them in the first pattern; AgentFS follows the current release.
+func TestAdversarialRipgrepIgnoreByteOrderMark(t *testing.T) {
+	if referenceRGMajor(t) < 15 {
+		t.Skip("reference ripgrep predates skipping a byte order mark in ignore files")
+	}
+	for _, c := range []struct {
+		script string
+		files  []extraFile
+	}{
+		{`rg -l alpha | sort`, []extraFile{{name: ".ignore", data: "\ufeff/a.txt\n"}}},
+		{`rg -l alpha | sort`, []extraFile{{name: ".rgignore", data: "\ufeff\ufeff/a.txt\n"}}},
+		{`rg -l alpha | sort`, []extraFile{{name: ".ignore", data: "x\n\ufeff/a.txt\n"}}},
+		{`mkdir .git && rg -l alpha | sort`, []extraFile{{name: ".gitignore", data: "\ufeff\ufeff/a.txt\n"}}},
+	} {
+		t.Run(c.script+" "+c.files[0].name+" "+strconv.Quote(c.files[0].data), func(t *testing.T) {
+			runOracle(t, oracleCase{script: c.script, files: c.files, exactStatus: true, scratchOnly: true})
 		})
 	}
 }
@@ -85,5 +108,37 @@ func TestAdversarialSearchGuardsRound2(t *testing.T) {
 		`sed -n '$p' a.txt empty`,
 	} {
 		t.Run(script, func(t *testing.T) { compareStatus(t, script) })
+	}
+}
+
+// ripgrep drops a UTF-8 byte-order mark before it searches, so anchors and
+// -x match line 1 and the mark is not printed. GNU and BSD grep keep it.
+func TestAdversarialRipgrepUTF8ByteOrderMark(t *testing.T) {
+	const bom = "\xef\xbb\xbf"
+	files := []extraFile{
+		{"Program.cs", bom + "using System;\nusing System.Linq;\n", 0o644},
+		{"bom/bom.txt", bom + "alpha\n", 0o644},
+		{"bom/binary.txt", bom + "alpha\nb\x00\nalpha\n", 0o644},
+		{"twice.txt", bom + bom + "alpha\n", 0o644},
+		// The first line after the mark fits in the three bytes ripgrep
+		// sniffs, which were the mark, so it is not searched early.
+		{"early/early.txt", bom + "a\nb\x00\n", 0o644},
+	}
+	for _, script := range []string{
+		`rg -n '^using System;' Program.cs`,
+		`rg -l '^using System;$'`,
+		`rg -n System Program.cs`,
+		`rg -x alpha bom/bom.txt`,
+		`rg -x alpha twice.txt`,
+		`printf '\357\273\277alpha\n' | rg -x alpha`,
+		`rg -c alpha bom/binary.txt`,
+		`rg alpha bom/binary.txt`,
+		`rg -a -n '^alpha$' bom/binary.txt`,
+		`rg -n '^alpha' bom`,
+		`printf '\357\273\277a\nb\000\n' | rg a`,
+		`rg a early`,
+		`grep -c '^alpha' bom/bom.txt`,
+	} {
+		t.Run(script, func(t *testing.T) { compareFiles(t, script, files...) })
 	}
 }

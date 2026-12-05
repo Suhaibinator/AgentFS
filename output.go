@@ -52,8 +52,7 @@ type Result struct {
 }
 
 // Record stores binary-safe prefix and suffix segments in write order. One bit
-// per byte identifies stderr. Records written before suffix retention remain
-// readable with an empty suffix.
+// per byte identifies stderr.
 type Record struct {
 	ExitCode       int    `json:"exit_code"`
 	Combined       []byte `json:"combined"`

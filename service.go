@@ -23,8 +23,6 @@ const DefaultMaxStateBytes = 32 << 20
 // ErrInvalidRequest identifies input that the calling agent can correct.
 var ErrInvalidRequest = errors.New("invalid exec request")
 
-var errStateTooLarge = errors.New("workspace snapshot exceeds state byte limit")
-
 // Request either executes Command or reads a page of a previous OutputID.
 type Request struct {
 	Command  string `json:"command,omitempty"`
@@ -40,12 +38,13 @@ type Service struct {
 	Attachments session.Attachments
 	Shell       *shell.Engine
 	// Providers returns the capabilities allowed for this invocation. Clients,
-	// credentials and disposable shared caches stay outside the session JSON.
+	// credentials and disposable shared caches stay outside the session state.
 	Providers func(context.Context, session.Scope) (map[string]scm.Provider, error)
 	// InitialState returns a fresh workspace with immutable mount pins. By
 	// default sessions start at / with writable /scratch and /tmp directories.
 	InitialState func(context.Context, session.Scope) (*vfs.State, error)
 	// Limits are in bytes. Zero selects the corresponding exported default.
+	// MaxStateBytes bounds both a state snapshot and its decompressed size.
 	MaxOutputBytes, MaxCaptureBytes, MaxStateBytes int
 }
 
@@ -77,7 +76,7 @@ func (s *Service) validate() error {
 	// Output attachments contain base64 data and at most one stream bit
 	// per byte. Allow space for the JSON bookkeeping when reading them.
 	if s.outputLimit() < MinMaxOutputBytes || s.captureLimit() < 1 ||
-		s.captureLimit() > (math.MaxInt-1024)/2 || s.stateLimit() < 1 {
+		s.captureLimit() > (math.MaxInt-1024)/2 || s.stateLimit() < 1 || s.stateLimit() > vfs.MaxStateLimit {
 		return errors.New("invalid AgentFS byte limits")
 	}
 	return nil
@@ -219,32 +218,33 @@ func (s *Service) initialize(ctx context.Context, scope session.Scope) (uint64, 
 }
 
 func (s *Service) snapshot(state *vfs.State) ([]byte, error) {
-	if err := state.Validate(); err != nil {
-		return nil, err
+	data, err := vfs.EncodeState(state, s.stateLimit())
+	if errors.Is(err, vfs.ErrStateTooLarge) {
+		return nil, fmt.Errorf("%w (%d bytes)", err, s.stateLimit())
 	}
-	// State already returns complete snapshot JSON. Passing it through
-	// json.Marshal again copies and reformats the entire blob payload.
-	data, err := state.MarshalJSON()
+	return data, err
+}
+
+// load decodes the state at head. It returns the state's digest rather than
+// the snapshot, so an unchanged state is neither compressed nor stored again.
+func (s *Service) load(ctx context.Context, scope session.Scope, head uint64) (*vfs.State, [sha256.Size]byte, error) {
+	snapshot, err := s.Attachments.Get(ctx, scope, session.StateKind, head, s.stateLimit())
 	if err != nil {
-		return nil, err
+		return nil, [sha256.Size]byte{}, err
 	}
-	if len(data) > s.stateLimit() {
-		return nil, fmt.Errorf("%w (%d bytes)", errStateTooLarge, s.stateLimit())
+	state, err := vfs.DecodeState(snapshot, s.stateLimit())
+	if err != nil {
+		return nil, [sha256.Size]byte{}, fmt.Errorf("decode workspace attachment: %w", err)
 	}
-	return data, nil
+	digest, err := vfs.StateDigest(state)
+	return state, digest, err
 }
 
 func (s *Service) run(ctx context.Context, scope session.Scope, head uint64, req Request) (uint64, []byte, error) {
-	previous, err := s.Attachments.Get(ctx, scope, session.StateKind, head, s.stateLimit())
+	state, previousDigest, err := s.load(ctx, scope, head)
 	if err != nil {
 		return 0, nil, err
 	}
-	var state vfs.State
-	if err := json.Unmarshal(previous, &state); err != nil {
-		return 0, nil, fmt.Errorf("decode workspace attachment: %w", err)
-	}
-	// Keep only the identity of the old snapshot while running the command.
-	previousSize, previousHash := len(previous), sha256.Sum256(previous)
 	var providers map[string]scm.Provider
 	if s.Providers != nil {
 		providers, err = s.Providers(ctx, scope)
@@ -252,7 +252,7 @@ func (s *Service) run(ctx context.Context, scope session.Scope, head uint64, req
 			return 0, nil, err
 		}
 	}
-	workspace, err := vfs.Open(&state, providers)
+	workspace, err := vfs.Open(state, providers)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -276,17 +276,23 @@ func (s *Service) run(ctx context.Context, scope session.Scope, head uint64, req
 		return 0, nil, err
 	}
 	state.Prune()
-	snapshot, err := s.snapshot(&state)
-	switch {
-	case errors.Is(err, errStateTooLarge):
-		status = 1
-		fmt.Fprintf(capture.Stderr(), "exec: %v. The previous workspace snapshot is still current.\n", err)
-	case err != nil:
+	digest, err := vfs.StateDigest(state)
+	if err != nil {
 		return 0, nil, err
-	case len(snapshot) != previousSize || sha256.Sum256(snapshot) != previousHash:
-		head, err = s.Attachments.Put(ctx, scope, session.StateKind, snapshot)
-		if err != nil {
+	}
+	if digest != previousDigest {
+		snapshot, err := s.snapshot(state)
+		switch {
+		case errors.Is(err, vfs.ErrStateTooLarge):
+			status = 1
+			fmt.Fprintf(capture.Stderr(), "exec: %v. The previous workspace snapshot is still current.\n", err)
+		case err != nil:
 			return 0, nil, err
+		default:
+			head, err = s.Attachments.Put(ctx, scope, session.StateKind, snapshot)
+			if err != nil {
+				return 0, nil, err
+			}
 		}
 	}
 

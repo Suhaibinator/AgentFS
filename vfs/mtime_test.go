@@ -1,7 +1,6 @@
 package vfs_test
 
 import (
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"testing"
@@ -61,15 +60,15 @@ func TestVirtualModificationTimes(t *testing.T) {
 		t.Fatalf("file rewrite changed parent time: %v, want %v", dir, newer)
 	}
 
-	encoded, err := json.Marshal(state)
+	encoded, err := vfs.EncodeState(state, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored vfs.State
-	if err := json.Unmarshal(encoded, &restored); err != nil {
+	restored, err := vfs.DecodeState(encoded, 1<<20)
+	if err != nil {
 		t.Fatal(err)
 	}
-	workspace, err = vfs.Open(&restored, providers)
+	workspace, err = vfs.Open(restored, providers)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,88 @@
+// Session state of an AgentFS workspace. A state attachment holds one
+// Zstandard frame of the deterministic protobuf encoding of a State message.
+// Package vfs converts between this message and vfs.State, the in-memory
+// form, and validates every decoded state.
+//
+// Readers reject fields they do not know. A worker therefore refuses a state
+// written with fields it would otherwise drop when it saved the state again.
+// A change that older workers cannot read needs a new package version.
+//
+// Regenerate state.pb.go with scripts/gen-proto.sh.
+edition = "2023";
+
+package agentfs.state.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option features.field_presence = IMPLICIT;
+// Strings hold arbitrary bytes, as Go strings do: shell variables and commit
+// messages need not be UTF-8. vfs.State.Validate checks paths and names.
+option features.utf8_validation = NONE;
+option go_package = "github.com/Suhaibinator/AgentFS/vfs/internal/statepb";
+
+// State contains the data needed to reconstruct a workspace on another
+// worker. Path keys are canonical absolute virtual paths.
+message State {
+  // Working directory.
+  string cwd = 1;
+  // Shell variables by name.
+  map<string, string> env = 2;
+  // Shell function definitions as source, by function name.
+  map<string, bytes> functions = 3;
+  // Repository mounts by mount root.
+  map<string, Mount> mounts = 4;
+  // Working-tree changes over the mounts and the scratch tree.
+  map<string, Node> overlay = 5;
+  // Staged changes.
+  map<string, Node> index = 6;
+  // Unpublished local commits by mount root.
+  map<string, CommitChain> pending = 7;
+  // Session-created file contents by reference ("sha256:" and the lowercase
+  // hex SHA-256 digest of the contents).
+  map<string, bytes> blobs = 8;
+  // Logical modification times by working path.
+  map<string, int64> modified = 9;
+  // Last logical modification time issued.
+  int64 modification_clock = 10;
+}
+
+// Mount binds a path to a repository at an immutable remote commit.
+message Mount {
+  string provider = 1;
+  string repository = 2;
+  string commit = 3;
+  // Remote branch for publication. Empty for a detached HEAD.
+  string branch = 4;
+  // Ref a detached HEAD was checked out from, such as "v1.0". Optional.
+  string detached_at = 5;
+}
+
+enum NodeKind {
+  NODE_KIND_UNSPECIFIED = 0;
+  NODE_KIND_FILE = 1;
+  NODE_KIND_DIR = 2;
+  NODE_KIND_DELETE = 3;
+}
+
+// Node is a directory, a file version or a deletion.
+message Node {
+  NodeKind kind = 1;
+  // Blob reference of a file's contents.
+  string content_ref = 2;
+  // Go io/fs.FileMode bits.
+  uint32 mode = 3;
+}
+
+// CommitChain lists a mount's unpublished commits, oldest first.
+message CommitChain {
+  repeated LocalCommit commits = 1;
+}
+
+// LocalCommit records changes relative to the preceding local commit, or to
+// the mount's remote commit for the first one.
+message LocalCommit {
+  string id = 1;
+  string message = 2;
+  google.protobuf.Timestamp created_at = 3;
+  map<string, Node> changes = 4;
+}

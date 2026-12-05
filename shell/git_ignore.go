@@ -44,7 +44,7 @@ func (g *gitIgnores) load(ctx context.Context, dir string) error {
 	switch {
 	case err == nil && isIgnoreFile(entry):
 		entry.Name = ".gitignore"
-		if own, err = readIgnoreFile(ctx, g.r.call.FS, dir, entry); err != nil {
+		if own, err = readIgnoreFile(ctx, g.r.call.FS, dir, entry, false); err != nil {
 			return fmt.Errorf("%w. Make it a readable regular file so git can tell which paths are ignored", err)
 		}
 	case err != nil && !errors.Is(err, fs.ErrNotExist):

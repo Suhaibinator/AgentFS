@@ -10,8 +10,8 @@ import (
 )
 
 // ModTime returns a logical modification time used for comparing workspace
-// paths. Immutable Git entries and older snapshots without modification times
-// have the same zero-time baseline.
+// paths. Immutable Git entries and paths without a recorded modification,
+// such as those in a host's initial state, have the same zero-time baseline.
 func (f *FS) ModTime(ctx context.Context, p string) (time.Time, error) {
 	if _, err := f.Stat(ctx, p); err != nil {
 		return time.Time{}, err
