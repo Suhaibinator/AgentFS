@@ -63,7 +63,7 @@ func TestWorkersRestoreSessionSnapshot(t *testing.T) {
 }
 
 func TestWorkersRestoreShellFunctionsFromLegacySnapshot(t *testing.T) {
-	for _, version := range []int{1, 2} {
+	for _, version := range []int{1, 2, 3} {
 		t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
 			workersRestoreShellFunctionsFromLegacySnapshot(t, version)
 		})
@@ -123,8 +123,8 @@ BODY
 	if got := execOK(t, reader, scope, "invoke", `saved; emit /out "hello world"; cat /out`); got != "hello\nvalue=hello world\n" {
 		t.Fatalf("restored function output = %q", got)
 	}
-	// A version-2 worker accepts versions 1 and 2. It must reject version 3
-	// before it can run a command or rewrite the head without modification times.
+	// A version-3 worker accepts versions 1 through 3. It must reject version 4
+	// before it can run a command or rewrite the head without detached labels.
 	legacyVersionError := errors.New("unsupported session version")
 	var currentHead uint64
 	_, err = store.Apply(ctx, scope, "legacy-write", "legacy-write", func(head uint64) (uint64, []byte, error) {
@@ -140,7 +140,7 @@ BODY
 		if state.Modified["/out"] <= 0 {
 			return 0, nil, errors.New("current worker did not save virtual modification times")
 		}
-		if state.Version != 1 && state.Version != 2 {
+		if state.Version < 1 || state.Version > 3 {
 			return 0, nil, legacyVersionError
 		}
 		return legacy, nil, nil
@@ -522,5 +522,44 @@ func TestWorkerPreservesCallerCancellation(t *testing.T) {
 	}
 	if got := execOK(t, reader, scope, "check", "cat /runs"); got != "attempt\n" {
 		t.Fatalf("canceled attempt leaked into the snapshot: %q", got)
+	}
+}
+
+func TestDetachedCheckoutPersistsBetweenCalls(t *testing.T) {
+	ctx := context.Background()
+	remote := scm.NewMemory()
+	const repo = "acme/service"
+	base, err := remote.Seed(repo, "main", map[string][]byte{"f": []byte("one\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.CreateTag(repo, "v1.0", base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.Publish(ctx, repo, "main", base, []scm.Change{{Path: "f", Data: []byte("two\n")}}, "second"); err != nil {
+		t.Fatal(err)
+	}
+	store := session.NewMemory()
+	writer, reader := integrationWorker(store), integrationWorker(store)
+	writer.Providers = func(context.Context, session.Scope) (map[string]scm.Provider, error) {
+		return map[string]scm.Provider{"remote": remote}, nil
+	}
+	reader.Providers = writer.Providers
+	writer.InitialState = func(ctx context.Context, scope session.Scope) (*vfs.State, error) {
+		pin, err := remote.Resolve(ctx, repo, "main")
+		state := vfs.NewState()
+		state.Mounts["/repo"] = vfs.Mount{Repository: repo, Provider: "remote", Branch: "main", Commit: pin}
+		state.Cwd = "/repo"
+		return state, err
+	}
+	scope := session.Scope{OwnerID: 4, SessionID: 1}
+	if got := execOK(t, writer, scope, "tags", "git tag -l 'v*' && git checkout -q v1.0"); got != "v1.0\n" {
+		t.Fatalf("tag listing and checkout output = %q", got)
+	}
+	if got := execOK(t, reader, scope, "status", "git status && cat f"); got != "HEAD detached at v1.0\nnothing to commit, working tree clean\none\n" {
+		t.Fatalf("restored detached status = %q", got)
+	}
+	if got := execOK(t, writer, scope, "return", "git checkout -q main && git status --short && cat f"); got != "two\n" {
+		t.Fatalf("return to branch = %q", got)
 	}
 }

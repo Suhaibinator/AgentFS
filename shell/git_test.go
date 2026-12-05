@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"strings"
 	"testing"
@@ -37,7 +38,7 @@ func gitFixture(t *testing.T) (*vfs.FS, *scm.Memory, string) {
 func gitRun(t *testing.T, ctx context.Context, filesystem *vfs.FS, args ...string) string {
 	t.Helper()
 	var out bytes.Buffer
-	if err := runGit(ctx, &Call{FS: filesystem, Args: args, Stdout: &out}); err != nil {
+	if err := runGit(ctx, &Call{FS: filesystem, Args: args, Stdout: &out, Stderr: io.Discard}); err != nil {
 		t.Fatalf("git %v: %v", args, err)
 	}
 	if err := filesystem.State.Validate(); err != nil {
@@ -100,7 +101,7 @@ func TestGitConflictingPushPreservesPendingCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := runGit(ctx, &Call{FS: filesystem, Args: []string{"checkout", "main"}, Stdout: &out}); err == nil {
+	if err := runGit(ctx, &Call{FS: filesystem, Args: []string{"checkout", "main"}, Stdout: &out, Stderr: io.Discard}); err == nil {
 		t.Fatal("dirty checkout succeeded")
 	}
 	gitRun(t, ctx, filesystem, "add", ".")
@@ -108,7 +109,7 @@ func TestGitConflictingPushPreservesPendingCommit(t *testing.T) {
 	if _, err := provider.Publish(ctx, "project", "other", initial, []scm.Change{{Path: "remote.txt", Data: []byte("remote")}}, "remote"); err != nil {
 		t.Fatal(err)
 	}
-	err := runGit(ctx, &Call{FS: filesystem, Args: []string{"push"}, Stdout: &out})
+	err := runGit(ctx, &Call{FS: filesystem, Args: []string{"push"}, Stdout: &out, Stderr: io.Discard})
 	if !errors.Is(err, scm.ErrConflict) {
 		t.Fatalf("push error = %v", err)
 	}
@@ -168,7 +169,7 @@ func TestGitStatusReportsRecreatedPathAfterStagedDeletion(t *testing.T) {
 	}
 	gitRun(t, ctx, filesystem, "add", "file.txt")
 	var out bytes.Buffer
-	if err := runGit(ctx, &Call{FS: filesystem, Args: []string{"add", "file.txt"}, Stdout: &out}); err == nil {
+	if err := runGit(ctx, &Call{FS: filesystem, Args: []string{"add", "file.txt"}, Stdout: &out, Stderr: io.Discard}); err == nil {
 		t.Fatal("missing path that was removed from the index matched again")
 	}
 	for _, name := range []string{"file.txt", "a b", "with\ttab"} {
@@ -273,7 +274,7 @@ func TestGitPathFormsFromSubdirectory(t *testing.T) {
 		{"show", "HEAD:dir/../file.txt"},
 	} {
 		var out bytes.Buffer
-		if err := runGit(ctx, &Call{FS: filesystem, Args: args, Stdout: &out}); err == nil {
+		if err := runGit(ctx, &Call{FS: filesystem, Args: args, Stdout: &out, Stderr: io.Discard}); err == nil {
 			t.Errorf("git %v unexpectedly succeeded", args)
 		}
 	}
@@ -303,14 +304,17 @@ func TestGitRejectsUnsupportedArgumentsWithUsage(t *testing.T) {
 		{[]string{"show", ":file.txt"}, ":file.txt", "git diff --cached"},
 		{[]string{"show", "HEAD~1"}, "HEAD~1", "git log -n 5"},
 		{[]string{"branch", "-a"}, "-a", "git branch --list"},
-		{[]string{"checkout", "-b", "new"}, "-b", "git checkout branch"},
+		{[]string{"checkout", "-b", "new"}, "-b", "git checkout <branch>"},
+		{[]string{"switch", "-c", "new"}, "-c", "git switch <branch>"},
+		{[]string{"checkout", "main", "--", "file.txt"}, "file.txt", "git checkout <branch>"},
+		{[]string{"tag", "-n"}, "-n", "git tag -l"},
 		{[]string{"add", "-u"}, "-u", "git add <path>"},
 		{[]string{"add", "--", ":(glob)file.txt"}, ":(glob)file.txt", "git add <path>"},
 		{[]string{"commit", "--amend"}, "--amend", "git commit -m message"},
 		{[]string{"push", "--force"}, "--force", "git push"},
 	} {
 		var out bytes.Buffer
-		err := runGit(ctx, &Call{FS: filesystem, Args: tc.args, Stdout: &out})
+		err := runGit(ctx, &Call{FS: filesystem, Args: tc.args, Stdout: &out, Stderr: io.Discard})
 		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), tc.rejected) || out.Len() != 0 {
 			t.Errorf("git %v returned output %q and error %v, want error with %q and %q", tc.args, out.String(), err, tc.rejected, tc.want)
 		}

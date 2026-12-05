@@ -1,0 +1,403 @@
+package shell
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"slices"
+	"strings"
+
+	"github.com/Suhaibinator/AgentFS/scm"
+	"github.com/Suhaibinator/AgentFS/vfs"
+)
+
+const (
+	gitCheckoutUsage = "git checkout <branch>, git checkout <tag> or git checkout --detach <commit>"
+	gitSwitchUsage   = "git switch <branch> or git switch --detach <tag|commit>"
+	gitRefHint       = "Use git branch --list or git tag -l to find a ref"
+)
+
+// gitDetachedAdvice replaces git's advice.detachedHead paragraph: a detached
+// HEAD in this workspace cannot hold commits.
+const gitDetachedAdvice = `
+You are in 'detached HEAD' state. You can look around and edit files, but
+this workspace cannot commit or push here. Return to a branch with:
+
+  git switch <branch>
+
+`
+
+// gitAbbrev abbreviates a commit ID for display.
+func gitAbbrev(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+// gitHeadLabel names a detached HEAD as git status and git branch do.
+func gitHeadLabel(mount vfs.Mount) string {
+	if mount.DetachedAt != "" {
+		return mount.DetachedAt
+	}
+	return gitAbbrev(mount.Commit)
+}
+
+// gitTracking is the sentence git status prints about the checked-out branch.
+// The mount's published branch is the upstream; nothing is fetched.
+func gitTracking(branch string, ahead int) string {
+	upstream := "origin/" + branch
+	if ahead == 0 {
+		return fmt.Sprintf("Your branch is up to date with '%s'.\n", upstream)
+	}
+	plural := "s"
+	if ahead == 1 {
+		plural = ""
+	}
+	return fmt.Sprintf("Your branch is ahead of '%s' by %d commit%s.\n  (use \"git push\" to publish your local commits)\n", upstream, ahead, plural)
+}
+
+type gitSwitchRequest struct {
+	command  string // checkout or switch
+	ref      string
+	hasRef   bool
+	detach   bool
+	quiet    bool
+	dashdash bool // checkout REF -- names a ref, not a path
+}
+
+func parseGitSwitch(command string, args []string) (gitSwitchRequest, error) {
+	req := gitSwitchRequest{command: command}
+	usage := gitCheckoutUsage
+	if command == "switch" {
+		usage = gitSwitchUsage
+	}
+	literal := false
+	for i, arg := range args {
+		switch {
+		case literal:
+		case arg == "--" && command == "switch":
+			literal = true
+			continue
+		case arg == "--":
+			// Paths after -- restore files, which is unsupported.
+			if i != len(args)-1 {
+				return req, gitArgumentError(command, args, usage)
+			}
+			req.dashdash = req.hasRef
+			continue
+		case arg == "-q" || arg == "--quiet":
+			req.quiet = true
+			continue
+		case arg == "-d" || arg == "--detach":
+			req.detach = true
+			continue
+		case arg != "-" && strings.HasPrefix(arg, "-"):
+			return req, gitArgumentError(command, args, usage)
+		}
+		if req.hasRef {
+			return req, gitArgumentError(command, args, usage)
+		}
+		req.ref, req.hasRef = arg, true
+	}
+	return req, nil
+}
+
+// gitTarget is a resolved checkout target.
+type gitTarget struct {
+	kind   string // head, branch, qualified (refs/heads/B), tag or commit
+	commit string
+	name   string // the branch or tag name
+}
+
+func gitHex(s string) bool {
+	return s != "" && strings.Trim(strings.ToLower(s), "0123456789abcdef") == ""
+}
+
+// gitRevisionSyntax reports refs that need revision parsing beyond a name.
+func gitRevisionSyntax(ref string) bool {
+	return ref == "@" || ref == "-" || strings.ContainsAny(ref, "~^:") || strings.Contains(ref, "@{") || strings.Contains(ref, "..")
+}
+
+// resolveTarget finds what ref names, in git's order of preference: HEAD, a
+// full commit ID, a branch, a qualified branch, a tag, then an abbreviated
+// commit ID. found is false when nothing matches.
+func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref string) (target gitTarget, found bool, err error) {
+	if ref == "HEAD" {
+		return gitTarget{kind: "head", commit: r.mount.Commit, name: r.mount.Branch}, true, nil
+	}
+	if gitRevisionSyntax(ref) {
+		example := "git checkout <commit>"
+		if req.command == "switch" {
+			example = "git switch --detach <commit>"
+		}
+		return target, false, fmt.Errorf("unsupported git %s revision %q. Use git log -n 5 to find a commit ID, then %s", req.command, ref, example)
+	}
+	repo := r.mount.Repository
+	commitID := func(prefix string) (string, bool, error) {
+		prefix = strings.ToLower(prefix)
+		id, err := r.provider.Resolve(ctx, repo, prefix)
+		if errors.Is(err, fs.ErrNotExist) || (err == nil && !strings.HasPrefix(id, prefix)) {
+			return "", false, nil
+		}
+		return id, err == nil, err
+	}
+	if gitHex(ref) && (len(ref) == 40 || len(ref) == 64) {
+		if id, ok, err := commitID(ref); ok || err != nil {
+			return gitTarget{kind: "commit", commit: id}, ok, err
+		}
+	}
+	var branches []string
+	listed := false
+	branchCommit := func(name string) (string, bool, error) {
+		if name == r.mount.Branch {
+			return r.mount.Commit, true, nil
+		}
+		if !listed {
+			list, err := r.provider.Branches(ctx, repo)
+			if err != nil {
+				return "", false, err
+			}
+			branches, listed = list, true
+		}
+		if !slices.Contains(branches, name) {
+			return "", false, nil
+		}
+		// A qualified ref keeps a same-named tag from winning.
+		id, err := r.provider.Resolve(ctx, repo, "refs/heads/"+name)
+		return id, err == nil, err
+	}
+	if id, ok, err := branchCommit(ref); ok || err != nil {
+		return gitTarget{kind: "branch", commit: id, name: ref}, ok, err
+	}
+	for _, prefix := range []string{"refs/heads/", "heads/"} {
+		if name, ok := strings.CutPrefix(ref, prefix); ok && name != "" {
+			if id, ok, err := branchCommit(name); ok || err != nil {
+				return gitTarget{kind: "qualified", commit: id, name: name}, ok, err
+			}
+		}
+	}
+	for _, prefix := range []string{"refs/remotes/", "remotes/", "origin/"} {
+		if rest, ok := strings.CutPrefix(ref, prefix); ok {
+			branch, ok := strings.CutPrefix(rest, "origin/")
+			if prefix == "origin/" {
+				branch, ok = rest, true
+			}
+			if !ok || branch == "" {
+				branch = "<branch>"
+			}
+			return target, false, fmt.Errorf("unsupported git %s revision %q. The workspace reads branches from the remote, so use git %s --detach %s", req.command, ref, req.command, branch)
+		}
+	}
+	tag := strings.TrimPrefix(ref, "refs/tags/")
+	if tag == ref {
+		tag = strings.TrimPrefix(ref, "tags/")
+	}
+	if scm.ValidTagName(tag) {
+		id, err := r.provider.Resolve(ctx, repo, "refs/tags/"+tag)
+		if err == nil {
+			return gitTarget{kind: "tag", commit: id, name: tag}, true, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return target, false, err
+		}
+	}
+	if gitHex(ref) && len(ref) >= 4 && len(ref) != 40 && len(ref) != 64 {
+		id, ok, err := commitID(ref)
+		return gitTarget{kind: "commit", commit: id}, ok, err
+	}
+	return target, false, nil
+}
+
+// fatal reports an error in git's format with git's exit status.
+func (r gitRepo) fatal(status int, format string, args ...any) error {
+	if err := writeText(r.call.Stderr, fmt.Sprintf(format, args...)); err != nil {
+		return err
+	}
+	return Exit(status)
+}
+
+// subject returns the first line of a commit message for checkout feedback.
+func (r gitRepo) subject(ctx context.Context, commit string) (string, error) {
+	commits, err := r.provider.Log(ctx, r.mount.Repository, commit, 1)
+	if err != nil {
+		return "", err
+	}
+	if len(commits) == 0 {
+		return "", fmt.Errorf("commit %s not found", gitAbbrev(commit))
+	}
+	return gitSubject(commits[0].Message), nil
+}
+
+// checkout implements git checkout and git switch for branches and detached
+// commits. Feedback goes to standard error as in git; the tracking sentence
+// for a branch goes to standard output.
+func (r gitRepo) checkout(ctx context.Context, command string, args []string) error {
+	req, err := parseGitSwitch(command, args)
+	if err != nil {
+		return err
+	}
+	if command == "switch" && !req.hasRef && !req.detach {
+		return r.fatal(128, "fatal: missing branch or commit argument\n")
+	}
+	ref := req.ref
+	if !req.hasRef {
+		ref = "HEAD"
+	}
+	target, found, err := r.resolveTarget(ctx, req, ref)
+	if err != nil {
+		return err
+	}
+	if !found {
+		switch {
+		case command == "switch" || req.dashdash:
+			return r.fatal(128, "fatal: invalid reference: %s\n", ref)
+		case req.detach:
+			return r.fatal(128, "fatal: git checkout: --detach does not take a path argument '%s'\n", ref)
+		default:
+			return r.fatal(1, "error: pathspec '%s' did not match any file(s) known to git. %s\n", ref, gitRefHint)
+		}
+	}
+	if command == "switch" && !req.detach && target.kind != "branch" {
+		got := map[string]string{"tag": "tag ", "commit": "commit "}[target.kind] + "'" + ref + "'"
+		if target.kind == "qualified" || (target.kind == "head" && target.name != "") {
+			got = "'refs/heads/" + target.name + "'"
+		}
+		return r.fatal(128, "fatal: a branch is expected, got %s\nhint: If you want to detach HEAD at the commit, try again with the --detach option.\n", got)
+	}
+	current := r.mount
+	if target.kind == "head" && !req.detach {
+		// Checking out HEAD changes nothing; on a branch git reports tracking.
+		if req.quiet || current.Branch == "" {
+			return nil
+		}
+		return writeText(r.call.Stdout, gitTracking(current.Branch, len(r.call.FS.State.Pending[r.root])))
+	}
+	next := current
+	next.Commit, next.Branch, next.DetachedAt = target.commit, "", ""
+	switch {
+	case target.kind == "branch" && !req.detach:
+		next.Branch = target.name
+	case target.kind == "branch" || target.kind == "qualified":
+		next.DetachedAt = "refs/heads/" + target.name
+	case target.kind == "tag":
+		next.DetachedAt = target.name
+	}
+	// Collect commit subjects before the state changes, so that a provider
+	// failure leaves the workspace where it was.
+	var newSubject, oldSubject string
+	feedback := func(ctx context.Context) error {
+		if req.quiet {
+			return nil
+		}
+		var err error
+		if next.Branch == "" {
+			if newSubject, err = r.subject(ctx, next.Commit); err != nil {
+				return err
+			}
+		}
+		if current.Branch == "" && current.Commit != next.Commit {
+			oldSubject, err = r.subject(ctx, current.Commit)
+		}
+		return err
+	}
+	if err := r.switchMount(ctx, next, feedback); err != nil {
+		return err
+	}
+	if req.quiet {
+		return nil
+	}
+	same := gitSameHead(current, next)
+	var text strings.Builder
+	if current.Branch == "" && current.Commit != next.Commit {
+		fmt.Fprintf(&text, "Previous HEAD position was %s %s\n", gitAbbrev(current.Commit), oldSubject)
+	}
+	if next.Branch == "" {
+		if current.Branch != "" && !req.detach {
+			fmt.Fprintf(&text, "Note: switching to '%s'.\n%s", ref, gitDetachedAdvice)
+		}
+		fmt.Fprintf(&text, "HEAD is now at %s %s\n", gitAbbrev(next.Commit), newSubject)
+		return writeText(r.call.Stderr, text.String())
+	}
+	if same {
+		fmt.Fprintf(&text, "Already on '%s'\n", next.Branch)
+	} else {
+		fmt.Fprintf(&text, "Switched to branch '%s'\n", next.Branch)
+	}
+	if err := writeText(r.call.Stderr, text.String()); err != nil {
+		return err
+	}
+	return writeText(r.call.Stdout, gitTracking(next.Branch, len(r.call.FS.State.Pending[r.root])))
+}
+
+// gitSameHead reports whether next leaves HEAD where it is: on the same
+// branch, or detached at the same commit, in which case git keeps the
+// existing detached label.
+func gitSameHead(current, next vfs.Mount) bool {
+	return current.Provider == next.Provider && current.Repository == next.Repository &&
+		current.Commit == next.Commit && current.Branch == next.Branch
+}
+
+// switchMount moves the mount's HEAD to next, a complete mount for the same
+// root, if the workspace has no staged changes, unpublished commits or
+// working changes and the current directory exists in next. ready runs
+// after those checks and before any change, and its error leaves the state
+// untouched. When next leaves HEAD where it is, nothing changes. switchMount
+// never writes output.
+func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, ready func(context.Context) error) error {
+	if gitSameHead(r.mount, next) {
+		if ready != nil {
+			return ready(ctx)
+		}
+		return nil
+	}
+	state := r.call.FS.State
+	if len(state.Pending[r.root]) != 0 || len(r.index()) != 0 {
+		return fmt.Errorf("checkout requires an empty index and no unpublished commits")
+	}
+	for _, p := range gitPaths(r.candidates(r.root)) {
+		base, index, work, err := r.files(ctx, p)
+		if err != nil {
+			return err
+		}
+		if gitChange(base, index) != ' ' || gitChange(index, work) != ' ' {
+			return fmt.Errorf("checkout would overwrite local changes: %s", r.relative(p))
+		}
+	}
+	if state.Cwd != r.root && gitWithin(state.Cwd, r.root) {
+		provider := r.provider
+		if next.Provider != r.mount.Provider {
+			provider = r.call.FS.Provider(next.Provider)
+			if provider == nil {
+				return fmt.Errorf("Git provider %q unavailable", next.Provider)
+			}
+		}
+		if _, err := provider.ReadDir(ctx, next.Repository, next.Commit, r.relative(state.Cwd)); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			if next.Branch != "" {
+				return fmt.Errorf("branch %q does not contain the current directory %s", next.Branch, state.Cwd)
+			}
+			return fmt.Errorf("commit %s does not contain the current directory %s", gitAbbrev(next.Commit), state.Cwd)
+		}
+	}
+	if ready != nil {
+		if err := ready(ctx); err != nil {
+			return err
+		}
+	}
+	state.Mounts[r.root] = next
+	for p := range state.Overlay {
+		if r.owns(p) {
+			delete(state.Overlay, p)
+		}
+	}
+	for p := range state.Modified {
+		if r.owns(p) {
+			delete(state.Modified, p)
+		}
+	}
+	return nil
+}
