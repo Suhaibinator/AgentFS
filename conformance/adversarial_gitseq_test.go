@@ -455,6 +455,19 @@ func TestAdversarialGitIgnore(t *testing.T) {
 		g.compareExit("add group", "add", "group")
 		g.compare("staged", gitExact, "status", "--short")
 	})
+	// Git skips one UTF-8 byte order mark at the start of a .gitignore file,
+	// as Windows tools write it, but not a second one or one on a later line.
+	t.Run("byte-order-mark", func(t *testing.T) {
+		g := newGitOracle(t)
+		g.write(".gitignore", "\ufeffa.log\n", 0o644)
+		g.write("group/.gitignore", "\ufeff\ufeffb.log\nc.log\n\ufeffd.log\n", 0o644)
+		for _, name := range []string{"a.log", "group/a.log", "group/b.log", "group/c.log", "group/d.log"} {
+			g.write(name, "log\n", 0o644)
+		}
+		g.compare("ignored files are not untracked", gitExact, "status", "--short")
+		g.compareExit("add all", "add", "-A")
+		g.compare("add all skips ignored", gitExact, "status", "--short")
+	})
 	t.Run("commit-and-push-skip-ignored", func(t *testing.T) {
 		g := setup(t)
 		g.compareExit("add all", "add", "-A")
