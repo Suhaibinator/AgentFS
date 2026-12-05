@@ -188,6 +188,8 @@ var stopTextSearch = errors.New("search finished")
 
 var unsupportedRipgrepMultiline = errors.New("the regex contains a literal newline. Use multiple -e PATTERN options to search for alternatives on individual lines")
 
+var utf8ByteOrderMark = []byte{0xef, 0xbb, 0xbf}
+
 // binarySearch selects how a search treats input that contains a NUL byte.
 type binarySearch uint8
 
@@ -381,6 +383,12 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if !flags['h'] && (prefix || flags['H']) {
 			header = name + ":"
 		}
+		// ripgrep sniffs a byte-order mark and drops a UTF-8 one before
+		// it searches, so line 1 starts after the mark. GNU grep keeps it.
+		bom := ripgrep && bytes.HasPrefix(data, utf8ByteOrderMark)
+		if bom {
+			data = data[len(utf8ByteOrderMark):]
+		}
 		nul := -1
 		if mode != binaryAsText {
 			nul = bytes.IndexByte(data, 0)
@@ -478,9 +486,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		// at most three bytes for a byte-order mark, so complete lines in
 		// those bytes are searched as text before the NUL is seen. A named
 		// file is memory-mapped on Linux and checked as a whole. AgentFS
-		// treats the rest of each input as one buffer.
+		// treats the rest of each input as one buffer. When the sniffed
+		// bytes were a byte-order mark there is no line before the check.
 		early := 0
-		if streamed && !(mode == binaryQuit && flags['c']) {
+		if streamed && !bom && !(mode == binaryQuit && flags['c']) {
 			head := data[:min(3, len(data))]
 			if bytes.IndexByte(head, 0) < 0 {
 				early = bytes.LastIndexByte(head, '\n') + 1
