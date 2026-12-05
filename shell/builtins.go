@@ -12,12 +12,19 @@ import (
 // Shell builtins change the state of the running script rather than the
 // workspace, so they reach the script through Call.shell.
 func builtinCommands() map[string]Command {
-	return map[string]Command{"exit": exitBuiltin, "set": setBuiltin, "export": exportBuiltin}
+	return map[string]Command{
+		":":     func(context.Context, *Call) error { return nil },
+		"break": loopBuiltin(false), "continue": loopBuiltin(true), "return": returnBuiltin,
+		"exit": exitBuiltin, "set": setBuiltin, "export": exportBuiltin,
+	}
 }
 
 // specialBuiltins are the POSIX special builtins AgentFS provides. Variable
 // assignments before them persist in the shell.
-var specialBuiltins = map[string]bool{"exit": true, "set": true, "export": true}
+var specialBuiltins = map[string]bool{
+	":": true, "break": true, "continue": true, "return": true,
+	"exit": true, "set": true, "export": true,
+}
 
 // exitBuiltin stops the script, or the pipeline element running it, with the
 // given status or, without an operand, the status of the previous command.
@@ -53,6 +60,7 @@ func setBuiltin(_ context.Context, c *Call) error {
 		return fmt.Errorf("set is only available in a shell script")
 	}
 	changes := make(map[byte]bool)
+	clearPositionals := false
 	err := func() error {
 		if len(c.Args) == 0 {
 			return fmt.Errorf("listing variables is unsupported")
@@ -60,7 +68,8 @@ func setBuiltin(_ context.Context, c *Call) error {
 		for i := 0; i < len(c.Args); i++ {
 			arg := c.Args[i]
 			if arg == "--" && i == len(c.Args)-1 {
-				continue // no positional parameters to clear
+				clearPositionals = true
+				continue
 			}
 			if len(arg) < 2 || arg[0] != '-' && arg[0] != '+' || arg == "--" {
 				return fmt.Errorf("setting positional parameters (%q) is unsupported", arg)
@@ -103,6 +112,9 @@ func setBuiltin(_ context.Context, c *Call) error {
 		case 'p':
 			c.shell.pipefail = enable
 		}
+	}
+	if clearPositionals {
+		c.shell.positionals = nil
 	}
 	return nil
 }

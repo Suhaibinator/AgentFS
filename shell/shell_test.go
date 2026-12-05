@@ -55,7 +55,7 @@ func TestShellRun(t *testing.T) {
 		{"patch heredoc", "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: made\n+hello\n*** End Patch\nPATCH\ncat made", "hello\n", 0, ""},
 		{"parse before effects", "echo bad > file.txt; echo \"", "", 2, "unclosed quote"},
 		{"effects after parse error", "cat file.txt", "data\nmore\n", 0, ""},
-		{"unsupported syntax", "echo $(pwd)", "", 2, "substitution"},
+		{"command substitution", "echo $(pwd)", "/sub\n", 0, ""},
 		{"unregistered command", "/bin/sh", "", 127, "command not found"},
 	}
 
@@ -128,7 +128,7 @@ func TestUnsupportedShellSyntaxIsRejectedBeforeExecution(t *testing.T) {
 	tests := []struct {
 		name, script, diagnostic string
 	}{
-		{"command substitution", "echo $(pwd)", "Use a pipeline"},
+		{"incomplete command substitution", "echo $(pwd", "substitution"},
 		{"backticks", "echo `pwd`", "command substitution"},
 		{"arithmetic expansion", "echo $((2 + 3))", "Compute the value separately"},
 		{"arithmetic command", "((2 + 3))", "shell arithmetic"},
@@ -142,11 +142,8 @@ func TestUnsupportedShellSyntaxIsRejectedBeforeExecution(t *testing.T) {
 		{"brace after assignment", "VALUE={a,b} echo {a,b}", "brace expansion"},
 		{"brace in export name", "export {A,B}=1", "brace expansion"},
 		{"brace redirect target", "echo x >{a,b}", "brace expansion"},
-		{"for", "for x in example; do echo $x; done", "\"for\""},
-		{"while", "while false; do echo example; done", "\"while\""},
-		{"if", "if true; then echo example; fi", "\"if\""},
-		{"case", "case example in example) echo example;; esac", "\"case\""},
-		{"function", "f() { echo example; }", "functions"},
+		{"case fallthrough", "case example in example) echo example;& esac", ";&"},
+		{"function keyword", "function f { echo example; }", "functions"},
 		{"parenthesis group", "(echo example)", "grouping"},
 		{"negation", "! true", "Use ||"},
 		{"extended test", "[[ example == example ]]", "extended shell tests"},
@@ -157,7 +154,7 @@ func TestUnsupportedShellSyntaxIsRejectedBeforeExecution(t *testing.T) {
 		{"here-string", "cat <<<example", "redirection \"<<<\""},
 		{"process substitution", "cat <(echo example)", "process substitution"},
 		{"stderr pipeline", "echo example |& cat", "Redirect stderr with 2>"},
-		{"heredoc in skipped branch", "true || cat <<END\n$(pwd)\nEND", "command substitution"},
+		{"heredoc in skipped branch", "true || cat <<END\n$(echo $((1 + 2)))\nEND", "shell arithmetic"},
 		{"heredoc backticks", "cat <<END\n`pwd`\nEND", "command substitution"},
 	}
 	for _, tt := range tests {

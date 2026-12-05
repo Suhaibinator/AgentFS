@@ -34,22 +34,37 @@ func TestUnsupportedCompoundSyntax(t *testing.T) {
 	for _, tc := range []struct {
 		name, script, reason, alternative string
 	}{
-		{"command substitution", "echo prefix >prefix; echo $(echo body >body)", "substitution", "pipeline"},
 		{"arithmetic expansion", "echo prefix >prefix; echo $((1 + 1))", "substitution", "variable"},
 		{"backticks", "echo prefix >prefix; echo `echo body >body`", "substitution", "pipeline"},
-		{"for loop", "echo prefix >prefix; for AFS_ITEM in a.txt; do echo body >body; done", "for", "&&"},
-		{"for loop after newline", "echo prefix >prefix\nfor AFS_ITEM in a.txt\ndo\n echo body >body\ndone\n", "for", "&&"},
-		{"if statement", "cd dir; if true; then echo body >body; fi", "if", "&&"},
-		{"while loop", "AFS_PREFIX=changed; while false; do echo body >body; done", "while", "&&"},
 		{"grouping", "echo prefix >prefix; (echo body >body)", "group", "separate"},
 		{"process substitution", "echo prefix >prefix; cat <(echo body >body)", "substitution", "pipeline"},
-		{"function definition", "echo prefix >prefix; body() { echo body >body; }; body", "function", "separate"},
 		{"background job", "echo prefix >prefix; echo body >body &", "background", ";"},
 		{"unsupported descriptor", "echo prefix >prefix; echo body 3>&1", "redirection", "2>"},
-		{"substitution in unquoted heredoc", "echo prefix >prefix; false && cat <<END\n$(echo body >body)\nEND\n", "substitution", "pipeline"},
+		{"arithmetic for loop", "echo prefix >prefix; for ((i=0;i<2;i++)); do echo body; done", "arithmetic", "variable"},
+		{"Bash function keyword", "echo prefix >prefix; function body { echo body; }", "function", "unsupported"},
+		{"case fallthrough", "echo prefix >prefix; case word in word) echo body ;& esac", "case", "unsupported"},
+		{"arithmetic in skipped conditional", "echo prefix >prefix; if false; then echo $((1 + 1)); fi", "substitution", "variable"},
+		{"process substitution in unused function", "echo prefix >prefix; body() { cat <(echo body); }", "substitution", "pipeline"},
+		{"background job in skipped substitution", "echo prefix >prefix; true || echo $(echo $(echo body >&2 &))", "background", ";"},
+		{"backticks in substitution in skipped heredoc", "echo prefix >prefix; false && cat <<END\n$(echo `echo body`)\nEND\n", "substitution", "pipeline"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireShellRejection(t, tc.script, 2, tc.reason, tc.alternative)
+		})
+	}
+}
+
+func TestMalformedCompoundSyntaxBeforeExecution(t *testing.T) {
+	for _, tc := range []struct{ name, tail string }{
+		{"missing fi", `while false; do if true; then echo body; done`},
+		{"missing done", `false && for value in one two; do echo body`},
+		{"missing case parenthesis", `false && case x in x echo body ;; esac`},
+		{"missing function body", `false && body()`},
+		{"unclosed quoted nested substitution", `false && body() { echo "$(echo $(echo body)"; }`},
+		{"case separator outside case", `true || echo body ;;`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireShellRejection(t, "echo prefix >prefix; "+tc.tail, 2, "", "")
 		})
 	}
 }
@@ -129,7 +144,7 @@ func requireShellRejection(t *testing.T, script string, wantStatus int, reason, 
 	status, err := shell.New().Run(ctx, fsys, script, &out, &diag)
 	message := diag.data.String()
 	stateChanged := !reflect.DeepEqual(before, fsys.State)
-	if err != nil || status == 0 || (wantStatus != 0 && status != wantStatus) ||
+	if err != nil || status == 0 || (wantStatus != 0 && status != wantStatus) || message == "" ||
 		out.data.Len() != 0 || !strings.Contains(strings.ToLower(message), reason) ||
 		!strings.Contains(message, alternative) || stateChanged {
 		want := "nonzero"

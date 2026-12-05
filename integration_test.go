@@ -62,6 +62,66 @@ func TestWorkersRestoreSessionSnapshot(t *testing.T) {
 	}
 }
 
+func TestWorkersRestoreShellFunctionsFromLegacySnapshot(t *testing.T) {
+	store := session.NewMemory()
+	scope := session.Scope{OwnerID: 1, SessionID: 10}
+	ctx := t.Context()
+	legacy, err := store.Put(ctx, scope, session.StateKind, []byte(`{"version":1,"cwd":"/"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Apply(ctx, scope, "legacy", "legacy", func(uint64) (uint64, []byte, error) {
+		return legacy, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, reader := integrationWorker(store), integrationWorker(store)
+	const definition = `emit() { cat <<BODY; } > "$1"; echo defined
+value=$2
+BODY
+`
+	if got := execOK(t, writer, scope, "define", definition); got != "defined\n" {
+		t.Fatalf("definition output = %q", got)
+	}
+	if got := execOK(t, reader, scope, "invoke", `emit /out "hello world"; cat /out`); got != "value=hello world\n" {
+		t.Fatalf("restored function output = %q", got)
+	}
+	other := session.Scope{OwnerID: scope.OwnerID, SessionID: scope.SessionID + 1}
+	missing := execRequest(t, reader, other, "invoke", agentfs.Request{Command: "emit /out hello"})
+	if missing.ExitCode != 127 || !strings.Contains(missing.Output, "emit: command not found") {
+		t.Fatalf("function visible in a different session: %+v", missing)
+	}
+}
+
+func TestWorkerRevalidatesSavedShellFunction(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+	}{
+		{"mismatched name", "other() { echo invoked > /unexpected; }"},
+		{"multiple commands", "saved() { echo invoked > /unexpected; }; echo loaded > /unexpected"},
+		{"unsupported syntax", "saved() { echo invoked > /unexpected; true & }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := session.NewMemory()
+			worker := integrationWorker(store)
+			worker.InitialState = func(context.Context, session.Scope) (*vfs.State, error) {
+				state := vfs.NewState()
+				state.Functions["saved"] = []byte(tc.source)
+				return state, nil
+			}
+			scope := session.Scope{OwnerID: 1, SessionID: 1}
+			got := execRequest(t, worker, scope, "invoke", agentfs.Request{Command: "saved"})
+			if got.ExitCode == 0 || !strings.Contains(got.Output, "invalid saved function") {
+				t.Fatalf("invalid function result: %+v", got)
+			}
+			if got := execOK(t, worker, scope, "check", "ls"); got != "" {
+				t.Fatalf("invalid function source executed: %q", got)
+			}
+		})
+	}
+}
+
 func TestWorkersReadOutputWithoutExecutingAgain(t *testing.T) {
 	store := session.NewMemory()
 	scope := session.Scope{OwnerID: 1, SessionID: 2}
@@ -327,5 +387,69 @@ func TestWorkerReportsResourceLimitsToAgent(t *testing.T) {
 	}
 	if got := execOK(t, worker, scope, "after-limit", "pwd; ls"); got != "/kept\n" {
 		t.Fatalf("failed state update changed saved state: %q", got)
+	}
+}
+
+func TestWorkerCommitsAndReplaysShellStepLimit(t *testing.T) {
+	store := session.NewMemory()
+	writer, reader := integrationWorker(store), integrationWorker(store)
+	writer.Shell.MaxSteps = 16
+	scope := session.Scope{OwnerID: 1, SessionID: 12}
+	req := agentfs.Request{
+		Command: "saved() { echo function; }; echo once >> /runs; while :; do :; done || echo recovered; echo continued",
+	}
+	first := execRequest(t, writer, scope, "limit", req)
+	if first.ExitCode != 1 || !strings.Contains(first.Output, "step") ||
+		strings.Contains(first.Output, "recovered") || strings.Contains(first.Output, "continued") {
+		t.Fatalf("step limit result: %+v", first)
+	}
+	if replay := execRequest(t, reader, scope, "limit", req); replay != first {
+		t.Fatalf("step limit receipt replay = %+v, want %+v", replay, first)
+	}
+	if got := execOK(t, reader, scope, "check", "saved; cat /runs"); got != "function\nonce\n" {
+		t.Fatalf("after step limit and replay: %q", got)
+	}
+}
+
+func TestWorkerReportsShellDeadline(t *testing.T) {
+	store := session.NewMemory()
+	worker := integrationWorker(store)
+	worker.Shell.MaxDuration = 100 * time.Millisecond
+	started := false
+	worker.Shell.Commands["hold"] = func(ctx context.Context, _ *shell.Call) error {
+		started = true
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	scope := session.Scope{OwnerID: 1, SessionID: 13}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	got, err := worker.Exec(ctx, scope, "limit", agentfs.Request{Command: "hold || echo recovered"})
+	if err != nil || !started || got.ExitCode != 1 || !strings.Contains(got.Output, "deadline") ||
+		strings.Contains(got.Output, "recovered") {
+		t.Fatalf("deadline result: %+v, started %t, error %v", got, started, err)
+	}
+}
+
+func TestWorkerPreservesCallerCancellation(t *testing.T) {
+	store := session.NewMemory()
+	writer, reader := integrationWorker(store), integrationWorker(store)
+	scope := session.Scope{OwnerID: 1, SessionID: 14}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	writer.Shell.Commands["cancel_parent"] = func(ctx context.Context, _ *shell.Call) error {
+		cancel()
+		return ctx.Err()
+	}
+	req := agentfs.Request{Command: "echo attempt >> /runs; cancel_parent"}
+	if _, err := writer.Exec(ctx, scope, "cancel", req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller cancellation error = %v", err)
+	}
+	reader.Shell.Commands["cancel_parent"] = func(context.Context, *shell.Call) error { return nil }
+	if got := execRequest(t, reader, scope, "cancel", req); got.ExitCode != 0 {
+		t.Fatalf("retry after caller cancellation: %+v", got)
+	}
+	if got := execOK(t, reader, scope, "check", "cat /runs"); got != "attempt\n" {
+		t.Fatalf("canceled attempt leaked into the snapshot: %q", got)
 	}
 }

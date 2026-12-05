@@ -127,7 +127,7 @@ func TestShellSyntaxRejections(t *testing.T) {
 		{"{ }", "expected a command inside the brace group"},
 		{"echo x; }", `unexpected "}"`},
 		{"{ echo x; } y", "unexpected word after a brace group"},
-		{"{ if true; then echo; fi; }", `"if"`},
+		{"{ if true; then echo; }", `"fi"`},
 		{"echo x 3>&1", `redirection "3>"`},
 		{"echo x >&file", "needs descriptor 1 or 2"},
 		{"echo x 0>out", `redirection "0>"`},

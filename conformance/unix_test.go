@@ -163,8 +163,8 @@ type oracleCase struct {
 	// calls runs each element as a separate AgentFS exec call, persisting
 	// and reopening the session state between calls, and the reference as
 	// one script with the calls on separate lines. Use it only for calls
-	// whose state carries over in both models: the directory, files, and
-	// variables, but not exit or shell options.
+	// whose state carries over in both models: the directory, files,
+	// variables, and functions.
 	calls []string
 }
 

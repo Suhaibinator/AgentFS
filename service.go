@@ -107,8 +107,8 @@ func (r Request) validate() error {
 	return nil
 }
 
-// Exec runs or pages a command. A shell failure is returned as a Result with
-// a nonzero ExitCode. Storage and execution failures return a Go error.
+// Exec runs or pages a command. Shell failures, including engine limits,
+// return a Result with a nonzero ExitCode. Operational failures return a Go error.
 // Use a fresh, stable invocation key for each distinct tool call.
 func (s *Service) Exec(ctx context.Context, scope session.Scope, key string, req Request) (Result, error) {
 	body, err := s.exec(ctx, scope, key, req)
@@ -246,10 +246,17 @@ func (s *Service) run(ctx context.Context, scope session.Scope, head uint64, req
 	}
 	capture := NewRecorder(s.captureLimit())
 	status, err := engine.Run(ctx, workspace, req.Command, capture.Stdout(), capture.Stderr())
-	if errors.Is(err, shell.ErrIntermediateLimit) && ctx.Err() == nil {
+	if callerErr := ctx.Err(); callerErr != nil {
+		return 0, nil, callerErr
+	}
+	switch {
+	case errors.Is(err, shell.ErrExecutionLimit):
 		status = 1
-		fmt.Fprintln(capture.Stderr(), "exec: pipeline or redirected output exceeded its buffer limit; narrow the command or page its direct output.")
-	} else if err != nil {
+		fmt.Fprintf(capture.Stderr(), "exec: %v\n", err)
+	case errors.Is(err, shell.ErrIntermediateLimit):
+		status = 1
+		fmt.Fprintln(capture.Stderr(), "exec: pipeline, substitution, or redirected output exceeded its buffer limit. Narrow the command or page its direct output.")
+	case err != nil:
 		return 0, nil, err
 	}
 	state.Prune()
