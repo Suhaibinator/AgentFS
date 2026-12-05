@@ -79,7 +79,7 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		interrupts := make(chan os.Signal, 1)
 		signal.Notify(interrupts, os.Interrupt)
 		defer signal.Stop(interrupts)
-		s.interactive, s.interrupts = true, interrupts
+		s.interactive, s.interrupts, s.prompts = true, interrupts, promptWriter(stdout, stderr)
 		fmt.Fprintln(stderr, banner(ws))
 	}
 	return s.loop(ctx, stdin)
@@ -109,6 +109,7 @@ type session struct {
 	stdout, stderr io.Writer
 	interactive    bool
 	interrupts     <-chan os.Signal // nil when not interactive
+	prompts        io.Writer        // where interactive prompts go
 	status         int              // status of the last command
 	exited         bool             // the last command ran exit
 	interrupted    bool             // the last command was interrupted
@@ -139,9 +140,9 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 	for {
 		if s.interactive {
 			if pending.Len() > 0 {
-				fmt.Fprint(s.stderr, "> ")
+				fmt.Fprint(s.prompts, "> ")
 			} else {
-				fmt.Fprint(s.stderr, s.prompt())
+				fmt.Fprint(s.prompts, s.prompt())
 			}
 		}
 		if !reading {
@@ -213,6 +214,17 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 			_, _ = reader.Discard(reader.Buffered())
 		}
 	}
+}
+
+// promptWriter returns stdout when it is a terminal, so that a line editor
+// such as rlwrap, which reads the program's output through its pty, sees the
+// prompt as the last incomplete line. Otherwise prompts go to stderr and
+// stdout carries only command output.
+func promptWriter(stdout, stderr io.Writer) io.Writer {
+	if f, ok := stdout.(*os.File); ok && isTerminal(f) {
+		return stdout
+	}
+	return stderr
 }
 
 func (s *session) prompt() string {

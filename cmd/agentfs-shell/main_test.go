@@ -275,7 +275,7 @@ func TestInterruptDiscardsChangesAndTypeahead(t *testing.T) {
 		return ctx.Err()
 	}
 	var stdout, stderr bytes.Buffer
-	s := &session{ws: ws, stdout: &stdout, stderr: &stderr, interactive: true, interrupts: interrupts}
+	s := &session{ws: ws, stdout: &stdout, stderr: &stderr, interactive: true, interrupts: interrupts, prompts: &stderr}
 	code := s.loop(context.Background(), strings.NewReader("echo x > /tmp/f; interrupt-me\necho typed-ahead\n"))
 	if code != 130 || stdout.String() != "" || !strings.Contains(stderr.String(), "interrupted") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
@@ -434,4 +434,35 @@ func TestFailedResetKeepsSession(t *testing.T) {
 		t.Fatal("a failed reset changed the state file")
 	}
 	want(t, shellRun(t, ":reset\ncat /repo/a\n", "--state", state), "2\n", 0)
+}
+
+func TestPromptsOnTerminalStdout(t *testing.T) {
+	var stderr bytes.Buffer
+	if got := promptWriter(&bytes.Buffer{}, &stderr); got != &stderr {
+		t.Fatal("prompts for a buffer go to stdout")
+	}
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	if got := promptWriter(null, &stderr); got != &stderr {
+		t.Fatal("prompts for /dev/null go to stdout")
+	}
+
+	// With prompts on stdout, as for a terminal, the banner and
+	// diagnostics stay on stderr.
+	ws, err := openWorkspace(statePath(t), nil, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	s := &session{ws: ws, stdout: &stdout, stderr: &stderr, interactive: true, prompts: &stdout}
+	s.loop(context.Background(), strings.NewReader("echo hi\nfor i in 1\ndo nosuch; done\n"))
+	if want := "agentfs:/$ hi\nagentfs:/$ > agentfs:/ [127]$ "; stdout.String() != want {
+		t.Fatalf("stdout %q, want %q", stdout.String(), want)
+	}
+	if !strings.Contains(stderr.String(), "nosuch: command not found") || strings.Contains(stderr.String(), "agentfs:/") {
+		t.Fatalf("stderr %q", stderr.String())
+	}
 }
