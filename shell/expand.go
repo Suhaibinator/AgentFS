@@ -47,14 +47,20 @@ func assignment(w word) (string, word, bool) {
 func (e *expansion) fields(w word, split bool) ([]field, error) {
 	var fields []field
 	var value, pattern strings.Builder
+	ifs, assigned := e.fs.State.Env["IFS"]
+	if !assigned {
+		ifs = " \t\n"
+	}
 	present, glob := false, false
-	flush := func() {
-		if present {
+	pendingWhitespace := false
+	flush := func(keepEmpty bool) {
+		if value.Len() != 0 || keepEmpty {
 			fields = append(fields, field{value.String(), pattern.String(), glob})
 		}
 		value.Reset()
 		pattern.Reset()
 		present, glob = false, false
+		pendingWhitespace = false
 	}
 	for _, p := range w {
 		s := p.value
@@ -75,13 +81,23 @@ func (e *expansion) fields(w word, split bool) ([]field, error) {
 			return nil, fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 		}
 		if p.quoted || !split || !p.variable {
+			if pendingWhitespace {
+				flush(false)
+			}
 			present = true
 		}
 		for i := 0; i < len(s); i++ {
 			c := s[i]
-			if split && p.variable && !p.quoted && strings.ContainsRune(" \t\n", rune(c)) {
-				flush()
+			if split && p.variable && !p.quoted && strings.IndexByte(ifs, c) >= 0 {
+				if c == ' ' || c == '\t' || c == '\n' {
+					pendingWhitespace = true
+				} else {
+					flush(true)
+				}
 				continue
+			}
+			if pendingWhitespace {
+				flush(false)
 			}
 			present = true
 			value.WriteByte(c)
@@ -94,7 +110,7 @@ func (e *expansion) fields(w word, split bool) ([]field, error) {
 			pattern.WriteByte(c)
 		}
 	}
-	flush()
+	flush(present && !pendingWhitespace)
 	return fields, nil
 }
 
@@ -122,20 +138,25 @@ func (e *expansion) words(ctx context.Context, w word) ([]string, error) {
 
 func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) {
 	prefixes := []string{""}
-	if strings.HasPrefix(pattern, "/") {
-		prefixes[0] = "/"
-	}
-	components := strings.Split(strings.Trim(pattern, "/"), "/")
-	for i, part := range components {
-		if part == "" {
-			continue
+	for remaining := pattern; remaining != ""; {
+		component := strings.TrimLeft(remaining, "/")
+		separator := remaining[:len(remaining)-len(component)]
+		if component == "" {
+			for i := range prefixes {
+				prefixes[i] += separator
+			}
+			break
+		}
+		part, tail, directory := strings.Cut(component, "/")
+		remaining = ""
+		if directory {
+			remaining = component[len(component)-len(tail)-1:]
 		}
 		part = shellPattern(part)
 		if _, err := path.Match(part, ""); err != nil {
 			return nil, nil
 		}
 		literal, wildcard := literalPattern(part)
-		directory := i < len(components)-1 || strings.HasSuffix(pattern, "/")
 		var next []string
 		for _, prefix := range prefixes {
 			e.visits++
@@ -146,10 +167,7 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 				return nil, err
 			}
 			join := func(name string) string {
-				if prefix == "" || prefix == "/" {
-					return prefix + name
-				}
-				return prefix + "/" + name
+				return prefix + separator + name
 			}
 			if !wildcard {
 				candidate := join(literal)
@@ -167,7 +185,10 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 			}
 			dir := prefix
 			if dir == "" {
-				dir = "."
+				dir = separator
+				if dir == "" {
+					dir = "."
+				}
 			}
 			entries, err := e.fs.ReadDir(ctx, dir)
 			if errors.Is(err, fs.ErrNotExist) {
@@ -196,11 +217,6 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 		}
 		prefixes = next
 	}
-	if strings.HasSuffix(pattern, "/") {
-		for i := range prefixes {
-			prefixes[i] += "/"
-		}
-	}
 	sort.Strings(prefixes)
 	return prefixes, nil
 }
@@ -221,25 +237,59 @@ func literalPattern(pattern string) (string, bool) {
 
 func shellPattern(pattern string) string {
 	var result strings.Builder
-	inClass := false
+	inClass, first := false, false
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
-		result.WriteByte(c)
 		switch {
 		case c == '\\' && i+1 < len(pattern):
+			result.WriteByte(c)
 			i++
 			result.WriteByte(pattern[i])
+			first = false
 		case c == '[' && !inClass:
-			inClass = true
-			if i+1 < len(pattern) && pattern[i+1] == '!' {
+			result.WriteByte(c)
+			inClass, first = true, true
+			if i+1 < len(pattern) && (pattern[i+1] == '!' || pattern[i+1] == '^') {
 				i++
 				result.WriteByte('^')
 			}
-		case c == ']':
-			inClass = false
+		default:
+			if inClass && c == '[' && strings.HasPrefix(pattern[i:], "[:") {
+				if end := strings.Index(pattern[i+2:], ":]"); end >= 0 {
+					nameEnd := i + 2 + end
+					if ranges, ok := characterClasses[pattern[i+2:nameEnd]]; ok {
+						result.WriteString(ranges)
+						i = nameEnd + 1
+						first = false
+						continue
+					}
+				}
+			}
+			if inClass && (first && c == ']' || c == '-' && (first || i+1 < len(pattern) && pattern[i+1] == ']')) {
+				result.WriteByte('\\')
+			} else if c == ']' {
+				inClass = false
+			}
+			result.WriteByte(c)
+			first = false
 		}
 	}
 	return result.String()
+}
+
+var characterClasses = map[string]string{
+	"alnum":  "A-Za-z0-9",
+	"alpha":  "A-Za-z",
+	"blank":  " \t",
+	"cntrl":  "\x00-\x1f\x7f",
+	"digit":  "0-9",
+	"graph":  "!-~",
+	"lower":  "a-z",
+	"print":  " -~",
+	"punct":  "!-/:-@[-`{-~",
+	"space":  " \t\n\r\v\f",
+	"upper":  "A-Z",
+	"xdigit": "0-9A-Fa-f",
 }
 
 func (e *expansion) hereDocument(redirection redirect) (string, error) {

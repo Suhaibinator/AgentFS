@@ -62,7 +62,7 @@ func parse(script string) ([]pipeline, error) {
 				case "":
 					command.words = append(command.words, item.word)
 					i++
-				case "<", "<<", ">", ">>", "2>", "2>>":
+				case "<", "<<", "<<-", ">", ">>", "2>", "2>>":
 					if i+1 >= len(tokens) || tokens[i+1].operator != "" {
 						return nil, fmt.Errorf("expected a path after %q at byte %d", item.operator, item.pos+1)
 					}
@@ -115,7 +115,7 @@ func lex(script string) ([]token, error) {
 		if len(tokens) == maxTokens {
 			return nil, fmt.Errorf("shell input exceeds %d tokens", maxTokens)
 		}
-		if strings.ContainsRune(" \t\r", rune(script[i])) {
+		if script[i] == ' ' || script[i] == '\t' {
 			i++
 			continue
 		}
@@ -130,11 +130,11 @@ func lex(script string) ([]token, error) {
 			continue
 		}
 		matched := false
-		for _, operator := range []string{"2>>", "2>", "&&", "||", ">>", "\n", ";", "|", "<<", "<", ">"} {
+		for _, operator := range []string{"2>>", "2>", "&&", "||", ">>", "\n", ";", "|", "<<-", "<<", "<", ">"} {
 			if strings.HasPrefix(script[i:], operator) {
 				tokens = append(tokens, token{operator: operator, pos: i})
 				i += len(operator)
-				if operator == "<<" {
+				if isHereDocument(operator) {
 					hereDocuments = append(hereDocuments, len(tokens)-1)
 				}
 				if operator == "\n" {
@@ -142,11 +142,8 @@ func lex(script string) ([]token, error) {
 						if tokens[index+1].operator != "" {
 							return nil, fmt.Errorf("expected a here-document delimiter at byte %d", tokens[index].pos+1)
 						}
-						delimiter, err := hereDelimiter(tokens[index+1].word)
-						if err != nil {
-							return nil, err
-						}
-						body, end, err := readHereDocument(script, i, delimiter)
+						delimiter, quoted := hereDelimiter(tokens[index+1].word)
+						body, end, err := readHereDocument(script, i, delimiter, quoted, tokens[index].operator == "<<-")
 						if err != nil {
 							return nil, err
 						}
@@ -162,7 +159,8 @@ func lex(script string) ([]token, error) {
 		if matched {
 			continue
 		}
-		parsed, next, err := lexWord(script, i)
+		delimiter := len(tokens) > 0 && isHereDocument(tokens[len(tokens)-1].operator)
+		parsed, next, err := lexWord(script, i, delimiter)
 		if err != nil {
 			return nil, err
 		}
@@ -175,36 +173,49 @@ func lex(script string) ([]token, error) {
 	return tokens, nil
 }
 
-func hereDelimiter(w word) (string, error) {
+func isHereDocument(operator string) bool { return operator == "<<" || operator == "<<-" }
+
+func hereDelimiter(w word) (string, bool) {
 	var delimiter strings.Builder
+	quoted := false
 	for _, p := range w {
-		if p.variable {
-			return "", fmt.Errorf("quote the variable reference in the here-document delimiter")
-		}
 		delimiter.WriteString(p.value)
+		quoted = quoted || p.quoted
 	}
-	return delimiter.String(), nil
+	return delimiter.String(), quoted
 }
 
-func readHereDocument(script string, start int, delimiter string) (string, int, error) {
-	for line := start; line < len(script); {
-		end := strings.IndexByte(script[line:], '\n')
-		if end < 0 {
-			if script[line:] == delimiter {
-				return script[start:line], len(script), nil
+func readHereDocument(script string, start int, delimiter string, quoted, trimTabs bool) (string, int, error) {
+	var body, logicalLine strings.Builder
+	for start < len(script) {
+		fragment, rest, newline := strings.Cut(script[start:], "\n")
+		start = len(script) - len(rest)
+		if !quoted && newline {
+			trailing := len(fragment) - len(strings.TrimRight(fragment, "\\"))
+			if trailing%2 != 0 {
+				logicalLine.WriteString(fragment[:len(fragment)-1])
+				continue
 			}
+		}
+		logicalLine.WriteString(fragment)
+		line := logicalLine.String()
+		if trimTabs {
+			line = strings.TrimLeft(line, "\t")
+		}
+		if line == delimiter {
+			return body.String(), start, nil
+		}
+		if !newline {
 			break
 		}
-		end += line
-		if script[line:end] == delimiter {
-			return script[start:line], end + 1, nil
-		}
-		line = end + 1
+		body.WriteString(line)
+		body.WriteByte('\n')
+		logicalLine.Reset()
 	}
 	return "", 0, fmt.Errorf("missing here-document delimiter %q", delimiter)
 }
 
-func lexWord(script string, i int) (word, int, error) {
+func lexWord(script string, i int, delimiter bool) (word, int, error) {
 	var result word
 	var quote byte
 	var literal strings.Builder
@@ -216,7 +227,7 @@ func lexWord(script string, i int) (word, int, error) {
 	}
 	for i < len(script) {
 		c := script[i]
-		if quote == 0 && strings.ContainsRune(" \t\r\n;|<>", rune(c)) {
+		if quote == 0 && strings.ContainsRune(" \t\n;|<>", rune(c)) {
 			break
 		}
 		switch {
@@ -255,7 +266,7 @@ func lexWord(script string, i int) (word, int, error) {
 				continue
 			}
 			i += 2
-		case c == '$':
+		case c == '$' && !delimiter:
 			name, end, err := variable(script, i)
 			if err != nil {
 				return nil, i, err

@@ -59,7 +59,6 @@ func applyPatchFile(ctx context.Context, c *Call, header string, lines []string)
 	if !ok || name == "" {
 		return errors.New("expected a file operation and path")
 	}
-	name = c.FS.Abs(name)
 	switch op {
 	case "*** Add File":
 		for _, line := range lines {
@@ -91,7 +90,6 @@ func applyPatchFile(ctx context.Context, c *Call, header string, lines []string)
 			if move == "" {
 				return errors.New("expected a move destination")
 			}
-			move = c.FS.Abs(move)
 			lines = lines[1:]
 		}
 		if len(lines) == 0 && move == "" {
@@ -127,8 +125,10 @@ func writePatchNewFile(ctx context.Context, c *Call, name string, data []byte, m
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := c.FS.Mkdir(ctx, path.Dir(name), true); err != nil {
-		return err
+	if parent, _ := path.Split(name); parent != "" {
+		if err := c.FS.Mkdir(ctx, parent, true); err != nil {
+			return err
+		}
 	}
 	return c.FS.WriteFileMode(ctx, name, data, mode)
 }

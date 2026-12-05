@@ -40,7 +40,11 @@ func TestNavigationCommands(t *testing.T) {
 	}{
 		{command: "cd", args: []string{"/project"}},
 		{command: "pwd", want: "/project\n"},
+		{command: "pwd", args: []string{"-LP"}, want: "/project\n"},
+		{command: "cd", args: []string{"-P", "pkg/.."}},
+		{command: "cd", args: []string{""}},
 		{command: "ls", want: "a.txt\npkg\nz.go\n"},
+		{command: "ls", args: []string{"pkg", "z.go", "a.txt"}, want: "a.txt\nz.go\n\npkg:\na.go\n"},
 		{command: "ls", args: []string{"-a"}, want: ".\n..\n.hidden\na.txt\npkg\nz.go\n"},
 		{command: "ls", args: []string{"-d", "pkg"}, want: "pkg\n"},
 		{command: "tree", args: []string{"-L", "1"}, want: ".\n├── a.txt\n├── pkg\n└── z.go\n"},
@@ -49,6 +53,9 @@ func TestNavigationCommands(t *testing.T) {
 		{command: "find", args: []string{"./pkg/../", "-type", "f", "-name", "[!a]*.go"}, want: "./pkg/../z.go\n"},
 		{command: "find", args: []string{"/project", "-type", "d", "-mindepth", "1"}, want: "/project/pkg\n"},
 		{command: "find", args: []string{".", "-maxdepth", "1", "-type", "f"}, want: "./.hidden\n./a.txt\n./z.go\n"},
+		{command: "find", args: []string{"a.txt", "-print", "-name", "[", "-print"}, want: "a.txt\n"},
+		{command: "find", args: []string{"/", "-maxdepth", "0", "-name", "*"}, want: "/\n"},
+		{command: "find", args: []string{".", "-name", "[[:alpha:]].go"}, want: "./pkg/a.go\n./z.go\n"},
 		{command: "cd"},
 		{command: "pwd", want: "/\n"},
 	} {
@@ -59,6 +66,26 @@ func TestNavigationCommands(t *testing.T) {
 		}
 		if got := stdout.String(); got != test.want {
 			t.Errorf("%s %q: got %q, want %q", test.command, test.args, got, test.want)
+		}
+	}
+}
+
+func TestNavigationContinuesAfterFailedOperand(t *testing.T) {
+	filesystem := navigationFixture(t)
+	for _, test := range []struct {
+		script string
+		want   string
+	}{
+		{"ls -1 /project/missing /project/pkg /project/a.txt/", "/project/pkg:\na.go\n"},
+		{"find /project/missing /project/a.txt/ /project/z.go -print", "/project/z.go\n"},
+	} {
+		var stdout, stderr bytes.Buffer
+		status, err := New().Run(context.Background(), filesystem, test.script, &stdout, &stderr)
+		if err != nil || status != 1 || stderr.Len() == 0 {
+			t.Fatalf("%s: status = %d, error = %v, diagnostics = %q", test.script, status, err, stderr.String())
+		}
+		if stdout.String() != test.want {
+			t.Errorf("%s: got %q, want %q", test.script, stdout.String(), test.want)
 		}
 	}
 }

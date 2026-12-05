@@ -52,8 +52,17 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 	}
 	ref, file, hasFile := strings.Cut(ref, ":")
 	if hasFile {
-		file = path.Clean(file)
-		if file == "." || file == ".." || path.IsAbs(file) || strings.HasPrefix(file, "../") {
+		if strings.HasSuffix(file, "/") || strings.HasSuffix(file, "/.") {
+			return fmt.Errorf("invalid Git object path %q", file)
+		}
+		if strings.HasPrefix(file, "./") || strings.HasPrefix(file, "../") {
+			absolute := r.call.FS.Abs(file)
+			if !gitWithin(absolute, r.root) {
+				return fmt.Errorf("Git object path outside mount: %q", file)
+			}
+			file = r.relative(absolute)
+		}
+		if !fs.ValidPath(file) || file == "." || strings.ContainsRune(file, 0) {
 			return fmt.Errorf("invalid Git object path %q", file)
 		}
 	}
@@ -222,10 +231,12 @@ func gitPatch(out io.Writer, p string, old, new gitFile) {
 	if change == ' ' {
 		return
 	}
-	a, b := "a/"+p, "b/"+p
-	if strings.ContainsAny(p, "\n\t\r\\\"") {
-		a, b = fmt.Sprintf("%q", a), fmt.Sprintf("%q", b)
+	if change == 'T' {
+		gitPatch(out, p, old, gitFile{})
+		gitPatch(out, p, gitFile{}, new)
+		return
 	}
+	a, b := gitQuotePath("a/"+p), gitQuotePath("b/"+p)
 	fmt.Fprintf(out, "diff --git %s %s\n", a, b)
 	switch change {
 	case 'A':
@@ -246,7 +257,7 @@ func gitPatch(out io.Writer, p string, old, new gitFile) {
 		fmt.Fprintf(out, "Binary files %s and %s differ\n", a, b)
 		return
 	}
-	fmt.Fprintf(out, "--- %s\n+++ %s\n", a, b)
+	fmt.Fprintf(out, "--- %s%s\n+++ %s%s\n", a, gitPathSeparator(a), b, gitPathSeparator(b))
 	before, after := gitLines(old.data), gitLines(new.data)
 	prefix, suffix := 0, 0
 	for prefix < len(before) && prefix < len(after) && before[prefix] == after[prefix] {
@@ -255,14 +266,146 @@ func gitPatch(out io.Writer, p string, old, new gitFile) {
 	for suffix < len(before)-prefix && suffix < len(after)-prefix && before[len(before)-1-suffix] == after[len(after)-1-suffix] {
 		suffix++
 	}
-	start := max(0, prefix-3)
 	oldEnd, newEnd := len(before)-suffix, len(after)-suffix
-	trailing := min(3, suffix)
-	fmt.Fprintf(out, "@@ -%s +%s @@\n", gitRange(start, oldEnd+trailing), gitRange(start, newEnd+trailing))
-	gitPrintLines(out, ' ', before[start:prefix])
-	gitPrintLines(out, '-', before[prefix:oldEnd])
-	gitPrintLines(out, '+', after[prefix:newEnd])
-	gitPrintLines(out, ' ', after[newEnd:newEnd+trailing])
+	edits := gitEdits(before[prefix:oldEnd], after[prefix:newEnd], prefix)
+	gitPrintHunks(out, before, after, edits)
+}
+
+type gitEdit struct {
+	oldStart, oldEnd int
+	newStart, newEnd int
+}
+
+// gitEdits finds a shortest edit script using Myers' diagonal search.
+// Bound the search for heavily rewritten files and emit one replacement in
+// that case so patch size remains linear in the input size.
+func gitEdits(before, after []string, offset int) []gitEdit {
+	if len(before) == 0 || len(after) == 0 {
+		return []gitEdit{{offset, offset + len(before), offset, offset + len(after)}}
+	}
+	const maxDistance = 256
+	var trace [][]int
+	for distance := 0; distance <= min(maxDistance, len(before)+len(after)); distance++ {
+		row := make([]int, distance+1)
+		for i := range row {
+			diagonal := 2*i - distance
+			x := 0
+			if distance != 0 {
+				previous := trace[distance-1]
+				if gitInsertion(previous, i) {
+					x = previous[i]
+				} else {
+					x = previous[i-1] + 1
+				}
+			}
+			y := x - diagonal
+			for x < len(before) && y < len(after) && before[x] == after[y] {
+				x++
+				y++
+			}
+			row[i] = x
+			if x == len(before) && y == len(after) {
+				return gitTraceEdits(trace, len(before), len(after), offset)
+			}
+		}
+		trace = append(trace, row)
+	}
+	return []gitEdit{{offset, offset + len(before), offset, offset + len(after)}}
+}
+
+func gitInsertion(previous []int, i int) bool {
+	return i == 0 || (i < len(previous) && previous[i-1] < previous[i])
+}
+
+func gitTraceEdits(trace [][]int, x, y, offset int) []gitEdit {
+	edits := make([]gitEdit, len(trace))
+	for distance := len(trace); distance > 0; distance-- {
+		diagonal := x - y
+		i := (diagonal + distance) / 2
+		previous := trace[distance-1]
+		if gitInsertion(previous, i) {
+			x = previous[i]
+			y = x - (diagonal + 1)
+			edits[distance-1] = gitEdit{x + offset, x + offset, y + offset, y + offset + 1}
+		} else {
+			x = previous[i-1]
+			y = x - (diagonal - 1)
+			edits[distance-1] = gitEdit{x + offset, x + offset + 1, y + offset, y + offset}
+		}
+	}
+	return edits
+}
+
+func gitPrintHunks(out io.Writer, before, after []string, edits []gitEdit) {
+	const contextLines = 3
+	for len(edits) != 0 {
+		end := 1
+		for end < len(edits) && edits[end].oldStart-edits[end-1].oldEnd <= 2*contextLines {
+			end++
+		}
+		first, last := edits[0], edits[end-1]
+		leading := min(contextLines, first.oldStart, first.newStart)
+		trailing := min(contextLines, len(before)-last.oldEnd, len(after)-last.newEnd)
+		oldPos := first.oldStart - leading
+		fmt.Fprintf(out, "@@ -%s +%s @@\n", gitRange(oldPos, last.oldEnd+trailing), gitRange(first.newStart-leading, last.newEnd+trailing))
+		for i := 0; i < end; {
+			start := edits[i]
+			gitPrintLines(out, ' ', before[oldPos:start.oldStart])
+			j := i + 1
+			for j < end && edits[j].oldStart == edits[j-1].oldEnd {
+				j++
+			}
+			finish := edits[j-1]
+			gitPrintLines(out, '-', before[start.oldStart:finish.oldEnd])
+			gitPrintLines(out, '+', after[start.newStart:finish.newEnd])
+			oldPos = finish.oldEnd
+			i = j
+		}
+		gitPrintLines(out, ' ', before[oldPos:last.oldEnd+trailing])
+		edits = edits[end:]
+	}
+}
+
+func gitPathSeparator(quotedPath string) string {
+	if !strings.HasPrefix(quotedPath, `"`) && strings.ContainsRune(quotedPath, ' ') {
+		return "\t"
+	}
+	return ""
+}
+
+func gitQuotePath(name string) string {
+	var quoted strings.Builder
+	for i := 0; i < len(name); i++ {
+		switch c := name[i]; c {
+		case '\a':
+			quoted.WriteString(`\a`)
+		case '\b':
+			quoted.WriteString(`\b`)
+		case '\t':
+			quoted.WriteString(`\t`)
+		case '\n':
+			quoted.WriteString(`\n`)
+		case '\v':
+			quoted.WriteString(`\v`)
+		case '\f':
+			quoted.WriteString(`\f`)
+		case '\r':
+			quoted.WriteString(`\r`)
+		case '\\', '"':
+			quoted.WriteByte('\\')
+			quoted.WriteByte(c)
+		default:
+			if c < ' ' || c >= 127 {
+				fmt.Fprintf(&quoted, `\%03o`, c)
+			} else {
+				quoted.WriteByte(c)
+			}
+		}
+	}
+	if quoted.Len() != len(name) {
+		return `"` + quoted.String() + `"`
+	}
+	return name
 }
 
 func gitMode(mode fs.FileMode) string {

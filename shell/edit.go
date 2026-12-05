@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+
+	"github.com/Suhaibinator/AgentFS/scm"
 )
 
 func editCommands() map[string]Command {
@@ -93,6 +95,24 @@ func remove(ctx context.Context, c *Call) error {
 			}
 			entry, err := c.FS.Stat(ctx, name)
 			if options['f'] && errors.Is(err, fs.ErrNotExist) {
+				absolute := c.FS.Abs(name)
+				var pathError *fs.PathError
+				if errors.As(err, &pathError) && pathError.Path != absolute {
+					continue // A component removed by ".." was missing.
+				}
+				for dir := path.Dir(absolute); dir != "/"; dir = path.Dir(dir) {
+					parent, err := c.FS.Stat(ctx, dir)
+					if errors.Is(err, fs.ErrNotExist) {
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					if !parent.Mode.IsDir() {
+						return fmt.Errorf("cannot remove %q: %q is not a directory", name, dir)
+					}
+					break
+				}
 				continue
 			}
 			if err != nil {
@@ -129,21 +149,41 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 	if len(paths) < 2 {
 		return errors.New("a source and destination are required")
 	}
-	destination := c.FS.Abs(paths[len(paths)-1])
+	destinationName := paths[len(paths)-1]
+	destination := c.FS.Abs(destinationName)
+	requireDirectory := strings.HasSuffix(destinationName, "/") || path.Base(destinationName) == "."
 	sources := paths[:len(paths)-1]
 	return atomicEdit(c, func() error {
-		entry, err := c.FS.Stat(ctx, destination)
+		entry, err := c.FS.Stat(ctx, destinationName)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+		if err != nil {
+			if parent, _ := path.Split(strings.TrimRight(destinationName, "/")); parent != "" {
+				if _, err := c.FS.Stat(ctx, parent); err != nil {
+					return err
+				}
+			}
+		}
 		isDir := err == nil && entry.Mode.IsDir()
-		if !isDir && (len(sources) > 1 || strings.HasSuffix(paths[len(paths)-1], "/")) {
+		if !isDir && len(sources) > 1 {
 			return fmt.Errorf("destination %q must be a directory", destination)
 		}
 		for _, name := range sources {
+			leaf := path.Base(name)
+			if (leaf == ".." && (isDir || move)) || (leaf == "." && move) {
+				return fmt.Errorf("cannot transfer %q", name)
+			}
+			entry, err := c.FS.Stat(ctx, name)
+			if err != nil {
+				return err
+			}
+			if !isDir && requireDirectory && !entry.Mode.IsDir() {
+				return fmt.Errorf("destination %q must be a directory", destinationName)
+			}
 			source := c.FS.Abs(name)
 			target := destination
-			if isDir {
+			if isDir && leaf != "." {
 				target = path.Join(destination, path.Base(source))
 			}
 			if source == target {
@@ -152,7 +192,7 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 			if strings.HasPrefix(target+"/", strings.TrimSuffix(source, "/")+"/") {
 				return fmt.Errorf("cannot copy %q into %q", source, target)
 			}
-			if err := copyEntry(ctx, c, source, target, move || options['r'] || options['R'], move); err != nil {
+			if err := copyEntry(ctx, c, source, target, entry, move || options['r'] || options['R'], move); err != nil {
 				return err
 			}
 			if move {
@@ -165,18 +205,23 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 	})
 }
 
-func copyEntry(ctx context.Context, c *Call, source, target string, recursive, move bool) error {
-	entry, err := c.FS.Stat(ctx, source)
-	if err != nil {
-		return err
-	}
+func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.Entry, recursive, move bool) error {
 	existing, err := c.FS.Stat(ctx, target)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	targetExists := err == nil
 	if targetExists && existing.Mode.Type() != entry.Mode.Type() {
-		return fmt.Errorf("cannot replace %q with a different file type", target)
+		switch {
+		case move && entry.Mode.IsRegular() && existing.Mode.Type() == fs.ModeSymlink:
+			if err := c.FS.Remove(ctx, target, false); err != nil {
+				return err
+			}
+		case recursive && entry.Mode.Type() == fs.ModeSymlink && existing.Mode.IsRegular():
+			// WriteLink replaces the target directory entry.
+		default:
+			return fmt.Errorf("cannot replace %q with a different file type", target)
+		}
 	}
 	switch {
 	case entry.Mode.IsRegular():
@@ -184,7 +229,16 @@ func copyEntry(ctx context.Context, c *Call, source, target string, recursive, m
 		if err != nil {
 			return err
 		}
+		if targetExists && !move {
+			return c.FS.WriteFile(ctx, target, data)
+		}
 		return c.FS.WriteFileMode(ctx, target, data, entry.Mode)
+	case entry.Mode.Type() == fs.ModeSymlink && recursive:
+		data, err := c.FS.ReadBlob(ctx, source)
+		if err != nil {
+			return err
+		}
+		return c.FS.WriteLink(ctx, target, data, entry.Mode)
 	case entry.Mode.IsDir() && recursive:
 		if targetExists && move {
 			children, err := c.FS.ReadDir(ctx, target)
@@ -205,7 +259,7 @@ func copyEntry(ctx context.Context, c *Call, source, target string, recursive, m
 			return err
 		}
 		for _, child := range children {
-			if err := copyEntry(ctx, c, path.Join(source, child.Name), path.Join(target, child.Name), true, move); err != nil {
+			if err := copyEntry(ctx, c, path.Join(source, child.Name), path.Join(target, child.Name), child, true, move); err != nil {
 				return err
 			}
 		}

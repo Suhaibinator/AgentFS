@@ -244,6 +244,29 @@ func TestExecutableEditAndSymlinkTraversal(t *testing.T) {
 	if err := w.WriteFile(ctx, "alias/secret", []byte("overwritten")); err == nil {
 		t.Fatal("write traversed symbolic link")
 	}
+	mode := fs.ModeSymlink | 0o777
+	if err := w.WriteLink(ctx, mountPath, []byte("private"), mode); err == nil {
+		t.Fatal("link shadowed mount")
+	}
+	if err := w.WriteLink(ctx, "alias/another", []byte("private"), mode); err == nil {
+		t.Fatal("link creation traversed symbolic link")
+	}
+	if err := w.WriteLink(ctx, "run", []byte("private"), mode); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = w.Stat(ctx, "run")
+	if err != nil || entry.Mode != mode {
+		t.Fatalf("replacement link mode = %v, error = %v", entry.Mode, err)
+	}
+	if target, err := w.ReadBlob(ctx, "run"); err != nil || string(target) != "private" {
+		t.Fatalf("replacement link blob = %q, error = %v", target, err)
+	}
+	if err := w.WriteFile(ctx, "run", []byte("overwritten")); err == nil {
+		t.Fatal("regular write replaced symbolic link")
+	}
+	if err := w.State.Validate(); err != nil {
+		t.Fatal(err)
+	}
 	checkFile(t, w, "private/secret", "private")
 }
 

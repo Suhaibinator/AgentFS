@@ -12,21 +12,26 @@ import (
 )
 
 type sedAddress struct {
-	line    int
-	last    bool
-	pattern *regexp.Regexp
+	line       int
+	last       bool
+	pattern    *regexp.Regexp
+	expression bool
 }
 
-func (address sedAddress) matches(line []byte, number int, last bool) bool {
+func (address sedAddress) matches(line []byte, number int, last bool, previous **regexp.Regexp) (bool, error) {
 	switch {
 	case address.line > 0:
-		return address.line == number
+		return address.line == number, nil
 	case address.last:
-		return last
-	case address.pattern != nil:
-		return address.pattern.Match(line)
+		return last, nil
+	case address.expression:
+		pattern, err := resolveSedRegexp(address.pattern, previous)
+		if err != nil {
+			return false, err
+		}
+		return pattern.Match(line), nil
 	default:
-		return true
+		return true, nil
 	}
 }
 
@@ -36,6 +41,7 @@ type sedOperation struct {
 	command     byte
 	pattern     *regexp.Regexp
 	replacement string
+	maxGroup    int
 	global      bool
 	print       bool
 }
@@ -162,7 +168,7 @@ func parseSed(script string, extended bool) ([]sedOperation, error) {
 				return nil, errors.New("invalid sed substitution delimiter")
 			}
 			delimiter := script[0]
-			pattern, rest, err := sedField(script[1:], delimiter)
+			pattern, rest, err := sedField(script[1:], delimiter, false)
 			if err != nil {
 				return nil, err
 			}
@@ -170,11 +176,25 @@ func parseSed(script string, extended bool) ([]sedOperation, error) {
 			if err != nil {
 				return nil, err
 			}
-			operation.replacement, script, err = sedField(rest, delimiter)
+			operation.replacement, script, err = sedField(rest, delimiter, true)
 			if err != nil {
 				return nil, err
 			}
+			for i := 0; i+1 < len(operation.replacement); i++ {
+				if operation.replacement[i] == '\\' {
+					i++
+					if char := operation.replacement[i]; char >= '1' && char <= '9' {
+						operation.maxGroup = max(operation.maxGroup, int(char-'0'))
+					}
+				}
+			}
+			if operation.pattern != nil && operation.maxGroup > operation.pattern.NumSubexp() {
+				return nil, fmt.Errorf("sed: replacement refers to undefined group %d", operation.maxGroup)
+			}
 			for script != "" && (script[0] == 'g' || script[0] == 'p') {
+				if script[0] == 'g' && operation.global {
+					return nil, errors.New("repeated sed substitution flag 'g'")
+				}
 				operation.global = operation.global || script[0] == 'g'
 				operation.print = operation.print || script[0] == 'p'
 				script = script[1:]
@@ -209,7 +229,7 @@ func parseSedAddress(script string, extended bool) (sedAddress, string, error) {
 	case script[0] == '$':
 		address.last, script = true, script[1:]
 	case script[0] == '/':
-		pattern, rest, err := sedField(script[1:], '/')
+		pattern, rest, err := sedField(script[1:], '/', false)
 		if err != nil {
 			return address, "", err
 		}
@@ -217,12 +237,13 @@ func parseSedAddress(script string, extended bool) (sedAddress, string, error) {
 		if err != nil {
 			return address, "", err
 		}
+		address.expression = true
 		script = rest
 	}
 	return address, script, nil
 }
 
-func sedField(value string, delimiter byte) (string, string, error) {
+func sedField(value string, delimiter byte, replacement bool) (string, string, error) {
 	var field strings.Builder
 	for i := 0; i < len(value); i++ {
 		switch value[i] {
@@ -231,7 +252,7 @@ func sedField(value string, delimiter byte) (string, string, error) {
 		case '\\':
 			if i+1 < len(value) {
 				i++
-				if value[i] != delimiter {
+				if replacement || value[i] != delimiter {
 					field.WriteByte('\\')
 				}
 			}
@@ -242,6 +263,9 @@ func sedField(value string, delimiter byte) (string, string, error) {
 }
 
 func sedRegexp(value string, extended bool) (*regexp.Regexp, error) {
+	if value == "" {
+		return nil, nil
+	}
 	if !extended {
 		value = basicRegexp(value)
 	}
@@ -252,33 +276,105 @@ func sedRegexp(value string, extended bool) (*regexp.Regexp, error) {
 	return pattern, err
 }
 
+func resolveSedRegexp(pattern *regexp.Regexp, previous **regexp.Regexp) (*regexp.Regexp, error) {
+	if pattern != nil {
+		*previous = pattern
+	}
+	if *previous == nil {
+		return nil, errors.New("sed: no previous regular expression")
+	}
+	return *previous, nil
+}
+
 // basicRegexp translates common POSIX basic operators into Go regexp syntax.
 func basicRegexp(value string) string {
 	var expression strings.Builder
-	inClass := false
+	branchStart, atom := true, false
 	for i := 0; i < len(value); i++ {
 		char := value[i]
-		if char == '\\' && i+1 < len(value) {
+		switch {
+		case char == '[':
+			end := basicClassEnd(value, i)
+			expression.WriteString(value[i:end])
+			i = end - 1
+			atom = true
+		case char == '\\' && i+1 < len(value):
 			i++
 			char = value[i]
-			if inClass || !strings.ContainsRune("()+?{}|", rune(char)) {
+			switch char {
+			case '(', '|':
+				expression.WriteByte(char)
+				branchStart, atom = true, false
+				continue
+			case '+', '?':
+				if !atom {
+					expression.WriteByte('\\')
+				}
+			case ')', '{', '}':
+			default:
 				expression.WriteByte('\\')
 			}
-		} else if char == '[' {
-			inClass = true
-		} else if char == ']' {
-			inClass = false
-		} else if !inClass && strings.ContainsRune("()+?{}|", rune(char)) {
-			expression.WriteByte('\\')
+			expression.WriteByte(char)
+			atom = true
+		default:
+			switch char {
+			case '^':
+				if !branchStart {
+					expression.WriteByte('\\')
+					atom = true
+				}
+			case '$':
+				rest := value[i+1:]
+				if rest != "" && !strings.HasPrefix(rest, `\)`) && !strings.HasPrefix(rest, `\|`) {
+					expression.WriteByte('\\')
+					atom = true
+				}
+			case '*':
+				if !atom {
+					expression.WriteByte('\\')
+				}
+				atom = true
+			default:
+				if strings.ContainsRune("()+?{}|", rune(char)) {
+					expression.WriteByte('\\')
+				}
+				atom = true
+			}
+			expression.WriteByte(char)
 		}
-		expression.WriteByte(char)
+		branchStart = false
 	}
 	return expression.String()
+}
+
+func basicClassEnd(value string, start int) int {
+	i := start + 1
+	if i < len(value) && value[i] == '^' {
+		i++
+	}
+	if i < len(value) && value[i] == ']' {
+		i++
+	}
+	for i < len(value) {
+		switch {
+		case value[i] == ']':
+			return i + 1
+		case value[i] == '\\' && i+1 < len(value):
+			i++
+		case strings.HasPrefix(value[i:], "[:"):
+			if end := strings.Index(value[i+2:], ":]"); end >= 0 {
+				i += end + 3
+			}
+		}
+		i++
+	}
+	return i
 }
 
 func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperation, quiet bool) error {
 	ranges := make([]bool, len(operations))
 	lineNumber := 0
+	var previous *regexp.Regexp
 	process := func(raw string, last bool) error {
 		lineNumber++
 		line := []byte(strings.TrimSuffix(raw, "\n"))
@@ -291,8 +387,14 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 		}
 		for j, operation := range operations {
 			inRange := ranges[j]
-			if !inRange && !operation.address.matches(line, lineNumber, last) {
-				continue
+			if !inRange {
+				matched, err := operation.address.matches(line, lineNumber, last, &previous)
+				if err != nil {
+					return err
+				}
+				if !matched {
+					continue
+				}
 			}
 			if operation.end != nil {
 				end := *operation.end
@@ -302,7 +404,14 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 				case end.last:
 					ranges[j] = !last
 				default:
-					ranges[j] = !inRange || !end.pattern.Match(line)
+					ranges[j] = true
+					if inRange {
+						matched, err := end.matches(line, lineNumber, last, &previous)
+						if err != nil {
+							return err
+						}
+						ranges[j] = !matched
+					}
 				}
 			}
 			switch operation.command {
@@ -313,6 +422,14 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 					return err
 				}
 			case 's':
+				pattern, err := resolveSedRegexp(operation.pattern, &previous)
+				if err != nil {
+					return err
+				}
+				if operation.maxGroup > pattern.NumSubexp() {
+					return fmt.Errorf("sed: replacement refers to undefined group %d", operation.maxGroup)
+				}
+				operation.pattern = pattern
 				var changed bool
 				line, changed = operation.substitute(line)
 				if changed && operation.print {
@@ -330,7 +447,7 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 
 	// Keep one input line pending so $ works across empty files and boundaries.
 	var pending string
-	err := textInputs(ctx, c, paths, func(_ string, r io.Reader) error {
+	err := readTextInputs(ctx, c, paths, "sed", func(_ string, r io.Reader) error {
 		return textLines(ctx, r, func(line string) error {
 			if pending != "" {
 				if err := process(pending, false); err != nil {
@@ -341,10 +458,13 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 			return nil
 		})
 	})
-	if err != nil || pending == "" {
+	if (err != nil && err != Exit(1)) || pending == "" {
 		return err
 	}
-	return process(pending, true)
+	if processErr := process(pending, true); processErr != nil {
+		return processErr
+	}
+	return err
 }
 
 func (operation sedOperation) substitute(line []byte) ([]byte, bool) {
@@ -374,6 +494,14 @@ func (operation sedOperation) substitute(line []byte) ([]byte, bool) {
 						output.Write(line[match[group]:match[group+1]])
 					}
 				} else {
+					switch char {
+					case 'n':
+						char = '\n'
+					case 'r':
+						char = '\r'
+					case 't':
+						char = '\t'
+					}
 					output.WriteByte(char)
 				}
 			default:

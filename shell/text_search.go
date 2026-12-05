@@ -79,17 +79,30 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 				break
 			}
 			allowed := "niFvclqHhxw"
-			if !ripgrep {
+			if ripgrep {
+				allowed += "I"
+			} else {
 				allowed += "rRE"
 			}
 			if !strings.ContainsRune(allowed, rune(flag)) {
 				return options, fmt.Errorf("unsupported option %s", arg)
 			}
-			if flag == 'H' {
-				delete(options.flags, 'h')
+			if flag == 'I' {
+				flag = 'h'
 			}
-			if flag == 'h' {
+			switch flag {
+			case 'H':
+				delete(options.flags, 'h')
+			case 'h':
 				delete(options.flags, 'H')
+			case 'c':
+				if ripgrep {
+					delete(options.flags, 'l')
+				}
+			case 'l':
+				if ripgrep {
+					delete(options.flags, 'c')
+				}
 			}
 			options.flags[flag] = true
 		}
@@ -217,7 +230,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if err == stopTextSearch && !flags['q'] {
 			return output(name + "\n")
 		}
-		if err == nil && flags['c'] && (count != 0 || !ripgrep) {
+		if err == nil && flags['c'] && !flags['q'] && !flags['l'] && (count != 0 || !ripgrep) {
 			return output(header + strconv.Itoa(count) + "\n")
 		}
 		return err

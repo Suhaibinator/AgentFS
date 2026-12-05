@@ -196,7 +196,9 @@ func gitChange(old, new gitFile) byte {
 		return 'D'
 	case !old.found && new.found:
 		return 'A'
-	case old.found && (old.mode.Type() != new.mode.Type() || old.mode.Perm()&0111 != new.mode.Perm()&0111 || !bytes.Equal(old.data, new.data)):
+	case old.found && old.mode.Type() != new.mode.Type():
+		return 'T'
+	case old.found && (gitMode(old.mode) != gitMode(new.mode) || !bytes.Equal(old.data, new.data)):
 		return 'M'
 	default:
 		return ' '
@@ -232,6 +234,7 @@ func (r gitRepo) status(ctx context.Context, short bool) error {
 		}
 	}
 	dirty := false
+	var untracked []string
 	for _, p := range gitPaths(paths) {
 		base, index, work, err := r.files(ctx, p)
 		if err != nil {
@@ -241,11 +244,23 @@ func (r gitRepo) status(ctx context.Context, short bool) error {
 		if x == ' ' && y == ' ' {
 			continue
 		}
-		if x == ' ' && y == 'A' {
-			x, y = '?', '?'
+		relative := r.relative(p)
+		name := gitQuotePath(relative)
+		if name == relative && strings.ContainsRune(name, ' ') {
+			name = `"` + name + `"`
 		}
+		if y == 'A' {
+			untracked = append(untracked, name)
+			y = ' '
+		}
+		if x != ' ' || y != ' ' {
+			dirty = true
+			fmt.Fprintf(r.call.Stdout, "%c%c %s\n", x, y, name)
+		}
+	}
+	for _, name := range untracked {
 		dirty = true
-		fmt.Fprintf(r.call.Stdout, "%c%c %s\n", x, y, r.relative(p))
+		fmt.Fprintf(r.call.Stdout, "?? %s\n", name)
 	}
 	if !short && !dirty {
 		fmt.Fprintln(r.call.Stdout, "nothing to commit, working tree clean")
@@ -258,14 +273,15 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 		return fmt.Errorf("usage: git add [-A | path ...]")
 	}
 	scopes := make([]string, 0, len(args))
-	literal := false
+	directoryOnly := make(map[string]bool)
+	literal, all := false, false
 	for _, arg := range args {
 		if !literal && arg == "--" {
 			literal = true
 			continue
 		}
 		if !literal && (arg == "-A" || arg == "--all") {
-			scopes = append(scopes, r.root)
+			all = true
 			continue
 		}
 		if arg == "" {
@@ -278,16 +294,28 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 		if !r.owns(p) {
 			return fmt.Errorf("path outside Git mount: %s", arg)
 		}
+		needsDirectory := strings.HasSuffix(arg, "/") || strings.HasSuffix(arg, "/.")
+		if previous, ok := directoryOnly[p]; ok {
+			directoryOnly[p] = previous || needsDirectory
+			continue
+		}
+		directoryOnly[p] = needsDirectory
 		scopes = append(scopes, p)
 	}
 	if len(scopes) == 0 {
-		return fmt.Errorf("git add requires a path")
+		if !all {
+			return fmt.Errorf("git add requires a path")
+		}
+		scopes = append(scopes, r.root)
 	}
 	paths := r.candidates(scopes...)
 	state := r.call.FS.State
 	for _, scope := range scopes {
-		_, err := r.call.FS.Stat(ctx, scope)
+		entry, err := r.call.FS.Stat(ctx, scope)
 		if err == nil {
+			if directoryOnly[scope] && !entry.Mode.IsDir() {
+				return fmt.Errorf("pathspec did not match: %s/", scope)
+			}
 			// A selected child can replace an ancestor file only if the child
 			// exists in the working tree. A missing child stages removal alone.
 			for p := path.Dir(scope); p != r.root && r.owns(p); p = path.Dir(p) {
@@ -301,8 +329,22 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 			return err
 		}
 		matched := false
-		for p := range paths {
-			if gitWithin(p, scope) {
+		for _, p := range gitPaths(paths) {
+			if !gitWithin(p, scope) || (p == scope && directoryOnly[scope]) {
+				continue
+			}
+			if node, ok := state.Index[p]; ok {
+				if node.Kind == vfs.File {
+					matched = true
+					break
+				}
+				continue
+			}
+			base, err := r.call.FS.BaseStat(ctx, p)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			if err == nil && !base.Mode.IsDir() {
 				matched = true
 				break
 			}
@@ -497,8 +539,18 @@ func (r gitRepo) checkout(ctx context.Context, branch string) error {
 }
 
 func gitSubject(message string) string {
-	subject, _, _ := strings.Cut(message, "\n")
-	return subject
+	var subject []string
+	for _, line := range strings.Split(message, "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		if line == "" {
+			if len(subject) == 0 {
+				continue
+			}
+			break
+		}
+		subject = append(subject, line)
+	}
+	return strings.Join(subject, " ")
 }
 
 func (r gitRepo) printCommit(id, message string, oneLine bool) {

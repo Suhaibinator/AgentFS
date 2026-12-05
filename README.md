@@ -129,6 +129,14 @@ git commit -m 'Update docs'
 
 Run `git push` in a subsequent call when the host grants publication. Unstaged changes remain in the workspace.
 
+### Unix compatibility tests
+
+Run `go test -race -count=1 ./...` with Git, ripgrep, and tree available on `PATH`. The conformance suite runs reviewed commands in temporary directories using the native noninteractive shell. It compares command output, success or failure, diagnostics presence, the final working directory, file contents, types, permissions, and link targets. The same native observation checks a scratch workspace and a repository mount reopened from serialized state. Git tests use disposable local repositories and file-only pushes.
+
+The suite includes all one-, two-, and three-operation sequences over seven file and directory edits, plus seeded search, pipeline, staging, and diff cases. CI runs the suite on Linux and macOS. Individual cases identify platform-specific reference spellings and presentation comparisons, such as padding in `wc`, tree summary lines, and native Git object IDs.
+
+Multi-operand edits roll back on failure. Recursive copy and move preserve symlinks as entries, including dangling links. Reads and writes through a symlink are refused. Long listings expose virtual modes and names. Ownership and timestamps, arbitrary executable files, and the full GNU or BSD option sets are outside the virtual workspace model.
+
 ## Register the tool and bind session storage
 
 Register `agentfs.ToolName` with `agentfs.ToolDescription`, `agentfs.InputSchema`, and `agentfs.OutputSchema`. Mark the tool as side-effecting and use the host's approval policy for mutations. Set the host's tool result limit to accommodate `MaxOutputBytes` plus any envelope it counts. The handler calls `service.ExecJSON(ctx, scope, requestKey, args)` once per invocation and returns the JSON body and tool error flag. The JSON tool accepts exactly one of `command` and `output_id`. Invalid arguments and unavailable output produce an error object. A nonzero command exit sets the tool error flag and includes the full result metadata and paged output. Operational failures return a Go error. Direct Go callers can use `service.Exec` with an `agentfs.Request`.

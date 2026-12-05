@@ -26,7 +26,7 @@ func (f *FS) SearchPreparation() func(context.Context, string) error {
 	type key struct{ provider, repo, commit string }
 	prepared := make(map[key]bool)
 	return func(ctx context.Context, dir string) error {
-		abs, err := f.checkedPath(ctx, dir)
+		abs, err := f.checkedPath(ctx, dir, true)
 		if err != nil {
 			return err
 		}
