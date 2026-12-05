@@ -119,7 +119,7 @@ func (i *Installation) appViewer(ctx context.Context) (scm.Actor, error) {
 	}
 	headers := http.Header{}
 	headers.Set("Accept", "application/vnd.github+json")
-	headers.Set("X-GitHub-Api-Version", "2022-11-28")
+	headers.Set("X-GitHub-Api-Version", scm.APIVersion)
 	headers.Set("Authorization", "Bearer "+jwt)
 	client, err := rest.New(i.tokens.apiBase, &i.tokens.client, headers)
 	if err != nil {
@@ -244,7 +244,7 @@ func (t *installationTokens) accessToken(ctx context.Context) (string, error) {
 	}
 	headers := http.Header{}
 	headers.Set("Accept", "application/vnd.github+json")
-	headers.Set("X-GitHub-Api-Version", "2022-11-28")
+	headers.Set("X-GitHub-Api-Version", scm.APIVersion)
 	headers.Set("Authorization", "Bearer "+jwt)
 	exchange, err := rest.New(t.apiBase, &t.client, headers)
 	if err != nil {

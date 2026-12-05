@@ -427,7 +427,11 @@ func (g *gqlPullRequest) pullRequest() scm.PullRequest {
 	appendComments(&pr, g.Comments)
 	pr.Reviews = appendReviews(nil, g.Reviews)
 	pr.LatestReviews = appendReviews(nil, g.LatestReviews)
-	contexts, _ := g.StatusCheckRollup.contexts()
+	contexts, hasCommit := g.StatusCheckRollup.contexts()
+	if hasCommit {
+		// A head commit without checks exports as [] rather than null.
+		pr.StatusCheckRollup = make([]scm.Check, 0, len(contexts.Nodes))
+	}
 	for _, c := range contexts.Nodes {
 		pr.StatusCheckRollup = append(pr.StatusCheckRollup, c.check())
 	}

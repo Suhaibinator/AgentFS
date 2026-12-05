@@ -137,8 +137,9 @@ func init() {
 		Short: "Check out a pull request in the current mount",
 		Long: "Check out a pull request's head branch in the mount of the current directory,\n" +
 			"as `git checkout BRANCH` does: the index must be empty, no local commits may be\n" +
-			"unpushed and the working tree must be clean. Pull requests from forks cannot be\n" +
-			"checked out in AgentFS.",
+			"unpushed and the working tree must be clean. When the mount is already on that\n" +
+			"branch, a clean mount moves to the branch's current tip, as `git merge --ff-only`\n" +
+			"does. Pull requests from forks cannot be checked out in AgentFS.",
 		Example: "$ gh pr checkout 32\n" +
 			"$ gh pr checkout https://github.com/OWNER/REPO/pull/32\n" +
 			"$ gh pr checkout feature",
@@ -336,13 +337,6 @@ func presentFold(want, have []string) []string {
 	return out
 }
 
-// createdInRetryWindow reports whether t falls in the window in which an
-// earlier attempt of this invocation could have written.
-func createdInRetryWindow(ctx context.Context, inv *Invocation, t time.Time) bool {
-	since, ok := inv.RetryWindow(ctx)
-	return ok && !t.Before(since)
-}
-
 // switchMountQuietly switches the current mount to branch with git
 // checkout's preconditions, discarding its output.
 func switchMountQuietly(ctx context.Context, inv *Invocation, branch string) error {
@@ -428,6 +422,15 @@ func prCreate(ctx context.Context, inv *Invocation, o *prCreateOptions) error {
 	if err != nil {
 		return err
 	}
+	if o.head == "" {
+		// gh warns about work the pull request will not contain when it
+		// uses the current branch.
+		if _, _, inMount := cwdMount(inv, repo); inMount {
+			if n, err := shell.UncommittedChangeCount(ctx, inv.Call); err == nil && n > 0 {
+				fmt.Fprintf(inv.Stderr, "Warning: %s\n", Pluralize(n, "uncommitted change"))
+			}
+		}
+	}
 	headBranch, qualified, err := createHead(inv, repo, o.head)
 	if err != nil {
 		return err
@@ -483,6 +486,17 @@ func prCreate(ctx context.Context, inv *Invocation, o *prCreateOptions) error {
 		return renderCreateDryRun(inv.Stdout, in)
 	}
 
+	prior, err := priorCreate(ctx, inv, w, repo, headBranch, qualified, base, in)
+	if err != nil {
+		return err
+	}
+	if prior != nil {
+		if prior.State == "OPEN" {
+			return finishOwnCreate(ctx, inv, w, repo, prior, in)
+		}
+		_, err := fmt.Fprintln(inv.Stdout, prior.URL)
+		return err
+	}
 	existing, err := openPullForHead(ctx, w, repo, headBranch, qualified, base)
 	if err != nil {
 		return fmt.Errorf("error checking for existing pull request: %w", err)
@@ -643,25 +657,60 @@ func renderCreateDryRun(w io.Writer, in scm.PullRequestCreate) error {
 // openPullForHead finds the open pull request for head into base, as gh's
 // finder does before creating.
 func openPullForHead(ctx context.Context, w scm.PullRequestWriter, repo *Repo, branch, qualified, base string) (*scm.PullRequestTarget, error) {
-	list, err := w.PullRequestTargetsForHead(ctx, repo.FullName(), branch, []string{"OPEN"})
+	pulls, err := pullsForHead(ctx, w, repo, branch, qualified, base, []string{"OPEN"})
+	if err != nil || len(pulls) == 0 {
+		return nil, err
+	}
+	return pulls[0], nil
+}
+
+// pullsForHead lists the pull requests in states from head into base.
+func pullsForHead(ctx context.Context, w scm.PullRequestWriter, repo *Repo, branch, qualified, base string, states []string) ([]*scm.PullRequestTarget, error) {
+	list, err := w.PullRequestTargetsForHead(ctx, repo.FullName(), branch, states)
 	if err != nil {
 		return nil, err
 	}
 	sameRepo := !strings.Contains(qualified, ":") || strings.EqualFold(strings.SplitN(qualified, ":", 2)[0], repo.Owner)
+	var out []*scm.PullRequestTarget
 	for i := range list.PullRequests {
 		pr := &list.PullRequests[i]
-		if pr.State == "OPEN" && pr.BaseRefName == base && pr.HeadRefName == branch && pr.IsCrossRepository != sameRepo {
-			return pr, nil
+		if slices.Contains(states, pr.State) && pr.BaseRefName == base && pr.HeadRefName == branch && pr.IsCrossRepository != sameRepo {
+			out = append(out, pr)
 		}
 	}
-	return nil, nil
+	return out, nil
+}
+
+// priorCreate finds the pull request an earlier attempt of this invocation
+// created, in any state: a later command of the same script, such as gh pr
+// merge or gh pr close, may already have merged or closed it, and GitHub
+// would then accept a second pull request for the same head.
+func priorCreate(ctx context.Context, inv *Invocation, w scm.PullRequestWriter, repo *Repo, branch, qualified, base string, in scm.PullRequestCreate) (*scm.PullRequestTarget, error) {
+	if _, retry := inv.RetryWindow(ctx); !retry {
+		return nil, nil
+	}
+	pulls, err := pullsForHead(ctx, w, repo, branch, qualified, base, []string{"OPEN", "CLOSED", "MERGED"})
+	if err != nil {
+		return nil, fmt.Errorf("error checking for existing pull request: %w", err)
+	}
+	var prior *scm.PullRequestTarget
+	for _, pr := range pulls {
+		mine, err := ownCreate(ctx, inv, repo, pr, in)
+		if err != nil {
+			return nil, err
+		}
+		if mine && (prior == nil || pr.CreatedAt.Before(prior.CreatedAt)) {
+			prior = pr
+		}
+	}
+	return prior, nil
 }
 
 // ownCreate reports whether existing is the pull request an earlier attempt
 // of this invocation created: opened by the viewer inside the retry window
 // with the same title and body.
 func ownCreate(ctx context.Context, inv *Invocation, repo *Repo, existing *scm.PullRequestTarget, in scm.PullRequestCreate) (bool, error) {
-	if !createdInRetryWindow(ctx, inv, existing.CreatedAt) || !SameText(existing.Title, in.Title) || !SameText(existing.Body, in.Body) {
+	if !inv.InRetryWindow(ctx, existing.CreatedAt) || !SameText(existing.Title, in.Title) || !SameText(existing.Body, in.Body) {
 		return false, nil
 	}
 	me, err := viewerLogin(ctx, repo)
@@ -1085,7 +1134,7 @@ func prMerge(ctx context.Context, inv *Invocation, o *prMergeOptions, args []str
 	// A retry whose earlier attempt merged continues as that attempt would
 	// have: no "already merged" warning, and the branch is still deleted.
 	ownMerge := false
-	if merged && pr.MergedAt != nil && createdInRetryWindow(ctx, inv, *pr.MergedAt) {
+	if merged && pr.MergedAt != nil && inv.InRetryWindow(ctx, *pr.MergedAt) {
 		me, err := viewerLogin(ctx, repo)
 		if err != nil {
 			return err
@@ -1178,21 +1227,33 @@ func setupPRClose(f *FlagSet) Runner {
 			return err
 		}
 		name := repo.FullName()
+		// A retry whose earlier attempt closed the pull request continues as
+		// that attempt would have, deleting the branch if asked.
+		ownClose := false
+		if pr.State == "CLOSED" && pr.ClosedAt != nil && inv.InRetryWindow(ctx, *pr.ClosedAt) {
+			me, err := viewerLogin(ctx, repo)
+			if err != nil {
+				return err
+			}
+			ownClose = strings.EqualFold(pr.ClosedBy, me)
+		}
 		switch {
 		case pr.State == "MERGED":
 			fmt.Fprintf(inv.Stderr, "X Pull request %s#%d (%s) can't be closed because it was already merged\n", name, pr.Number, pr.Title)
 			return ErrSilent
-		case pr.State != "OPEN":
+		case pr.State != "OPEN" && !ownClose:
 			_, err := fmt.Fprintf(inv.Stderr, "! Pull request %s#%d (%s) is already closed\n", name, pr.Number, pr.Title)
 			return err
 		}
-		if comment != "" {
-			if _, err := CreateCommentOnce(ctx, inv, repo, pr.Number, comment); err != nil {
-				return err
+		if !ownClose {
+			if comment != "" {
+				if _, err := CreateCommentOnce(ctx, inv, repo, pr.Number, comment); err != nil {
+					return err
+				}
 			}
-		}
-		if err := w.SetPullRequestState(ctx, name, pr.Ref(), "CLOSED"); err != nil {
-			return fmt.Errorf("API call failed: %w", err)
+			if err := w.SetPullRequestState(ctx, name, pr.Ref(), "CLOSED"); err != nil {
+				return fmt.Errorf("API call failed: %w", err)
+			}
 		}
 		fmt.Fprintf(inv.Stderr, "✓ Closed pull request %s#%d (%s)\n", name, pr.Number, pr.Title)
 		if !deleteBranch {
@@ -1298,6 +1359,12 @@ func setupPRCheckout(f *FlagSet) Runner {
 		}
 		if _, _, ok := cwdMount(inv, repo); !ok {
 			return fmt.Errorf("gh pr checkout switches the current directory's mount, which is not %s; cd into its mount first", repo.FullName())
+		}
+		_, mount, _ := cwdMount(inv, repo)
+		if mount.Branch == pr.HeadRefName {
+			// gh fast-forwards an existing local branch to the pull
+			// request's head (git merge --ff-only), printing git's output.
+			return shell.FastForwardBranch(ctx, inv.Call)
 		}
 		// git reports checkout progress on standard error.
 		call := *inv.Call

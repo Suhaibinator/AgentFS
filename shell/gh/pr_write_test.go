@@ -677,7 +677,8 @@ func TestPRCheckout(t *testing.T) {
 	if m := e.state.Mounts["/repo"]; m.Branch != "feature" || m.Commit != strings.Repeat("b", 40) {
 		t.Errorf("mount %+v", m)
 	}
-	e.expectSwitching("gh pr co https://github.com/octo/hello/pull/1", "", "Already on \"feature\"\n", 0)
+	// Already on the branch: gh fast-forwards it (git merge --ff-only).
+	e.expectSwitching("gh pr co https://github.com/octo/hello/pull/1", "Already up to date.\n", "", 0)
 	e.setBranch("/repo", "main")
 	e.expectSwitching("gh pr checkout feature", "", "Switched to branch \"feature\"\n", 0)
 	e.setBranch("/repo", "main")

@@ -347,7 +347,7 @@ func TestExportJSONJQAndTemplate(t *testing.T) {
 	e.expect("gh __test-export -L 1 -l a,b --label c -s all", "2\tFix <html> & stuff\ta,b,c\tall\t2026-01-02T03:04:05Z\n", "", 0)
 	e.expect("gh __test-export --json number,title", `[{"number":2,"title":"Fix <html> & stuff"},{"number":1,"title":"First"}]`+"\n", "", 0)
 	e.expect("gh __test-export --json author --json labels", `[{"author":{"id":"U_1","login":"octo"},"labels":[{"id":"","name":"bug","description":"","color":""}]},{"author":{"login":"hubot","is_bot":true},"labels":null}]`+"\n", "", 0)
-	e.expect("gh __test-export --json secret", "", "~Unknown JSON field: \"secret\"\nAvailable fields:\n  author\n  createdAt\n  labels\n  number\n  title\n\nUsage:  gh __test-export [flags]\n\nFlags:\n", 1)
+	e.expect("gh __test-export --json secret", "", "Unknown JSON field: \"secret\"\nAvailable fields:\n  author\n  createdAt\n  labels\n  number\n  title\n", 1)
 	e.expect("gh __test-export --json", "", "~Specify one or more comma-separated fields for `--json`:\n  author\n  createdAt\n", 1)
 	e.expect("gh __test-export --jq .", "", "~cannot use `--jq` without specifying `--json`", 1)
 	e.expect("gh __test-export --template x", "", "~cannot use `--template` without specifying `--json`", 1)

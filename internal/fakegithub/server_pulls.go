@@ -66,6 +66,7 @@ type Pull struct {
 	CreatedAt                  time.Time
 	UpdatedAt                  time.Time
 	ClosedAt                   *time.Time
+	ClosedBy                   string // login of the last closer
 	MergedAt                   *time.Time
 	MergedBy                   string
 	MergeCommitSHA             string

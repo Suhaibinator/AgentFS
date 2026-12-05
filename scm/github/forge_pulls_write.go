@@ -30,7 +30,8 @@ const pullTargetFields = `id number title body state url isDraft createdAt
 	assignees(first: 100) { nodes { login } }
 	reviewRequests(first: 100) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Team { slug organization { login } } } } }
 	milestone { title }
-	mergedAt mergedBy { login }`
+	mergedAt mergedBy { login }
+	closedAt timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent { actor { login } } } }`
 
 const reviewFields = `id author { login } body state submittedAt commit { oid } url`
 
@@ -79,8 +80,14 @@ type gqlPull struct {
 	Milestone *struct {
 		Title string `json:"title"`
 	} `json:"milestone"`
-	MergedAt *time.Time `json:"mergedAt"`
-	MergedBy *gqlActor  `json:"mergedBy"`
+	MergedAt      *time.Time `json:"mergedAt"`
+	MergedBy      *gqlActor  `json:"mergedBy"`
+	ClosedAt      *time.Time `json:"closedAt"`
+	TimelineItems struct {
+		Nodes []struct {
+			Actor *gqlActor `json:"actor"`
+		} `json:"nodes"`
+	} `json:"timelineItems"`
 }
 
 func (g *gqlPull) target() *scm.PullRequestTarget {
@@ -119,6 +126,12 @@ func (g *gqlPull) target() *scm.PullRequestTarget {
 	}
 	if g.MergedBy != nil {
 		t.MergedBy = g.MergedBy.Login
+	}
+	if g.State == "CLOSED" {
+		t.ClosedAt = g.ClosedAt
+		if n := len(g.TimelineItems.Nodes); n > 0 && g.TimelineItems.Nodes[n-1].Actor != nil {
+			t.ClosedBy = g.TimelineItems.Nodes[n-1].Actor.Login
+		}
 	}
 	return t
 }

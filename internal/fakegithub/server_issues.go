@@ -307,6 +307,7 @@ func (s *Server) IssueGraphQL(repo *Repo, i *Issue, query string) map[string]any
 		"issueType":                      issueType, "parent": parent, "subIssues": s.issueLinksGraphQL(repo, i.SubIssues),
 		"subIssuesSummary": map[string]any{"total": len(i.SubIssues), "completed": completed, "percentCompleted": percent},
 		"blockedBy":        s.issueLinksGraphQL(repo, i.BlockedBy), "blocking": s.issueLinksGraphQL(repo, i.Blocking),
+		"searchRepository": map[string]any{"nameWithOwner": repo.FullName()},
 	}
 }
 

@@ -119,27 +119,6 @@ func repoViewTarget(ctx context.Context, inv *Invocation, args []string) (*Repo,
 	return inv.ResolveRepo(ctx, selector)
 }
 
-// sanitizeControl replaces C0 and C1 control characters other than tab,
-// newline, vertical tab and carriage return with caret notation, as gh does
-// for READMEs so they cannot drive a terminal.
-func sanitizeControl(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r < 0x20 && r != '\t' && r != '\n' && r != '\v' && r != '\r':
-			b.WriteString(caretNotation(byte(r)))
-		case r >= 0x80 && r <= 0x9f:
-			b.WriteString(caretNotation(byte(r - 0x80)))
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-func caretNotation(c byte) string {
-	if c == 0x1c {
-		return `^\\`
-	}
-	return "^" + string(rune('@'+c))
-}
+// sanitizeControl applies go-gh's asciisanitizer, as gh does for READMEs
+// so they cannot drive a terminal.
+func sanitizeControl(s string) string { return sanitizeText(s) }

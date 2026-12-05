@@ -96,6 +96,11 @@ func issueSelection(fields []string, pullRequest bool) string {
 
 // gqlIssue is the GraphQL wire shape of an issue or pull request.
 type gqlIssue struct {
+	// SearchRepository is selected by search queries so results outside the
+	// authorized repository can be dropped.
+	SearchRepository *struct {
+		NameWithOwner string `json:"nameWithOwner"`
+	} `json:"searchRepository"`
 	Typename    string     `json:"__typename"`
 	ID          string     `json:"id"`
 	Number      int        `json:"number"`
@@ -638,7 +643,7 @@ func (p *Provider) searchIssues(ctx context.Context, owner, name string, opts sc
 		}
 	}
 }
-` + fmt.Sprintf("fragment issue on Issue {%s}", issueSelection(fields, false))
+` + fmt.Sprintf("fragment issue on Issue {%s,searchRepository:repository{nameWithOwner}}", issueSelection(fields, false))
 	perPage := min(opts.Limit, 100)
 	variables := map[string]any{"owner": owner, "repo": name, "limit": perPage, "type": "ISSUE", "query": search}
 	out := &scm.IssueList{SearchCapped: opts.Limit > 1000}
@@ -667,6 +672,11 @@ func (p *Provider) searchIssues(ctx context.Context, owner, name string, opts sc
 			node := &response.Search.Nodes[i]
 			if node.Number == 0 {
 				continue // a pull request: the fragment selects nothing
+			}
+			// Whatever the query matched, return nothing outside the
+			// authorized repository.
+			if node.SearchRepository == nil || !strings.EqualFold(node.SearchRepository.NameWithOwner, owner+"/"+name) {
+				continue
 			}
 			out.Issues = append(out.Issues, node.issue())
 			if len(out.Issues) == opts.Limit {
@@ -738,14 +748,16 @@ func IssueSearchQuery(repo string, opts scm.IssueListOptions) (string, error) {
 
 // searchQuote quotes a qualifier value unless it is a plain word, so a
 // value such as a label cannot add search syntax (parentheses, OR, more
-// qualifiers). Search has no escape for a double quote, so values with one
-// (or with control characters) are refused.
+// qualifiers). Search has no reliable escape for a double quote, so values
+// with one, with a backslash (which could escape the closing quote and let
+// the value swallow the next qualifier) or with control characters are
+// refused, as pull request search refuses them.
 func searchQuote(s string) (string, error) {
 	plain := s != ""
 	for _, r := range s {
 		switch {
-		case r == '"' || r < 0x20 || r == 0x7f:
-			return "", errors.New("search values may not contain double quotes or control characters")
+		case r == '"' || r == '\\' || r < 0x20 || r == 0x7f:
+			return "", errors.New("search values may not contain double quotes, backslashes or control characters")
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', strings.ContainsRune("-_./@[]", r):
 		default:
 			plain = false

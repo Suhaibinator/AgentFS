@@ -343,7 +343,7 @@ func TestGHCommandSurfaceThroughService(t *testing.T) {
 		{"gh run view 77 --log --job 702", 0, "lint\tgo vet\tok\n"},
 		{"gh api repos/octo/hello/actions/runs/77 --jq .conclusion", 0, "failure\n"},
 		{"gh api -X POST repos/octo/hello/issues", 1, "gh api only sends GET requests in AgentFS; method POST is not allowed\n"},
-		{"gh api graphql -f query=x", 1, "~-f/--raw-field and -F/--field are not supported in AgentFS"},
+		{"gh api graphql -f query=x", 1, "~-f/--raw-field and -F/--field make a POST request unless -X GET is given"},
 		{"gh api user", 1, "gh api in AgentFS can only read repository paths such as repos/{owner}/{repo}/pulls; \"user\" is not one\n"},
 
 		{"gh auth token", 1, "gh auth token is not supported in AgentFS: credentials are never exposed to the session; run `gh help` for the supported commands\n"},

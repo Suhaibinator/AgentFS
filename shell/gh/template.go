@@ -4,8 +4,10 @@ package gh
 // Copyright (c) 2021 GitHub Inc., github.com/cli/go-gh v2.17.1) with these
 // differences for the sandbox: color and autocolor never emit escape codes,
 // hyperlink prints only its text, call is refused, printf rejects large
-// widths, output is bounded, and every range iteration and template call
-// counts against a step budget that also observes cancellation.
+// widths, output is bounded, every range iteration and template call
+// counts against a step budget that also observes cancellation, and the
+// strings and table rows that functions build count against a memory
+// budget before they are allocated.
 
 import (
 	"context"
@@ -13,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,11 +28,16 @@ const (
 	maxTemplateSource = 64 << 10
 	maxTemplateSteps  = 2_000_000
 	maxPrintfWidth    = 1024
+	maxTableCells     = 1 << 20
 	templateWidth     = 80 // gh's width when stdout is not a terminal
 	tickFunction      = "_afs_tick"
 )
 
-var errTemplateSteps = fmt.Errorf("template exceeded the limit of %d steps", maxTemplateSteps)
+var (
+	errTemplateSteps  = fmt.Errorf("template exceeded the limit of %d steps", maxTemplateSteps)
+	errTemplateMemory = errors.New("template exceeded its memory limit")
+	errTemplateTable  = fmt.Errorf("template table exceeded the limit of %d cells", maxTableCells)
+)
 
 type templateState struct {
 	ctx   context.Context
@@ -37,6 +45,31 @@ type templateState struct {
 	table alignedTable
 	out   *cappedWriter
 	now   time.Time
+	// allocated counts the bytes of every value template functions have
+	// built, which allocLimit bounds. No single value may exceed the output
+	// limit.
+	allocated  int64
+	allocLimit int64
+	// tableBytes and tableCells count what tablerow has buffered.
+	tableBytes int64
+	tableCells int64
+}
+
+// reserve admits a value of up to n bytes, before it is built.
+func (s *templateState) reserve(n int64) error {
+	if n > s.out.limit || s.allocated+n > s.allocLimit {
+		return fmt.Errorf("%w of %d bytes", errTemplateMemory, s.allocLimit)
+	}
+	return nil
+}
+
+// charge records a value of n bytes that a function built.
+func (s *templateState) charge(n int64) error {
+	s.allocated += n
+	if s.allocated > s.allocLimit {
+		return fmt.Errorf("%w of %d bytes", errTemplateMemory, s.allocLimit)
+	}
+	return nil
 }
 
 func (s *templateState) tick() (string, error) {
@@ -60,7 +93,7 @@ func executeTemplate(ctx context.Context, w io.Writer, source string, data any, 
 	if limit <= 0 {
 		limit = 16 << 20
 	}
-	state := &templateState{ctx: ctx, out: &cappedWriter{w: w, limit: limit}, now: inv.Now()}
+	state := &templateState{ctx: ctx, out: &cappedWriter{w: w, limit: limit}, now: inv.Now(), allocLimit: 4 * limit}
 	state.table.maxWidth = templateWidth
 	tmpl, err := template.New("").Funcs(templateFuncs(state)).Parse(source)
 	if err != nil {
@@ -76,19 +109,25 @@ func executeTemplate(ctx context.Context, w io.Writer, source string, data any, 
 		}
 	}
 	if err := tmpl.Execute(state.out, data); err != nil {
-		if errors.Is(err, errTemplateSteps) || errors.Is(err, errTemplateOutput) {
-			return unwrapTemplateLimit(err)
-		}
-		return err
+		return unwrapTemplateLimit(err, state)
 	}
 	return state.table.render(state.out)
 }
 
-func unwrapTemplateLimit(err error) error {
-	if errors.Is(err, errTemplateSteps) {
+// unwrapTemplateLimit reports a limit without text/template's position
+// prefix.
+func unwrapTemplateLimit(err error, s *templateState) error {
+	switch {
+	case errors.Is(err, errTemplateSteps):
 		return errTemplateSteps
+	case errors.Is(err, errTemplateTable):
+		return errTemplateTable
+	case errors.Is(err, errTemplateMemory):
+		return fmt.Errorf("%w of %d bytes", errTemplateMemory, s.allocLimit)
+	case errors.Is(err, errTemplateOutput):
+		return fmt.Errorf("%w of %d bytes", errTemplateOutput, s.out.limit)
 	}
-	return errTemplateOutput
+	return err
 }
 
 // instrument adds a step to the start of every range body.
@@ -213,15 +252,18 @@ func templateFuncs(s *templateState) template.FuncMap {
 				if err != nil {
 					return "", err
 				}
-				size += len(text) + len(sep)
-				if int64(size) > s.out.limit {
-					return "", errTemplateOutput
+				size += len(text) + len(sep) + 16
+				if err := s.reserve(int64(size)); err != nil {
+					return "", err
 				}
 				parts = append(parts, text)
 			}
-			return strings.Join(parts, sep), nil
+			return s.built(strings.Join(parts, sep))
 		},
 		"pluck": func(field string, input []any) ([]any, error) {
+			if err := s.charge(int64(len(input)) * 16); err != nil {
+				return nil, err
+			}
 			var results []any
 			for _, item := range input {
 				obj, ok := item.(map[string]any)
@@ -241,12 +283,16 @@ func templateFuncs(s *templateState) template.FuncMap {
 				}
 				row = append(row, text)
 			}
-			s.table.addRow(row)
+			if err := s.addTableRow(row); err != nil {
+				return "", err
+			}
 			return "", nil
 		},
 		"tablerender": func() (string, error) {
-			if err := s.table.render(s.out); err != nil {
-				return "", fmt.Errorf("failed to render table: %v", err)
+			err := s.table.render(s.out)
+			s.tableBytes, s.tableCells = 0, 0
+			if err != nil {
+				return "", fmt.Errorf("failed to render table: %w", err)
 			}
 			return "", nil
 		},
@@ -288,27 +334,113 @@ func templateFuncs(s *templateState) template.FuncMap {
 		},
 		"replace": func(old, replacement, src string) (string, error) {
 			n := strings.Count(src, old)
-			if float64(len(src))+float64(n)*float64(len(replacement)) > float64(s.out.limit) {
-				return "", errTemplateOutput
+			if old == "" {
+				n = len(src) + 1
 			}
-			return strings.ReplaceAll(src, old, replacement), nil
-		},
-		// Builtins overridden for the sandbox.
-		"call": func(...any) (string, error) { return "", errors.New("call is not supported in templates") },
-		"printf": func(format string, args ...any) (string, error) {
-			if err := checkFormat(format); err != nil {
+			size := float64(len(src)) + float64(n)*float64(len(replacement))
+			if size > float64(s.out.limit) {
+				return "", fmt.Errorf("%w of %d bytes", errTemplateOutput, s.out.limit)
+			}
+			if err := s.reserve(int64(size)); err != nil {
 				return "", err
 			}
-			return fmt.Sprintf(format, args...), nil
+			return s.built(strings.ReplaceAll(src, old, replacement))
 		},
+		// Builtins overridden for the sandbox: each bounds the string it
+		// builds before building it.
+		"call": func(...any) (string, error) { return "", errors.New("call is not supported in templates") },
+		"printf": func(format string, args ...any) (string, error) {
+			f, err := checkFormat(format)
+			if err != nil {
+				return "", err
+			}
+			if err := s.reserve(f.estimate(s.out.limit, args)); err != nil {
+				return "", err
+			}
+			return s.built(fmt.Sprintf(format, args...))
+		},
+		"print": func(args ...any) (string, error) {
+			if err := s.reserve(printEstimate(s.out.limit, args)); err != nil {
+				return "", err
+			}
+			return s.built(fmt.Sprint(args...))
+		},
+		"println": func(args ...any) (string, error) {
+			if err := s.reserve(printEstimate(s.out.limit, args)); err != nil {
+				return "", err
+			}
+			return s.built(fmt.Sprintln(args...))
+		},
+		"html":     s.escaper(template.HTMLEscaper),
+		"js":       s.escaper(template.JSEscaper),
+		"urlquery": s.escaper(template.URLQueryEscaper),
 	}
+}
+
+// built charges a string a function has built.
+func (s *templateState) built(v string) (string, error) {
+	if err := s.charge(int64(len(v))); err != nil {
+		return "", err
+	}
+	return v, nil
+}
+
+// escaper bounds an escaping builtin, whose output is at most six bytes
+// for each byte of its formatted arguments.
+func (s *templateState) escaper(escape func(...any) string) func(...any) (string, error) {
+	return func(args ...any) (string, error) {
+		budget := s.out.limit / 6
+		if n := printEstimate(budget, args); n > budget {
+			return "", fmt.Errorf("%w of %d bytes", errTemplateMemory, s.allocLimit)
+		} else if err := s.reserve(n * 6); err != nil {
+			return "", err
+		}
+		return s.built(escape(args...))
+	}
+}
+
+// addTableRow buffers a tablerow row, counting its rendered size against
+// the output limit and its cells against the cell limit.
+func (s *templateState) addTableRow(row []string) error {
+	s.tableCells += int64(len(row)) + 1
+	if s.tableCells > maxTableCells {
+		return errTemplateTable
+	}
+	size := int64(1)
+	for _, cell := range row {
+		size += int64(len(cell)) + 2
+	}
+	s.tableBytes += size
+	if s.out.written+s.tableBytes > s.out.limit {
+		return fmt.Errorf("%w of %d bytes", errTemplateOutput, s.out.limit)
+	}
+	if err := s.charge(size + int64(len(row))*16); err != nil {
+		return err
+	}
+	s.table.addRow(row)
+	return nil
+}
+
+// printfFormat describes a printf format for estimating its output.
+type printfFormat struct {
+	length int
+	verbs  int
+	// pad is the largest width or precision, added to every formatted
+	// value because fmt applies it to each element of a slice or map.
+	pad int64
+	// expand multiplies string lengths: quoting and hex can grow a byte
+	// into several.
+	expand int64
+	// fixed is set by %f and %F, which print every digit of a float.
+	fixed bool
 }
 
 // checkFormat rejects printf verbs with widths or precisions that would
 // allocate large strings, and '*' widths taken from arguments.
-func checkFormat(format string) error {
+func checkFormat(format string) (printfFormat, error) {
+	f := printfFormat{length: len(format), expand: 1}
 	if len(format) > maxTemplateSource {
-		return errors.New("printf: format is too long")
+		return f, errors.New("printf: format is too long")
 	}
 	for i := 0; i < len(format); i++ {
 		if format[i] != '%' {
@@ -317,26 +449,120 @@ func checkFormat(format string) error {
 		for i++; i < len(format); i++ {
 			c := format[i]
 			if c == '*' {
-				return errors.New("printf: '*' widths are not supported in templates")
+				return f, errors.New("printf: '*' widths are not supported in templates")
 			}
 			if c >= '0' && c <= '9' {
 				j := i
 				for j < len(format) && format[j] >= '0' && format[j] <= '9' {
 					j++
 				}
-				if n, err := strconv.Atoi(format[i:j]); err != nil || n > maxPrintfWidth {
-					return fmt.Errorf("printf: widths and precisions above %d are not supported", maxPrintfWidth)
+				n, err := strconv.Atoi(format[i:j])
+				if err != nil || n > maxPrintfWidth {
+					return f, fmt.Errorf("printf: widths and precisions above %d are not supported", maxPrintfWidth)
 				}
+				f.pad = max(f.pad, int64(n))
 				i = j - 1
 				continue
 			}
 			if strings.IndexByte("+-# .[]", c) >= 0 {
 				continue
 			}
+			f.verbs++
+			switch c {
+			case 'q', 'x', 'X', 'U', 'b', 'o', 'O':
+				f.expand = 6
+			case 'f', 'F':
+				f.fixed = true
+			}
 			break
 		}
 	}
-	return nil
+	return f, nil
+}
+
+// estimate bounds the length of fmt.Sprintf(format, args...), stopping
+// once it exceeds limit.
+func (f printfFormat) estimate(limit int64, args []any) int64 {
+	numberSize := int64(32)
+	if f.fixed {
+		numberSize = 330 // %f of the largest float64
+	}
+	e := formatEstimator{limit: limit, pad: f.pad, expand: f.expand, number: numberSize}
+	e.n = int64(f.length) + int64(f.verbs)*32
+	for _, arg := range args {
+		e.n += 32 // %!verb(type=...) and %!(EXTRA ...) decorations
+		e.add(reflect.ValueOf(arg), 0)
+	}
+	return e.n
+}
+
+// printEstimate bounds the length of fmt.Sprint(args...) and
+// fmt.Sprintln(args...), stopping once it exceeds limit.
+func printEstimate(limit int64, args []any) int64 {
+	e := formatEstimator{limit: limit, expand: 1, number: 32}
+	for _, arg := range args {
+		e.n++ // separator
+		e.add(reflect.ValueOf(arg), 0)
+	}
+	return e.n + 1
+}
+
+// formatEstimator bounds how many bytes fmt writes for a value.
+type formatEstimator struct {
+	limit, n, pad, expand, number int64
+}
+
+func (e *formatEstimator) add(v reflect.Value, depth int) {
+	if e.n > e.limit {
+		return
+	}
+	if depth > 100 {
+		e.n = e.limit + 1
+		return
+	}
+	e.n += e.pad
+	switch v.Kind() {
+	case reflect.Invalid:
+		e.n += 16
+	case reflect.Interface, reflect.Pointer:
+		if v.IsNil() {
+			e.n += 16
+			return
+		}
+		e.n += 2
+		e.add(v.Elem(), depth+1)
+	case reflect.String:
+		e.n += int64(v.Len()) * e.expand
+	case reflect.Slice, reflect.Array:
+		e.n += 2
+		for i := range v.Len() {
+			if e.n > e.limit {
+				return
+			}
+			e.n++
+			e.add(v.Index(i), depth+1)
+		}
+	case reflect.Map:
+		e.n += 5
+		for it := v.MapRange(); it.Next(); {
+			if e.n > e.limit {
+				return
+			}
+			e.n += 2
+			e.add(it.Key(), depth+1)
+			e.add(it.Value(), depth+1)
+		}
+	case reflect.Struct:
+		e.n += 2
+		for i := range v.NumField() {
+			e.n += int64(len(v.Type().Field(i).Name)) + 2
+			e.add(v.Field(i), depth+1)
+		}
+	case reflect.Complex64, reflect.Complex128:
+		e.n += 2*e.number*e.expand + 4
+	default:
+		e.n += e.number * e.expand
+	}
 }
 
 func jsonScalarToString(input any) (string, error) {

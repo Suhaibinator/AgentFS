@@ -771,15 +771,10 @@ func (r gitRepo) checkout(ctx context.Context, branch string) error {
 	if len(r.call.FS.State.Pending[r.root]) != 0 || len(r.index()) != 0 {
 		return fmt.Errorf("checkout requires an empty index and no unpublished commits")
 	}
-	paths := r.candidates(r.root)
-	for _, p := range gitPaths(paths) {
-		base, index, work, err := r.files(ctx, p)
-		if err != nil {
-			return err
-		}
-		if gitChange(base, index) != ' ' || gitChange(index, work) != ' ' {
-			return fmt.Errorf("checkout would overwrite local changes: %s", r.relative(p))
-		}
+	if p, err := r.firstLocalChange(ctx); err != nil {
+		return err
+	} else if p != "" {
+		return fmt.Errorf("checkout would overwrite local changes: %s", r.relative(p))
 	}
 	branches, err := r.provider.Branches(ctx, r.mount.Repository)
 	if err != nil {
@@ -791,32 +786,96 @@ func (r gitRepo) checkout(ctx context.Context, branch string) error {
 			if err != nil {
 				return err
 			}
-			state := r.call.FS.State
-			if state.Cwd != r.root {
-				if _, err := r.provider.ReadDir(ctx, r.mount.Repository, commit, r.relative(state.Cwd)); err != nil {
-					if errors.Is(err, fs.ErrNotExist) {
-						return fmt.Errorf("branch %q does not contain the current directory %s", branch, state.Cwd)
-					}
-					return err
-				}
-			}
-			r.mount.Commit, r.mount.Branch = commit, branch
-			state.Mounts[r.root] = r.mount
-			for p := range state.Overlay {
-				if r.owns(p) {
-					delete(state.Overlay, p)
-				}
-			}
-			for p := range state.Modified {
-				if r.owns(p) {
-					delete(state.Modified, p)
-				}
+			if err := r.pin(ctx, commit, branch); err != nil {
+				return err
 			}
 			fmt.Fprintf(r.call.Stdout, "Switched to branch %q\n", branch)
 			return nil
 		}
 	}
 	return fmt.Errorf("unknown branch %q. Use git branch --list to find an existing branch", branch)
+}
+
+// firstLocalChange returns the first path of the mount that differs between
+// the pinned commit, the index and the work tree, or "" when it is clean.
+func (r gitRepo) firstLocalChange(ctx context.Context) (string, error) {
+	for _, p := range gitPaths(r.candidates(r.root)) {
+		base, index, work, err := r.files(ctx, p)
+		if err != nil {
+			return "", err
+		}
+		if gitChange(base, index) != ' ' || gitChange(index, work) != ' ' {
+			return p, nil
+		}
+	}
+	return "", nil
+}
+
+// pin points the mount at commit on branch and drops its local overlay. The
+// current directory must exist at commit.
+func (r gitRepo) pin(ctx context.Context, commit, branch string) error {
+	state := r.call.FS.State
+	if state.Cwd != r.root {
+		if _, err := r.provider.ReadDir(ctx, r.mount.Repository, commit, r.relative(state.Cwd)); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("branch %q does not contain the current directory %s", branch, state.Cwd)
+			}
+			return err
+		}
+	}
+	r.mount.Commit, r.mount.Branch = commit, branch
+	state.Mounts[r.root] = r.mount
+	for p := range state.Overlay {
+		if r.owns(p) {
+			delete(state.Overlay, p)
+		}
+	}
+	for p := range state.Modified {
+		if r.owns(p) {
+			delete(state.Modified, p)
+		}
+	}
+	return nil
+}
+
+// fastForward moves a clean mount on its branch to the branch's remote tip,
+// as git merge --ff-only with the remote branch does after a fetch.
+func (r gitRepo) fastForward(ctx context.Context) error {
+	if r.mount.Branch == "" {
+		return errors.New("the mount is not on a branch")
+	}
+	tip, err := r.provider.Resolve(ctx, r.mount.Repository, r.mount.Branch)
+	if err != nil {
+		return err
+	}
+	if tip == r.mount.Commit {
+		fmt.Fprintln(r.call.Stdout, "Already up to date.")
+		return nil
+	}
+	if n := len(r.call.FS.State.Pending[r.root]); n != 0 {
+		return fmt.Errorf("branch %q has %d unpushed local commit(s) and the remote branch has moved; not possible to fast-forward", r.mount.Branch, n)
+	}
+	if len(r.index()) != 0 {
+		return errors.New("cannot fast-forward with staged changes; commit or unstage them first")
+	}
+	if p, err := r.firstLocalChange(ctx); err != nil {
+		return err
+	} else if p != "" {
+		return fmt.Errorf("cannot fast-forward: local changes would be overwritten: %s", r.relative(p))
+	}
+	old := r.mount.Commit
+	if err := r.pin(ctx, tip, r.mount.Branch); err != nil {
+		return err
+	}
+	fmt.Fprintf(r.call.Stdout, "Updating %s..%s\nFast-forward\n", shortCommit(old), shortCommit(tip))
+	return nil
+}
+
+func shortCommit(commit string) string {
+	if len(commit) > 7 {
+		return commit[:7]
+	}
+	return commit
 }
 
 // gitCleanMessage applies git's default cleanup of a message given with -m:

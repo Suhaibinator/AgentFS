@@ -36,8 +36,14 @@ type Config struct {
 	// the forge web host (such as "github.com") and repo is "OWNER/NAME".
 	Authorize func(ctx context.Context, host, repo string) bool
 	// ClockSkew is the tolerance used when matching a retried write against
-	// remote timestamps. Zero means 30 seconds.
+	// remote timestamps, which GitHub records to the second. Zero means 5
+	// seconds. An identical write by the same account within ClockSkew
+	// before an invocation was prepared is treated as that invocation's.
 	ClockSkew time.Duration
+	// MaxAttemptDuration bounds how long one attempt of an invocation runs,
+	// so a retry matches only remote writes made before an earlier attempt
+	// could have ended. Zero means 10 minutes.
+	MaxAttemptDuration time.Duration
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 	// JQ bounds --jq evaluation; zero fields use safejq.DefaultLimits.
@@ -108,7 +114,15 @@ func (inv *Invocation) ClockSkew() time.Duration {
 	if inv.Config.ClockSkew > 0 {
 		return inv.Config.ClockSkew
 	}
-	return 30 * time.Second
+	return 5 * time.Second
+}
+
+// MaxAttemptDuration returns the longest an attempt of an invocation runs.
+func (inv *Invocation) MaxAttemptDuration() time.Duration {
+	if inv.Config.MaxAttemptDuration > 0 {
+		return inv.Config.MaxAttemptDuration
+	}
+	return 10 * time.Minute
 }
 
 // MaxOutput is the bound for buffered command output.
@@ -251,7 +265,7 @@ func (inv *Invocation) runLeaf(ctx context.Context, n *node, args []string) erro
 	positional, err := f.Parse(args)
 	if err != nil {
 		if flagErr, ok := errors.AsType[*FlagError](err); ok && flagErr.Error() == "flag needs an argument: --json" && len(spec.JSONFields) > 0 {
-			return FlagErrorf("Specify one or more comma-separated fields for `--json`:\n  %s", strings.Join(sortedFields(spec.JSONFields), "\n  "))
+			return jsonFieldsError(spec.JSONFields)
 		}
 		return err
 	}

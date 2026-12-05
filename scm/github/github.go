@@ -37,7 +37,7 @@ func New(baseURL, token string, client *http.Client) (*Provider, error) {
 	}
 	headers := http.Header{}
 	headers.Set("Accept", "application/vnd.github+json")
-	headers.Set("X-GitHub-Api-Version", "2022-11-28")
+	headers.Set("X-GitHub-Api-Version", scm.APIVersion)
 	if token != "" {
 		headers.Set("Authorization", "Bearer "+token)
 	}

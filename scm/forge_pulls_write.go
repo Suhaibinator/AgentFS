@@ -95,6 +95,10 @@ type PullRequestTarget struct {
 	CreatedAt time.Time
 	MergedAt  *time.Time
 	MergedBy  string
+	// ClosedAt and ClosedBy (a login) describe the last close of a CLOSED
+	// pull request.
+	ClosedAt *time.Time
+	ClosedBy string
 }
 
 // Ref returns the pull request's reference.

@@ -263,6 +263,10 @@ func (s *Server) PullWriteNode(repo *Repo, p *Pull) map[string]any {
 		}
 	}
 	var milestone, mergedBy any
+	closes := []any{}
+	if p.State == "CLOSED" && p.ClosedBy != "" {
+		closes = append(closes, map[string]any{"actor": s.writeActorNode(p.ClosedBy)})
+	}
 	if p.Milestone != "" {
 		milestone = map[string]any{"title": p.Milestone}
 	}
@@ -280,6 +284,7 @@ func (s *Server) PullWriteNode(repo *Repo, p *Pull) map[string]any {
 		"labels": map[string]any{"nodes": labels}, "assignees": map[string]any{"nodes": assignees},
 		"reviewRequests": map[string]any{"nodes": requests}, "milestone": milestone,
 		"createdAt": Time(p.CreatedAt), "mergedAt": OptionalTime(p.MergedAt), "mergedBy": mergedBy,
+		"closedAt": OptionalTime(p.ClosedAt), "timelineItems": map[string]any{"nodes": closes},
 	}
 }
 
@@ -707,9 +712,9 @@ func setPullState(path, from, to string) GraphQLHandler {
 		}
 		if p.State == from {
 			now := s.Tick()
-			p.State, p.UpdatedAt, p.ClosedAt = to, now, nil
+			p.State, p.UpdatedAt, p.ClosedAt, p.ClosedBy = to, now, nil, ""
 			if to == "CLOSED" {
-				p.ClosedAt = &now
+				p.ClosedAt, p.ClosedBy = &now, s.Viewer
 			}
 		}
 		return map[string]any{path: map[string]any{"pullRequest": map[string]any{"id": p.NodeID(repo)}}}, nil

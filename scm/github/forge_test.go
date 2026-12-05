@@ -142,3 +142,28 @@ func TestForgeWebHost(t *testing.T) {
 		}
 	}
 }
+
+// Like GitHub CLI's HTTP client, the forge sanitizes every JSON response it
+// decodes, REST and GraphQL: control characters arrive in caret notation.
+// Raw bodies such as diffs are left to the caller.
+func TestForgeSanitizesJSONResponses(t *testing.T) {
+	server, provider := fakeForge(t)
+	repo := server.AddRepo("octo", "hello")
+	ctx := context.Background()
+	server.AddIssue(repo, "Bug", "")
+	server.AddComment(repo, 1, "hubot", "C\x1b[2J \u009b end\a")
+	comments, err := provider.ListComments(ctx, "octo/hello", 1, scm.CommentListOptions{})
+	if err != nil || len(comments) != 1 || comments[0].Body != "C^[[2J ^[ end^G" {
+		t.Fatalf("REST comments = %+v, %v", comments, err)
+	}
+	repo.Description = "D\x1b]0;x\x07"
+	info, err := provider.Repository(ctx, "octo/hello", []string{"description"})
+	if err != nil || info.Description != "D^[]0;x^G" {
+		t.Fatalf("GraphQL description = %+v, %v", info, err)
+	}
+	server.FailNext("GET", "/repos/octo/hello/issues/1/comments", 422, `{"message":"bad \u001b[31m value"}`)
+	_, err = provider.ListComments(ctx, "octo/hello", 1, scm.CommentListOptions{})
+	if err == nil || strings.ContainsRune(err.Error(), 0x1b) || !strings.Contains(err.Error(), "bad ^[[31m value") {
+		t.Fatalf("error = %v", err)
+	}
+}

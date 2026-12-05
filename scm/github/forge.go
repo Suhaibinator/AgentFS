@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Suhaibinator/AgentFS/internal/asciisanitize"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/internal/rest"
 )
@@ -20,6 +21,11 @@ import (
 // forge_pulls.go, forge_pulls_write.go, forge_issues.go, forge_runs.go and
 // forge_api.go. Requests go only to the configured API endpoint through the
 // provider's HTTP client, which carries the host's credentials.
+//
+// As GitHub CLI's HTTP client does, every JSON response a Forge method
+// decodes passes through asciisanitize.JSON first, so control characters in
+// titles, bodies, comments and names reach callers in caret notation and
+// cannot drive a terminal.
 var (
 	_ scm.Forge             = (*Provider)(nil)
 	_ scm.Commenter         = (*Provider)(nil)
@@ -213,8 +219,12 @@ func (p *Provider) graphQL(ctx context.Context, query string, variables map[stri
 	if len(variables) > 0 {
 		body["variables"] = variables
 	}
-	if _, err := p.forge.graphql.Do(ctx, http.MethodPost, "/graphql", nil, body, &response); err != nil {
+	var raw []byte
+	if _, err := p.forge.graphql.Do(ctx, http.MethodPost, "/graphql", nil, body, &raw); err != nil {
 		return httpError(p.forge.graphql, "/graphql", err)
+	}
+	if err := json.Unmarshal(asciisanitize.JSON(raw), &response); err != nil {
+		return errors.New("could not decode SCM API response")
 	}
 	if out != nil && len(response.Data) > 0 && string(response.Data) != "null" {
 		if err := json.Unmarshal(response.Data, out); err != nil {
@@ -242,9 +252,22 @@ func apiTime(value string) *time.Time {
 // api sends a REST request for a Forge operation. Status errors become
 // *scm.HTTPError, formatted as gh formats them; 404 still matches
 // fs.ErrNotExist.
+// JSON responses are sanitized before they are decoded into out; a *[]byte
+// out receives the raw body.
 func (p *Provider) api(ctx context.Context, method, endpoint string, query url.Values, in, out any) (http.Header, error) {
-	header, err := p.client.Do(ctx, method, endpoint, query, in, out)
-	return header, httpError(p.client, endpoint, err)
+	if _, isRaw := out.(*[]byte); isRaw || out == nil {
+		header, err := p.client.Do(ctx, method, endpoint, query, in, out)
+		return header, httpError(p.client, endpoint, err)
+	}
+	var raw []byte
+	header, err := p.client.Do(ctx, method, endpoint, query, in, &raw)
+	if err != nil {
+		return header, httpError(p.client, endpoint, err)
+	}
+	if err := json.Unmarshal(asciisanitize.JSON(raw), out); err != nil {
+		return header, errors.New("could not decode SCM API response")
+	}
+	return header, nil
 }
 
 func httpError(client *rest.Client, endpoint string, err error) error {
@@ -257,5 +280,5 @@ func httpError(client *rest.Client, endpoint string, err error) error {
 		u.User, u.RawQuery, u.Fragment = nil, "", ""
 		target = u.String()
 	}
-	return &scm.HTTPError{StatusCode: status, Message: strings.Join(rest.Messages(err), "\n"), URL: target}
+	return &scm.HTTPError{StatusCode: status, Message: asciisanitize.Text(strings.Join(rest.Messages(err), "\n")), URL: target}
 }

@@ -53,11 +53,12 @@ func TestRepoView(t *testing.T) {
 	e.server.SetReadme(e.repo, "feature", "README.md", "# Feature branch")
 	e.server.AddLabel(e.repo, "bug", "", "d73a4a")
 
-	// README control characters are shown in caret notation, as gh does.
-	// The description is printed as the API returns it, as in gh.
-	e.expect("gh repo view", "name:\tocto/hello\ndescription:\tHello\x1b[2J world\n--\n# Hello\r\nbell^G esc^[[31m c1^[ tab\tend\n", "", 0)
-	e.expect("gh repo view -b feature", "name:\tocto/hello\ndescription:\tHello\x1b[2J world\n--\n# Feature branch\n", "", 0)
-	e.expect("gh repo view --branch nope", "name:\tocto/hello\ndescription:\tHello\x1b[2J world\n", "", 0)
+	// Control characters in the README and in every JSON response (here the
+	// description) are shown in caret notation, as gh's sanitizing HTTP
+	// client does.
+	e.expect("gh repo view", "name:\tocto/hello\ndescription:\tHello^[[2J world\n--\n# Hello\r\nbell^G esc^[[31m c1^[ tab\tend\n", "", 0)
+	e.expect("gh repo view -b feature", "name:\tocto/hello\ndescription:\tHello^[[2J world\n--\n# Feature branch\n", "", 0)
+	e.expect("gh repo view --branch nope", "name:\tocto/hello\ndescription:\tHello^[[2J world\n", "", 0)
 
 	e.expect("gh repo view --json name,nameWithOwner,owner,stargazerCount,forkCount,watchers,homepageUrl,licenseInfo,primaryLanguage,languages,repositoryTopics,labels,defaultBranchRef,visibility,viewerPermission",
 		`{"defaultBranchRef":{"name":"main"},"forkCount":2,"homepageUrl":"https://example.com","labels":[{"id":"LA_`+itoa(e.repo.ID)+`_bug","name":"bug","description":"","color":"d73a4a"}],`+
@@ -65,7 +66,7 @@ func TestRepoView(t *testing.T) {
 			`"name":"hello","nameWithOwner":"octo/hello","owner":{"id":"U_`+itoa(e.server.User("octo").ID)+`","login":"octo"},"primaryLanguage":{"name":"Go"},`+
 			`"repositoryTopics":[{"name":"cli"}],"stargazerCount":7,"viewerPermission":"ADMIN","visibility":"PUBLIC","watchers":{"totalCount":3}}`+"\n", "", 0)
 	e.expect("gh repo view --json repositoryTopics,languages --jq '[.repositoryTopics[].name, .languages[0].node.name] | join(\",\")'", "cli,Go\n", "", 0)
-	e.expect("gh repo view --json name,description --template '{{.name}}: {{.description}}'", "hello: Hello\x1b[2J world", "", 0)
+	e.expect("gh repo view --json name,description --template '{{.name}}: {{.description}}'", "hello: Hello^[[2J world", "", 0)
 
 	// Every --json field exports with gh's name.
 	stdout, stderr, code := e.run("gh repo view --json " + strings.Join(repoFields, ","))

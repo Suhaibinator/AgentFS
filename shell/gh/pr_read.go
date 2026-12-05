@@ -707,32 +707,9 @@ func containsEscapeSequence(b []byte) bool {
 	return false
 }
 
-// sanitizeEscapes ports go-gh's asciisanitizer: C0 and C1 control
-// characters other than tab, newline, vertical tab and carriage return
-// become caret notation.
-func sanitizeEscapes(b []byte) []byte {
-	var out bytes.Buffer
-	for len(b) > 0 {
-		r, size := utf8.DecodeRune(b)
-		switch {
-		case r == utf8.RuneError && size < 2:
-			out.WriteByte(b[0])
-		case r == 28 || r == 156:
-			out.WriteString(`^\\`)
-		case (r < 0x20 && r != 9 && r != 10 && r != 11 && r != 13) || (r >= 0x80 && r <= 0x9F):
-			c := r
-			if c >= 0x80 {
-				c -= 0x80
-			}
-			out.WriteByte('^')
-			out.WriteByte(byte(c + 0x40))
-		default:
-			out.Write(b[:size])
-		}
-		b = b[size:]
-	}
-	return out.Bytes()
-}
+// sanitizeEscapes applies go-gh's asciisanitizer to text, as gh's content
+// writer does.
+func sanitizeEscapes(b []byte) []byte { return []byte(sanitizeText(string(b))) }
 
 // colorDiffLines ports gh's colorDiffLines for --color always.
 func colorDiffLines(w io.Writer, diff []byte) error {

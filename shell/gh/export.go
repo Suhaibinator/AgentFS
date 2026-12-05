@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"slices"
@@ -31,27 +33,34 @@ func sortedFields(fields []string) []string {
 	return sorted
 }
 
+// newExporter validates the JSON flags as gh's checkJSONFlags and
+// AddJSONFlags do. Their errors are not usage errors (gh's JSONFlagError),
+// so no usage block follows them, and --jq takes precedence over
+// --template when both are given.
 func newExporter(inv *Invocation, allowed, fields []string, jsonSet bool, jq string, jqSet bool, tmpl string, tmplSet bool) (*Exporter, error) {
 	switch {
 	case jsonSet:
 		if len(fields) == 0 {
-			return nil, FlagErrorf("Specify one or more comma-separated fields for `--json`:\n  %s", strings.Join(sortedFields(allowed), "\n  "))
+			return nil, jsonFieldsError(allowed)
 		}
 		for _, f := range fields {
 			if !slices.Contains(allowed, f) {
-				return nil, FlagErrorf("Unknown JSON field: %q\nAvailable fields:\n  %s", f, strings.Join(sortedFields(allowed), "\n  "))
+				return nil, fmt.Errorf("Unknown JSON field: %q\nAvailable fields:\n  %s", f, strings.Join(sortedFields(allowed), "\n  "))
 			}
-		}
-		if jqSet && tmplSet {
-			return nil, FlagErrorf("only one of `--jq` or `--template` may be used")
 		}
 		return &Exporter{fields: fields, jq: jq, template: tmpl, inv: inv}, nil
 	case jqSet:
-		return nil, FlagErrorf("cannot use `--jq` without specifying `--json`")
+		return nil, errors.New("cannot use `--jq` without specifying `--json`")
 	case tmplSet:
-		return nil, FlagErrorf("cannot use `--template` without specifying `--json`")
+		return nil, errors.New("cannot use `--template` without specifying `--json`")
 	}
 	return nil, nil
+}
+
+// jsonFieldsError lists the available fields for a --json flag without a
+// value.
+func jsonFieldsError(allowed []string) error {
+	return fmt.Errorf("Specify one or more comma-separated fields for `--json`:\n  %s", strings.Join(sortedFields(allowed), "\n  "))
 }
 
 // Fields returns the requested --json fields. Forge calls take them so a

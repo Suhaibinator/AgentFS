@@ -19,8 +19,14 @@ import (
 // attempt before acting:
 //
 //   - Creates of comments, issues and reviews look for an identical item by
-//     the same actor created after the invocation was prepared (less
-//     ClockSkew); see FindPrior and CreateCommentOnce.
+//     the same actor created inside the retry window: from ClockSkew before
+//     the invocation was prepared until MaxAttemptDuration (plus ClockSkew)
+//     after it; see FindPrior and CreateCommentOnce. GitHub records times to
+//     the second and does not say which invocation made a write, so an
+//     identical write by the same account inside that window (another
+//     invocation of this session moments earlier, or another session using
+//     the same account) is indistinguishable from the earlier attempt's and
+//     is treated as it. Keep ClockSkew small.
 //   - pr create treats "already exists" for the same head and base with a
 //     matching title and body as success.
 //   - Edits, ready, review and merge read the current state and skip work
@@ -36,6 +42,18 @@ func (inv *Invocation) RetryWindow(ctx context.Context) (since time.Time, ok boo
 		return time.Time{}, false
 	}
 	return identity.PreparedAt.Add(-inv.ClockSkew()), true
+}
+
+// InRetryWindow reports whether a remote write at t could be an earlier
+// attempt's: on a retry, from ClockSkew before the invocation was prepared
+// until MaxAttemptDuration plus ClockSkew after it.
+func (inv *Invocation) InRetryWindow(ctx context.Context, t time.Time) bool {
+	since, ok := inv.RetryWindow(ctx)
+	if !ok || t.Before(since) {
+		return false
+	}
+	identity, _ := scm.InvocationFrom(ctx)
+	return !t.After(identity.PreparedAt.Add(inv.MaxAttemptDuration() + inv.ClockSkew()))
 }
 
 // Digest identifies a write's content for Occurrence counting.
@@ -57,15 +75,14 @@ func Digest(parts ...string) string {
 // the same comment twice still posts twice.
 func FindPrior[T any](ctx context.Context, inv *Invocation, digest string, items []T, created func(T) time.Time) (T, bool) {
 	var zero T
-	since, ok := inv.RetryWindow(ctx)
-	if !ok {
+	if _, ok := inv.RetryWindow(ctx); !ok {
 		return zero, false
 	}
 	identity, _ := scm.InvocationFrom(ctx)
 	occurrence := identity.Occurrence(digest)
 	var recent []T
 	for _, item := range items {
-		if !created(item).Before(since) {
+		if inv.InRetryWindow(ctx, created(item)) {
 			recent = append(recent, item)
 		}
 	}
@@ -77,11 +94,12 @@ func FindPrior[T any](ctx context.Context, inv *Invocation, digest string, items
 }
 
 // SameText compares bodies as GitHub stores them: line endings normalized
-// and trailing whitespace ignored.
+// and trailing whitespace ignored. Control characters are compared in the
+// caret notation the forge client reads them back in.
 func SameText(a, b string) bool { return normalizeText(a) == normalizeText(b) }
 
 func normalizeText(s string) string {
-	return strings.TrimRight(strings.ReplaceAll(s, "\r\n", "\n"), " \t\n")
+	return strings.TrimRight(strings.ReplaceAll(sanitizeText(s), "\r\n", "\n"), " \t\n")
 }
 
 // CreateCommentOnce adds a comment to an issue or pull request unless an

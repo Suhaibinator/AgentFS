@@ -7,9 +7,10 @@ package gh
 //
 // Flags, help text, placeholders, pagination, error reporting and output
 // port GitHub CLI v2.106.1 (MIT License, Copyright (c) 2019 GitHub Inc.,
-// github.com/cli/cli pkg/cmd/api). AgentFS refuses request bodies and
-// fields, methods other than GET, GraphQL, other hosts, absolute URLs,
-// headers other than an allowed Accept, previews, caching and verbose
+// github.com/cli/cli pkg/cmd/api). AgentFS refuses request bodies,
+// fields without -X GET (gh would POST them), methods other than GET,
+// GraphQL, other hosts, absolute URLs, headers other than an allowed Accept
+// and the provider's X-GitHub-Api-Version, previews, caching and verbose
 // logging.
 
 import (
@@ -39,15 +40,17 @@ func init() {
 
 In AgentFS the endpoint must be a repository path, ` + "`repos/{owner}/{repo}/...`" + `, for a
 mounted repository or one the host allows. Only GET requests are sent: request fields
-(` + "`-f`" + `, ` + "`-F`" + `), ` + "`--input`" + `, other methods, GraphQL, ` + "`--hostname`" + ` and absolute URLs are
+(` + "`-f`" + `, ` + "`-F`" + `) without ` + "`-X GET`" + `, ` + "`--input`" + `, other methods, GraphQL, ` + "`--hostname`" + ` and absolute URLs are
 refused. Put query parameters in the endpoint, for example
-` + "`repos/{owner}/{repo}/pulls?state=closed`" + `.
+` + "`repos/{owner}/{repo}/pulls?state=closed`" + `, or pass them as fields with
+` + "`-X GET`" + `, for example ` + "`gh api -X GET repos/{owner}/{repo}/pulls -f state=closed`" + `.
 
 Placeholder values ` + "`{owner}`" + `, ` + "`{repo}`" + `, and ` + "`{branch}`" + ` in the endpoint argument will
 get replaced with values from the repository of the current directory.
 
-The only request header that may be set is ` + "`Accept`" + `, with one of GitHub's media types
-such as ` + "`application/vnd.github.raw+json`" + ` or ` + "`application/vnd.github.diff`" + `.
+The only request headers that may be set are ` + "`Accept`" + `, with one of GitHub's media types
+such as ` + "`application/vnd.github.raw+json`" + ` or ` + "`application/vnd.github.diff`" + `, and
+` + "`X-GitHub-Api-Version: 2022-11-28`" + `, the version AgentFS always sends.
 
 In ` + "`--paginate`" + ` mode, all pages of results will sequentially be requested until
 there are no more pages of results. Each page is a separate JSON array or object;
@@ -85,9 +88,9 @@ func apiSetup(f *FlagSet) Runner {
 	var o apiOptions
 	f.String(&o.hostname, "hostname", "", "", "The GitHub hostname for the request (not supported in AgentFS)")
 	f.String(&o.method, "method", "X", "GET", "The HTTP method for the request (only GET in AgentFS)")
-	f.StringArray(&o.fields, "field", "F", nil, "Add a typed parameter (not supported in AgentFS)").ValueName = "key=value"
-	f.StringArray(&o.rawFields, "raw-field", "f", nil, "Add a string parameter (not supported in AgentFS)").ValueName = "key=value"
-	f.StringArray(&o.headers, "header", "H", nil, "Add a HTTP request header in key:value format (only Accept in AgentFS)").ValueName = "key:value"
+	f.StringArray(&o.fields, "field", "F", nil, "Add a typed parameter as a query parameter (requires -X GET in AgentFS)").ValueName = "key=value"
+	f.StringArray(&o.rawFields, "raw-field", "f", nil, "Add a string parameter as a query parameter (requires -X GET in AgentFS)").ValueName = "key=value"
+	f.StringArray(&o.headers, "header", "H", nil, "Add a HTTP request header in key:value format (only Accept and X-GitHub-Api-Version in AgentFS)").ValueName = "key:value"
 	f.StringSlice(&o.previews, "preview", "p", nil, "Opt into GitHub API previews (not supported in AgentFS)")
 	f.Bool(&o.include, "include", "i", false, "Include HTTP response status line and headers in the output")
 	f.Bool(&o.slurp, "slurp", "", false, "Use with \"--paginate\" to return an array of all pages of either JSON arrays or objects")
@@ -135,8 +138,9 @@ func validateAPIFlags(inv *Invocation, o *apiOptions) (accept string, err error)
 		return "", Unsupportedf("gh api --hostname is not supported in AgentFS; requests go to the host of the repository's provider")
 	case !strings.EqualFold(o.method, "GET"):
 		return "", Unsupportedf("gh api only sends GET requests in AgentFS; method %s is not allowed", strings.ToUpper(o.method))
-	case len(o.fields) > 0 || len(o.rawFields) > 0:
-		return "", Unsupportedf("gh api -f/--raw-field and -F/--field are not supported in AgentFS; put query parameters in the endpoint, such as repos/{owner}/{repo}/pulls?state=closed")
+	case (len(o.fields) > 0 || len(o.rawFields) > 0) && !f.Changed("method"):
+		// gh sends fields in a POST body unless the method is given.
+		return "", Unsupportedf("gh api -f/--raw-field and -F/--field make a POST request unless -X GET is given, and AgentFS only sends GET requests; pass -X GET to send them as query parameters")
 	case f.Changed("input"):
 		return "", Unsupportedf("gh api --input is not supported in AgentFS because only GET requests are sent")
 	case f.Changed("preview"):
@@ -152,8 +156,17 @@ func validateAPIFlags(inv *Invocation, o *apiOptions) (accept string, err error)
 			return "", fmt.Errorf("header %q requires a value separated by ':'", h)
 		}
 		value = strings.TrimSpace(value)
+		if strings.EqualFold(strings.TrimSpace(name), "X-GitHub-Api-Version") {
+			// GitHub's REST docs put this header in every gh api example. The
+			// provider always sends its own version, so only that one may be
+			// requested.
+			if value != scm.APIVersion {
+				return "", Unsupportedf("gh api in AgentFS sends REST API version %s; X-GitHub-Api-Version %q is not supported", scm.APIVersion, value)
+			}
+			continue
+		}
 		if !strings.EqualFold(strings.TrimSpace(name), "Accept") {
-			return "", Unsupportedf("gh api header %q is not supported in AgentFS; only Accept may be set", strings.TrimSpace(name))
+			return "", Unsupportedf("gh api header %q is not supported in AgentFS; only Accept and X-GitHub-Api-Version may be set", strings.TrimSpace(name))
 		}
 		if !scm.AllowedAPIMediaType(value) {
 			return "", Unsupportedf("gh api media type %q is not supported in AgentFS; use one of GitHub's media types, such as application/vnd.github+json, application/vnd.github.raw+json or application/vnd.github.diff", value)
@@ -161,6 +174,58 @@ func validateAPIFlags(inv *Invocation, o *apiOptions) (accept string, err error)
 		accept = value
 	}
 	return accept, nil
+}
+
+// addAPIFields adds -f and -F key=value fields to the query of a GET
+// request, as gh's parseFields and addQuery do. -F values are typed as gh
+// types them (integers, true, false, null and placeholders); @file values,
+// which gh reads from a file or standard input, are refused. Keys may be
+// plain or end in [] for an array; nested keys are not supported.
+func addAPIFields(ctx context.Context, inv *Invocation, o *apiOptions, query url.Values) error {
+	add := func(field string, typed bool) error {
+		key, value, hasValue := strings.Cut(field, "=")
+		array := strings.HasSuffix(key, "[]")
+		base := strings.TrimSuffix(key, "[]")
+		if base == "" || strings.ContainsAny(base, "[]") {
+			if base == "" {
+				return fmt.Errorf("invalid key: %q", field)
+			}
+			return Unsupportedf("gh api nested field %q is not supported in AgentFS; use key=value or key[]=value", key)
+		}
+		if !hasValue {
+			if array {
+				return nil // an empty array adds nothing to a query
+			}
+			return fmt.Errorf("field %q requires a value separated by an '=' sign", field)
+		}
+		if typed {
+			switch {
+			case strings.HasPrefix(value, "@"):
+				return Unsupportedf("gh api -F %s=@... is not supported in AgentFS because it reads a file or standard input; pass the value with -f", key)
+			case value == "null":
+				value = ""
+			default:
+				filled, err := fillPlaceholders(ctx, inv, value)
+				if err != nil {
+					return fmt.Errorf("unable to expand placeholder in field %q: %w", key, err)
+				}
+				value = filled
+			}
+		}
+		query.Add(key, value)
+		return nil
+	}
+	for _, field := range o.rawFields {
+		if err := add(field, false); err != nil {
+			return err
+		}
+	}
+	for _, field := range o.fields {
+		if err := add(field, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var placeholderPattern = regexp.MustCompile(`(\:(owner|repo|branch)\b|\{[a-z]+\})`)
@@ -241,6 +306,9 @@ func runAPI(ctx context.Context, inv *Invocation, o *apiOptions, endpoint string
 	}
 	path, query, owner, name, err := apiEndpoint(filled)
 	if err != nil {
+		return err
+	}
+	if err := addAPIFields(ctx, inv, o, query); err != nil {
 		return err
 	}
 	repo, err := inv.ResolveRepo(ctx, owner+"/"+name)

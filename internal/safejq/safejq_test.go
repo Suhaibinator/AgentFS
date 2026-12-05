@@ -195,6 +195,10 @@ func TestSandboxBoundsAdversarialExpressions(t *testing.T) {
 		`try ([range(1e9)]) catch "caught"`,
 		`[range(1e9)] | length`,
 		`try ("x" * 1e9) catch .`,
+		`"a" * 30000000 | indices("a") | length`,
+		`"a" * 30000000 | index("a")`,
+		`"a" * 30000000 | rindex("a")`,
+		`"a" * 1000000 | [range(100)] | map("a" * 1000000 | indices("a") | length)`,
 	}
 	for _, expr := range cases {
 		t.Run(expr, func(t *testing.T) {

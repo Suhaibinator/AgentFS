@@ -107,8 +107,11 @@ func (t *alignedTable) render(w io.Writer) error {
 	const delim = "  "
 	numCols := len(t.rows[0])
 	widths := t.columnWidths(len(delim), numCols)
+	// Write row by row so that a capped writer stops a large table before
+	// all of it is rendered in memory.
 	var b strings.Builder
 	for _, row := range t.rows {
+		b.Reset()
 		for col, field := range row {
 			if col > 0 {
 				b.WriteString(delim)
@@ -126,9 +129,11 @@ func (t *alignedTable) render(w io.Writer) error {
 		if len(row) > 0 {
 			b.WriteString("\n")
 		}
+		if _, err := io.WriteString(w, b.String()); err != nil {
+			return err
+		}
 	}
-	_, err := io.WriteString(w, b.String())
-	return err
+	return nil
 }
 
 // columnWidths follows go-gh's ttyTablePrinter.calculateColumnWidths for

@@ -19,6 +19,10 @@ type APIReader interface {
 	APIGet(ctx context.Context, req APIRequest) (*APIResponse, error)
 }
 
+// APIVersion is the REST API version the GitHub provider sends with every
+// request (X-GitHub-Api-Version).
+const APIVersion = "2022-11-28"
+
 // APIRequest is a restricted REST GET.
 type APIRequest struct {
 	// Path is API-relative and already percent-encoded, without a query.

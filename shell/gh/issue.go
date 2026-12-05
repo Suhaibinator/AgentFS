@@ -548,6 +548,10 @@ func setupIssueCreate(f *FlagSet) Runner {
 	}
 }
 
+// priorScanLimit bounds how many of the account's issues created inside
+// the retry window a retried issue create inspects.
+const priorScanLimit = 10000
+
 // priorIssue finds the issue an earlier attempt of this invocation created
 // with the same title and body, on a retry only.
 func priorIssue(ctx context.Context, inv *Invocation, repo *Repo, tracker scm.IssueTracker, title, body string) (*scm.Issue, error) {
@@ -559,8 +563,11 @@ func priorIssue(ctx context.Context, inv *Invocation, repo *Repo, tracker scm.Is
 	if err != nil {
 		return nil, err
 	}
+	// Issues come newest first and the listing stops at the first one
+	// created before the window, so every issue the account opened since
+	// the earlier attempt is seen, however busy the account is.
 	list, err := tracker.ListIssues(ctx, repo.FullName(), scm.IssueListOptions{
-		State: "all", Author: viewer.Login, Since: since, Limit: 100,
+		State: "all", Author: viewer.Login, Since: since, Limit: priorScanLimit,
 		Fields: []string{"id", "number", "title", "body", "url", "author", "createdAt"},
 	})
 	if err != nil {

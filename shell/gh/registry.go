@@ -172,17 +172,65 @@ func AddCommand(spec Spec) {
 }
 
 // lookup walks args to the deepest matching command and returns the
-// remaining arguments.
+// remaining arguments. As cobra does, a group's persistent -R/--repo flag
+// (on pr, issue and run) may precede the subcommand name; it is kept for the
+// leaf command to parse.
 func lookup(args []string) (*node, []string) {
 	n := root
+	var carried []string
 	for len(args) > 0 && len(n.children) > 0 {
-		c := n.child(args[0])
+		i := 0
+		if n.persistentRepo() {
+			i = skipPersistentFlags(args)
+		}
+		if i >= len(args) {
+			break
+		}
+		c := n.child(args[i])
 		if c == nil {
 			break
 		}
-		n, args = c, args[1:]
+		carried = append(carried, args[:i]...)
+		n, args = c, args[i+1:]
 	}
-	return n, args
+	if len(carried) == 0 {
+		return n, args
+	}
+	return n, append(carried, args...)
+}
+
+// persistentRepo reports whether a group carries gh's persistent -R flag,
+// which cmdutil.EnableRepoOverride adds to groups whose commands take it.
+func (n *node) persistentRepo() bool {
+	if n == root || n.spec != nil {
+		return false
+	}
+	for _, c := range n.children {
+		if c.spec != nil && c.spec.RepoFlag {
+			return true
+		}
+	}
+	return false
+}
+
+// skipPersistentFlags returns the index of the first argument that is not a
+// persistent -R/--repo flag or its value.
+func skipPersistentFlags(args []string) int {
+	i := 0
+	for i < len(args) {
+		switch a := args[i]; {
+		case a == "-R" || a == "--repo":
+			if i+1 >= len(args) {
+				return len(args)
+			}
+			i += 2
+		case strings.HasPrefix(a, "--repo=") || (strings.HasPrefix(a, "-R") && len(a) > 2):
+			i++
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 func (n *node) unsupportedError() error {

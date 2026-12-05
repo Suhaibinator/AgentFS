@@ -413,9 +413,11 @@ func ghReviews(reviews []Review) []ghReview {
 }
 
 // exportChecks renders statusCheckRollup as gh's PullRequest.ExportData:
-// null without checks, otherwise one object per check run or status.
+// null when the pull request has no head commit (checks is nil), otherwise
+// one object per check run or status, which is [] for a head commit without
+// checks.
 func exportChecks(checks []Check) any {
-	if len(checks) == 0 {
+	if checks == nil {
 		return nil
 	}
 	out := make([]any, len(checks))

@@ -345,6 +345,28 @@ func (m *meter) check(name string, v any, in size, args []any, sizes []size) err
 		if aIsArray && bIsArray {
 			return m.chargeWork(int64(len(a)) * int64(len(b)))
 		}
+		if aIsArray {
+			return m.chargeWork(int64(len(a)))
+		}
+		s, sIsString := v.(string)
+		x, xIsString := args[0].(string)
+		if name == "contains" || name == "inside" || !sIsString || !xIsString {
+			break
+		}
+		// gojq explodes both strings into slices of boxed code points
+		// before searching, and indices returns one boxed index per
+		// match: bound both before the native allocates them.
+		allocated := float64(len(s)+len(x)) * 24
+		if name == "indices" {
+			allocated += float64(len(s)) * 24
+		}
+		if allocated > maxValue {
+			return m.tooLarge()
+		}
+		if err := m.chargeMemory(int64(allocated)); err != nil {
+			return err
+		}
+		return m.chargeWork(int64(len(s)) * int64(max(len(x), 1)) / 8)
 	case "_match":
 		s, _ := v.(string)
 		re, _ := args[0].(string)
