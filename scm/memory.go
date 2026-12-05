@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path"
 	"sort"
 	"strings"
@@ -257,9 +258,7 @@ func (m *Memory) Publish(ctx context.Context, repo, branch, parent string, chang
 		return "", err
 	}
 	s := &snapshot{files: make(map[string]memoryFile, len(base.files))}
-	for name, f := range base.files {
-		s.files[name] = f
-	}
+	maps.Copy(s.files, base.files)
 	seen := make(map[string]bool)
 	for _, change := range changes {
 		if err := validateName(change.Path); err != nil {

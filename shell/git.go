@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -412,9 +413,7 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 			state.Index[p] = node
 		}
 	}
-	for id, data := range blobs {
-		state.Blobs[id] = data
-	}
+	maps.Copy(state.Blobs, blobs)
 	return nil
 }
 
@@ -564,7 +563,7 @@ func (r gitRepo) checkout(ctx context.Context, branch string) error {
 
 func gitSubject(message string) string {
 	var subject []string
-	for _, line := range strings.Split(message, "\n") {
+	for line := range strings.SplitSeq(message, "\n") {
 		line = strings.TrimRight(line, " \t\r")
 		if line == "" {
 			if len(subject) == 0 {
@@ -583,7 +582,7 @@ func (r gitRepo) printCommit(id, message string, oneLine bool) {
 		return
 	}
 	fmt.Fprintf(r.call.Stdout, "commit %s\n\n", id)
-	for _, line := range strings.Split(strings.TrimSuffix(message, "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(message, "\n"), "\n") {
 		fmt.Fprintf(r.call.Stdout, "    %s\n", line)
 	}
 	fmt.Fprintln(r.call.Stdout)

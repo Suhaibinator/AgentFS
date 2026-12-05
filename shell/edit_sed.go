@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -105,10 +106,8 @@ parse:
 		if len(paths) == 0 {
 			return usageErrorf("-i requires at least one file")
 		}
-		for _, name := range paths {
-			if name == "-" {
-				return usageErrorf("-i requires a file path")
-			}
+		if slices.Contains(paths, "-") {
+			return usageErrorf("-i requires a file path")
 		}
 		return atomicEdit(c, func() error {
 			for _, name := range paths {

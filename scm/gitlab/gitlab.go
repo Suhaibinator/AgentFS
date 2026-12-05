@@ -287,7 +287,7 @@ func nextPage(headers http.Header) (int, error) {
 	value := headers.Get("X-Next-Page")
 	if value == "" {
 		for _, line := range headers.Values("Link") {
-			for _, link := range strings.Split(line, ",") {
+			for link := range strings.SplitSeq(line, ",") {
 				target, relation, ok := strings.Cut(strings.TrimSpace(link), ">;")
 				if !ok || !strings.Contains(relation, `rel="next"`) {
 					continue

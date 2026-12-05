@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
@@ -77,8 +78,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 				parent = path.Dir(parent)
 				ancestors = append(ancestors, parent)
 			}
-			for i := len(ancestors) - 1; i >= 0; i-- {
-				parent := ancestors[i]
+			for _, parent := range slices.Backward(ancestors) {
 				parentEntries, err := filesystem.ReadDir(ctx, parent)
 				if err != nil {
 					return nil, &ripgrepIgnoreError{fmt.Errorf("cannot check ignore files in %q: %w. Use rg --no-ignore to search without ignore rules", parent, err)}

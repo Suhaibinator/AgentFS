@@ -156,7 +156,7 @@ func (p *Provider) locate(ctx context.Context, endpoint, tree, path string) (tre
 	if path == "" {
 		return current, nil
 	}
-	for _, component := range strings.Split(path, "/") {
+	for component := range strings.SplitSeq(path, "/") {
 		if current.Type != "tree" {
 			return treeEntry{}, fs.ErrNotExist
 		}
@@ -262,7 +262,7 @@ func (p *Provider) ReadFile(ctx context.Context, repo, commit, path string) ([]b
 // configured API endpoint and retains the original query.
 func hasNext(header http.Header) bool {
 	for _, link := range header.Values("Link") {
-		for _, value := range strings.Split(link, ",") {
+		for value := range strings.SplitSeq(link, ",") {
 			if strings.HasSuffix(strings.TrimSpace(value), `rel="next"`) {
 				return true
 			}

@@ -54,7 +54,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	for _, tool := range strings.Fields("ls find tree cat head tail grep rg wc sort uniq mkdir rm mv cp sed") {
+	for tool := range strings.FieldsSeq("ls find tree cat head tail grep rg wc sort uniq mkdir rm mv cp sed") {
 		exe, err := exec.LookPath(tool)
 		if err != nil {
 			if tool == "tree" || tool == "rg" {
@@ -131,7 +131,7 @@ var fixtureLinks = map[string]string{"dir/link": "../a.txt", "dir/dangling": "no
 func compareFixtures(t *testing.T, script, reference string, normalize func(string) string, links bool, extraFiles ...fixtureFile) {
 	t.Helper()
 	for _, tool := range []string{"rg", "tree"} {
-		for _, token := range strings.Fields(reference) {
+		for token := range strings.FieldsSeq(reference) {
 			if token == tool {
 				if _, err := os.Stat(filepath.Join(unixTools, tool)); os.IsNotExist(err) {
 					t.Skipf("optional reference utility %s is unavailable", tool)

@@ -201,7 +201,7 @@ func gitSortedLines(s string) string {
 
 func gitSubjects(s string) string {
 	var subjects []string
-	for _, line := range strings.Split(strings.TrimSuffix(s, "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(s, "\n"), "\n") {
 		_, subject, _ := strings.Cut(line, " ")
 		subjects = append(subjects, subject)
 	}
@@ -212,7 +212,7 @@ func gitSubjects(s string) string {
 // carry the patch. Hunk headings can also include a heuristic section label.
 func gitPatchText(s string) string {
 	var lines []string
-	for _, line := range strings.Split(s, "\n") {
+	for line := range strings.SplitSeq(s, "\n") {
 		if strings.HasPrefix(line, "index ") {
 			continue
 		}
@@ -430,7 +430,7 @@ func TestVirtualGitLocalGeneratedIndex(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 			names := []string{"anchor", "group/item", "group/new", "plain"}
 			exists := map[string]bool{"anchor": true, "group/item": true}
-			for step := 0; step < 32; step++ {
+			for step := range 32 {
 				name := names[rng.Intn(len(names))]
 				action := rng.Intn(7)
 				label := fmt.Sprintf("step %d action %d path %q", step, action, name)
@@ -573,7 +573,7 @@ func TestVirtualGitLocalGeneratedPatch(t *testing.T) {
 	g.write("anchor", strings.Join(base, "\n")+"\n", 0o644)
 	g.compareExit("stage patch baseline", "add", "anchor")
 	g.compareExit("commit patch baseline", "commit", "-m", "patch baseline")
-	for trial := 0; trial < 12; trial++ {
+	for trial := range 12 {
 		next := make([]string, 0, len(base)+6)
 		for _, line := range base {
 			switch rng.Intn(14) {

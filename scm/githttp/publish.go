@@ -225,7 +225,7 @@ func (p *Publisher) discover(ctx context.Context, ref string) (string, error) {
 			refLine, advertised, _ := strings.Cut(line, "\x00")
 			line = refLine
 			var report bool
-			for _, capability := range strings.Fields(advertised) {
+			for capability := range strings.FieldsSeq(advertised) {
 				if capability == "report-status" {
 					report = true
 				}
@@ -317,7 +317,7 @@ func validBranch(ref string) bool {
 			return false
 		}
 	}
-	for _, segment := range strings.Split(ref, "/") {
+	for segment := range strings.SplitSeq(ref, "/") {
 		if segment == "" || strings.HasPrefix(segment, ".") || strings.HasSuffix(segment, ".lock") {
 			return false
 		}

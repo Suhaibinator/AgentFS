@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -184,7 +185,7 @@ func (v view) remoteStat(ctx context.Context, p string) (scm.Entry, error) {
 	if relative == "" {
 		return entry, nil
 	}
-	for _, part := range strings.Split(relative, "/") {
+	for part := range strings.SplitSeq(relative, "/") {
 		if !entry.Mode.IsDir() {
 			return scm.Entry{}, pathErr("stat", p, fs.ErrNotExist)
 		}
@@ -213,8 +214,7 @@ func (v view) localNode(p string) Node {
 	if v.fs.mountDir(p) {
 		return Node{Kind: Dir}
 	}
-	for i := len(v.layers) - 1; i >= 0; i-- {
-		nodes := v.layers[i]
+	for _, nodes := range slices.Backward(v.layers) {
 		if ancestorKind(nodes, p, File) {
 			return Node{Kind: Delete}
 		}

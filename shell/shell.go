@@ -243,12 +243,10 @@ func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 	if err == nil {
 		return 0, nil
 	}
-	var exit exitError
-	if errors.As(err, &exit) {
+	if exit, ok := errors.AsType[exitError](err); ok {
 		return int(exit), nil
 	}
-	var usage usageError
-	if errors.As(err, &usage) {
+	if _, ok := errors.AsType[usageError](err); ok {
 		if form := commandForms[name]; form != "" {
 			err = fmt.Errorf("%w (supported form: %s)", err, form)
 		}

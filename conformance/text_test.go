@@ -160,7 +160,7 @@ func TestUnixTextPipelineSweep(t *testing.T) {
 	random := rand.New(rand.NewSource(24683))
 	sources := []string{"cat a.txt", "cat b.txt | sort", "cat a.txt b.txt | sort", "cat b.txt a.txt", "cat empty", "echo 'x\n\nx\n0\n0.00\n-2\n+2'", "echo 'beta\nbeta'", "echo 'alpha\nbeta\nAlpha\ngamma\nalpha'"}
 	filters := []string{"head -1", "tail -2", "sort", "sort -r", "sort -n", "sort -nu", "uniq", normalizedUniqCount, "uniq -d", "uniq -u", "grep -in alpha", "grep -Fv beta", "grep -c '^$'", "rg -n 'alpha|beta'", "rg -Fv beta", "sed 's/a/A/g'", "sed -n '1p;$p'"}
-	for i := 0; i < 96; i++ {
+	for i := range 96 {
 		script := sources[random.Intn(len(sources))]
 		for stages := 1 + random.Intn(3); stages > 0; stages-- {
 			script += " | " + filters[random.Intn(len(filters))]
@@ -210,7 +210,7 @@ func TestUnixTextSearchSweep(t *testing.T) {
 	}
 	flags := []string{"", "-n", "-i", "-v", "-F", "-c", "-l", "-q", "-w", "-x", "-H", "-vx", "-inx"}
 	operands := []string{"a.txt", "b.txt", "empty", "a.txt b.txt", "a.txt a.txt", "- b.txt < a.txt", "< b.txt"}
-	for i := 0; i < 108; i++ {
+	for i := range 108 {
 		probe := probes[random.Intn(len(probes))]
 		flag := flags[random.Intn(len(flags))]
 		if probe.tool == "grep -E" && flag == "-F" {
@@ -284,7 +284,7 @@ func TestUnixNumericSortSweep(t *testing.T) {
 	random := rand.New(rand.NewSource(71503))
 	values := []string{"-99999999999999999999999999", "-12345678.456", "-0.009", "-0", "-.9", " +32", "0", ".03", "01.0", "1a", "  \t1b", "8.007", "2.5 text", "1.000", "junk", "18446744073709551615.1", "18446744073709551615.2", ""}
 	flags := []string{"-n", "-nr", "-nu", "-nru"}
-	for i := 0; i < 48; i++ {
+	for i := range 48 {
 		var lines []string
 		for range 9 {
 			lines = append(lines, values[random.Intn(len(values))])

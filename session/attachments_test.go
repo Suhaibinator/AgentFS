@@ -54,7 +54,7 @@ func TestPrivateAttachmentsRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for attempt := 0; attempt < 2; attempt++ {
+			for range 2 {
 				id, err := adapter.Put(ctx, scope, kind, data)
 				if err != nil || id != 19 {
 					t.Fatalf("Put() = %d, %v", id, err)

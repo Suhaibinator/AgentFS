@@ -121,11 +121,9 @@ func TestInstallationAuthAndRefresh(t *testing.T) {
 	}
 	var readers sync.WaitGroup
 	for range 8 {
-		readers.Add(1)
-		go func() {
-			defer readers.Done()
+		readers.Go(func() {
 			resolve()
-		}()
+		})
 	}
 	readers.Wait()
 	if got := exchanges.Load(); got != 1 {

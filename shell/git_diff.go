@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -78,8 +79,8 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 	state := r.call.FS.State
 	pending := state.Pending[r.root]
 	localIndex := -1
-	for i := len(pending) - 1; i >= 0; i-- {
-		if (ref == "HEAD" && i == len(pending)-1) || (ref != "" && strings.HasPrefix(pending[i].ID, ref)) {
+	for i, p := range slices.Backward(pending) {
+		if (ref == "HEAD" && i == len(pending)-1) || (ref != "" && strings.HasPrefix(p.ID, ref)) {
 			if localIndex >= 0 {
 				return fmt.Errorf("ambiguous commit %q", ref)
 			}
@@ -146,8 +147,8 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 }
 
 func (r gitRepo) localFile(ctx context.Context, commits []vfs.LocalCommit, p string) (gitFile, error) {
-	for i := len(commits) - 1; i >= 0; i-- {
-		if node, ok := commits[i].Changes[p]; ok {
+	for _, commit := range slices.Backward(commits) {
+		if node, ok := commit.Changes[p]; ok {
 			return r.nodeFile(node)
 		}
 	}

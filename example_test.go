@@ -48,12 +48,12 @@ func ExampleService_Exec() {
 	}
 
 	first := run("search", agentfs.Request{
-		Command:       "cd /backend && rg -n TODO README.md",
-		OutputOptions: agentfs.OutputOptions{Limit: 6},
+		Command: "cd /backend && rg -n TODO README.md",
+		Limit:   6,
 	})
 	next := run("page", agentfs.Request{
-		OutputID:      first.OutputID,
-		OutputOptions: agentfs.OutputOptions{Offset: first.NextOffset},
+		OutputID: first.OutputID,
+		Offset:   first.NextOffset,
 	})
 	fmt.Print(first.Output, next.Output)
 	fmt.Print(run("cwd", agentfs.Request{Command: "pwd"}).Output)

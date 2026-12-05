@@ -25,9 +25,7 @@ func TestMemoryConcurrentApplyCommitsOneReceipt(t *testing.T) {
 	start := make(chan struct{})
 	var workers sync.WaitGroup
 	for range 16 {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			<-start
 			result, err := store.Apply(ctx, scope, "key", "digest", update)
 			if string(result) != "receipt" || err != nil {
@@ -36,7 +34,7 @@ func TestMemoryConcurrentApplyCommitsOneReceipt(t *testing.T) {
 			if len(result) > 0 {
 				result[0] = 'X'
 			}
-		}()
+		})
 	}
 	close(start)
 	workers.Wait()

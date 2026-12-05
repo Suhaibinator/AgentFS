@@ -63,7 +63,7 @@ func buildPack(ctx context.Context, parent string, changes []scm.Change, authorN
 			return "", nil, fmt.Errorf("invalid change path %q: %w", change.Path, fs.ErrInvalid)
 		}
 		node := root
-		for _, component := range strings.Split(change.Path, "/") {
+		for component := range strings.SplitSeq(change.Path, "/") {
 			if strings.EqualFold(component, ".git") {
 				return "", nil, fmt.Errorf("invalid Git path %q: %w", change.Path, fs.ErrInvalid)
 			}
