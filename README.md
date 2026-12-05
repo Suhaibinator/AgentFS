@@ -184,9 +184,9 @@ service := &agentfs.Service{Shell: engine /* ... */}
 | Commands | Behavior |
 | --- | --- |
 | `gh pr list`, `view`, `diff`, `checks`, `status` | Read pull requests. `gh pr checks` exits 8 while checks are pending and 1 when one fails. |
-| `gh pr create`, `edit`, `ready`, `comment`, `review` | Allowed by default. Text comes from flags or `--body-file`. |
-| `gh pr merge`, `close`, `reopen` | The host must enable each one with `Config.Enable`. |
-| `gh pr checkout` | Switches the current mount to the pull request's branch, as `git checkout` does. |
+| `gh pr create`, `edit`, `ready`, `comment`, `review` | Allowed by default. Text comes from flags or `--body-file` (a file of the virtual filesystem, or `-` for standard input). `gh pr create` refuses while the mount has unpushed commits, and heads in forks are not supported. |
+| `gh pr merge`, `close`, `reopen` | The host must enable each one with `Config.Enable`; `pr merge --admin`, `pr merge --delete-branch` and `pr close --delete-branch` need their own entry. `--auto` is not supported. |
+| `gh pr checkout` | Switches the current mount to the pull request's branch, as `git checkout` does. Pull requests from forks are refused. |
 | `gh issue list`, `view`, `create`, `comment`, `close`, `reopen` | `close` and `reopen` need host enablement. |
 | `gh repo view`, `gh run list`, `gh run view`, `gh api` | Read-only. `gh api` sends GET requests to repository paths only. |
 | `gh auth status`, `gh version`, `gh help` | `gh auth status` shows the account and credential type, never the credential. `gh auth token` is refused. |
