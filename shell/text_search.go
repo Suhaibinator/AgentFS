@@ -75,6 +75,8 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			arg = "-a"
 		case "--invert-match":
 			arg = "-v"
+		case "--only-matching":
+			arg = "-o"
 		case "--count":
 			arg = "-c"
 		case "--files-with-matches":
@@ -116,7 +118,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			if ripgrep {
 				allowed += "IsU"
 			} else {
-				allowed += "rRE"
+				allowed += "rREo"
 			}
 			if !strings.ContainsRune(allowed, rune(flag)) {
 				return options, usageErrorf("unsupported option %s", arg)
@@ -265,6 +267,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		return writeText(c.Stdout, rgUsage)
 	}
 	flags := options.flags
+	needPositions := flags['o'] && !flags['v'] && !flags['q'] && !flags['l'] && !flags['c']
 	var expressions []string
 	utf8Locale := true
 	if ripgrep {
@@ -303,10 +306,17 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			}
 		}
 	}
+	// A single alternation chooses the earliest, longest POSIX match
+	// across all -e patterns before advancing, including overlapping ones.
+	if needPositions && len(expressions) > 1 {
+		expressions = []string{strings.Join(expressions, "|")}
+	}
 	var patterns []*lineRegexp
 	for _, pattern := range expressions {
 		if flags['x'] {
 			pattern = "^(?:" + pattern + ")$"
+		} else if flags['w'] && needPositions {
+			pattern = wordMarker(previousNonWordAssertion, 0) + "(?:" + pattern + ")" + wordMarker(nextNonWordAssertion, 0)
 		} else if flags['w'] {
 			word := "[:alnum:]_"
 			if ripgrep {
@@ -323,11 +333,16 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				pattern = "(?i)" + pattern
 			}
 			compiled, err = compileLineRegexp(pattern, unicodeWordRune)
+		} else if utf8Locale {
+			compiled, err = compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true, needPositions)
 		} else {
-			compiled, err = compilePOSIXLineRegexp(pattern, utf8Locale)
+			compiled, err = compileLineRegexpMode(pattern, asciiWordRune, true, false, needPositions)
 		}
 		if err != nil {
 			return failure(err)
+		}
+		if needPositions {
+			compiled.Longest()
 		}
 		patterns = append(patterns, compiled)
 	}
@@ -423,6 +438,22 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				prefix := header
 				if flags['n'] {
 					prefix += strconv.Itoa(i+1) + ":"
+				}
+				if needPositions {
+					err := patterns[0].visitMatches(ctx, line, func(start, end int) error {
+						if start == end {
+							return nil
+						}
+						printed = true
+						return output(prefix + line[start:end] + "\n")
+					})
+					if err != nil {
+						return printed, true, err
+					}
+					continue
+				}
+				if flags['o'] {
+					continue // GNU grep selects inverted lines without printing their text.
 				}
 				printed = true
 				if err := output(prefix + line + "\n"); err != nil {

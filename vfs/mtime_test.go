@@ -117,3 +117,32 @@ func TestVirtualModificationTimesRollbackAndClone(t *testing.T) {
 		t.Fatal("state clone shares the modification map")
 	}
 }
+
+func TestTouchMountedEntryDoesNotCopyContent(t *testing.T) {
+	ctx := t.Context()
+	repo := scm.NewMemory()
+	commit, err := repo.Seed("workspace", "main", map[string][]byte{"file": []byte("original")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := vfs.NewState()
+	state.Mounts["/repo"] = vfs.Mount{Provider: "memory", Repository: "workspace", Commit: commit}
+	workspace, err := vfs.Open(state, map[string]scm.Provider{"memory": repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.Touch(ctx, "/repo/file", true); err != nil {
+		t.Fatal(err)
+	}
+	stamp, err := workspace.ModTime(ctx, "/repo/file")
+	if err != nil || stamp.IsZero() {
+		t.Fatalf("mounted entry was not touched: %v, error %v", stamp, err)
+	}
+	if len(state.Overlay) != 0 || len(state.Blobs) != 0 {
+		t.Fatalf("touch copied mounted content: overlay %v, blobs %d", state.Overlay, len(state.Blobs))
+	}
+	data, err := repo.ReadFile(ctx, "workspace", commit, "file")
+	if err != nil || string(data) != "original" {
+		t.Fatalf("touch changed mounted content: %q, error %v", data, err)
+	}
+}
