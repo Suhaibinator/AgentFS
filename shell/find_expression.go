@@ -1,0 +1,557 @@
+package shell
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Suhaibinator/AgentFS/scm"
+	"mvdan.cc/sh/v3/pattern"
+)
+
+type findExpression func(*findEntry) (bool, error)
+
+type findParser struct {
+	call                                       *Call
+	args                                       []string
+	minDepth, maxDepth                         int
+	explicitAction, depthFirst, prune, deletes bool
+	execs                                      []*findExec
+	newer                                      []*findNewer
+}
+
+type findEntry struct {
+	ctx    context.Context
+	target string
+	node   scm.Entry
+	pruned bool
+	walker *findWalker
+}
+
+type findWalker struct {
+	parser *findParser
+	expr   findExpression
+	failed bool
+}
+
+func find(ctx context.Context, call *Call) error {
+	args := call.Args
+	if len(args) > 0 && args[0] == "--" {
+		args = args[1:]
+	}
+	var roots []string
+	for len(args) > 0 && !strings.HasPrefix(args[0], "-") && args[0] != "!" && args[0] != "(" && args[0] != ")" {
+		roots = append(roots, args[0])
+		args = args[1:]
+	}
+	if len(roots) == 0 {
+		roots = []string{"."}
+	}
+
+	p := &findParser{call: call, args: args, maxDepth: -1}
+	var expr findExpression = findTrue
+	if len(args) != 0 {
+		var err error
+		expr, err = p.or(0)
+		if err != nil {
+			return err
+		}
+		if len(p.args) != 0 {
+			return usageErrorf("unexpected expression %q", p.args[0])
+		}
+	}
+	if p.deletes && p.prune && !p.depthFirst {
+		return usageErrorf("-delete implies -depth, which disables -prune. Add -depth to run this expression anyway")
+	}
+	p.depthFirst = p.depthFirst || p.deletes
+	for _, newer := range p.newer {
+		var err error
+		newer.referenceTime, err = call.FS.ModTime(ctx, newer.reference)
+		if err != nil {
+			return err
+		}
+	}
+
+	w := findWalker{parser: p, expr: expr}
+	for _, root := range roots {
+		entry, err := call.FS.Stat(ctx, root)
+		if err != nil {
+			if err := w.diagnostic(ctx, err); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := w.walk(ctx, root, entry, 0); err != nil {
+			return err
+		}
+	}
+	for _, action := range p.execs {
+		if err := action.flush(ctx, &w); err != nil {
+			return err
+		}
+	}
+	if w.failed {
+		return Exit(1)
+	}
+	return nil
+}
+
+func (p *findParser) peek() string {
+	if len(p.args) == 0 {
+		return ""
+	}
+	return p.args[0]
+}
+
+func (p *findParser) take() string {
+	value := p.args[0]
+	p.args = p.args[1:]
+	return value
+}
+
+func (p *findParser) or(depth int) (findExpression, error) {
+	first, err := p.and(depth)
+	if err != nil || (p.peek() != "-o" && p.peek() != "-or") {
+		return first, err
+	}
+	arms := []findExpression{first}
+	for p.peek() == "-o" || p.peek() == "-or" {
+		p.take()
+		next, err := p.and(depth)
+		if err != nil {
+			return nil, err
+		}
+		arms = append(arms, next)
+	}
+	return func(e *findEntry) (bool, error) {
+		for _, arm := range arms {
+			if matched, err := arm(e); err != nil || matched {
+				return matched, err
+			}
+		}
+		return false, nil
+	}, nil
+}
+
+func (p *findParser) and(depth int) (findExpression, error) {
+	first, err := p.unary(depth)
+	if err != nil {
+		return nil, err
+	}
+	tests := []findExpression{first}
+	for len(p.args) != 0 {
+		switch p.peek() {
+		case ")", "-o", "-or":
+			return findAll(tests), nil
+		case "-a", "-and":
+			p.take()
+		}
+		next, err := p.unary(depth)
+		if err != nil {
+			return nil, err
+		}
+		tests = append(tests, next)
+	}
+	return findAll(tests), nil
+}
+
+func findAll(tests []findExpression) findExpression {
+	if len(tests) == 1 {
+		return tests[0]
+	}
+	return func(e *findEntry) (bool, error) {
+		for _, test := range tests {
+			if matched, err := test(e); err != nil || !matched {
+				return matched, err
+			}
+		}
+		return true, nil
+	}
+}
+
+func (p *findParser) unary(depth int) (findExpression, error) {
+	if depth >= 64 {
+		return nil, usageErrorf("find expression nesting exceeds 64 levels")
+	}
+	if len(p.args) == 0 {
+		return nil, usageErrorf("expected a find expression")
+	}
+	option := p.take()
+	switch option {
+	case "-not", "!":
+		test, err := p.unary(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		return func(e *findEntry) (bool, error) {
+			matched, err := test(e)
+			return !matched, err
+		}, nil
+	case "(":
+		test, err := p.or(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		if p.peek() != ")" {
+			return nil, usageErrorf("expected ')' to close find expression")
+		}
+		p.take()
+		return test, nil
+	case "-print", "-print0":
+		p.explicitAction = true
+		separator := "\n"
+		if option == "-print0" {
+			separator = "\x00"
+		}
+		return func(e *findEntry) (bool, error) {
+			return true, writeText(p.call.Stdout, e.target+separator)
+		}, nil
+	case "-prune":
+		p.prune = true
+		return func(e *findEntry) (bool, error) { e.pruned = true; return true, nil }, nil
+	case "-depth":
+		p.depthFirst = true
+		return findTrue, nil
+	case "-delete":
+		p.explicitAction, p.deletes = true, true
+		return findDelete, nil
+	case "-empty":
+		return findEmpty, nil
+	case "-exec":
+		p.explicitAction = true
+		return p.exec()
+	case "-true":
+		return findTrue, nil
+	case "-false":
+		return func(*findEntry) (bool, error) { return false, nil }, nil
+	case "-name", "-iname", "-path", "-ipath", "-type", "-mindepth", "-maxdepth", "-size", "-newer":
+		if len(p.args) == 0 {
+			return nil, usageErrorf("%s requires an argument", option)
+		}
+		return p.predicate(option, p.take())
+	default:
+		return nil, usageErrorf("unsupported expression %q", option)
+	}
+}
+
+func (p *findParser) predicate(option, value string) (findExpression, error) {
+	switch option {
+	case "-name", "-iname", "-path", "-ipath":
+		basename := option == "-name" || option == "-iname"
+		mode := pattern.EntireString | pattern.NoGlobStar
+		if option == "-iname" || option == "-ipath" {
+			mode |= pattern.NoGlobCase
+		}
+		matcher, err := compileFindPattern(value, mode, usesUTF8Locale(p.call.FS.State.Env))
+		if err != nil {
+			return nil, usageErrorf("invalid %s pattern %q: %v", option, value, err)
+		}
+		return func(e *findEntry) (bool, error) {
+			name := e.target
+			if basename {
+				name = path.Base(name)
+			}
+			return matcher.MatchString(name), nil
+		}, nil
+	case "-type":
+		mode, err := findType(value)
+		if err != nil {
+			return nil, err
+		}
+		return func(e *findEntry) (bool, error) { return e.node.Mode.Type() == mode, nil }, nil
+	case "-mindepth", "-maxdepth":
+		depth, err := parseDepth(option, value)
+		if err != nil {
+			return nil, err
+		}
+		if option == "-mindepth" {
+			p.minDepth = depth
+		} else {
+			p.maxDepth = depth
+		}
+		return findTrue, nil
+	case "-size":
+		return findSize(value)
+	case "-newer":
+		newer := &findNewer{reference: value}
+		p.newer = append(p.newer, newer)
+		return newer.matches, nil
+	default:
+		panic("unrecognized find predicate")
+	}
+}
+
+func findTrue(*findEntry) (bool, error) { return true, nil }
+
+func findType(value string) (fs.FileMode, error) {
+	switch value {
+	case "d":
+		return fs.ModeDir, nil
+	case "f":
+		return 0, nil
+	case "l":
+		return fs.ModeSymlink, nil
+	case "c":
+		return fs.ModeDevice | fs.ModeCharDevice, nil
+	default:
+		return 0, usageErrorf("unsupported file type %q", value)
+	}
+}
+
+var unicodeFindClasses = strings.NewReplacer(
+	"[:alpha:]", "\\pL", "[:alnum:]", "\\pL\\p{Nd}",
+	"[:upper:]", "\\p{Lu}", "[:lower:]", "\\p{Ll}",
+	"[:word:]", "\\pL\\p{Nd}_",
+)
+
+func compileFindPattern(value string, mode pattern.Mode, unicodeClasses bool) (*regexp.Regexp, error) {
+	expression, err := pattern.Regexp(value, mode)
+	if err != nil {
+		return nil, err
+	}
+	if unicodeClasses {
+		expression = unicodeFindClasses.Replace(expression)
+	}
+	return regexp.Compile(expression)
+}
+
+func findEmpty(e *findEntry) (bool, error) {
+	filesystem := e.walker.parser.call.FS
+	if e.node.Mode.IsDir() {
+		children, err := filesystem.ReadDir(e.ctx, e.target)
+		return err == nil && len(children) == 0, err
+	}
+	if !e.node.Mode.IsRegular() {
+		return false, nil
+	}
+	data, err := filesystem.ReadFile(e.ctx, e.target)
+	return err == nil && len(data) == 0, err
+}
+
+func findSize(value string) (findExpression, error) {
+	input := value
+	comparison := byte('=')
+	if len(value) > 0 && (value[0] == '+' || value[0] == '-') {
+		comparison, value = value[0], value[1:]
+	}
+	unit := uint64(512)
+	if len(value) > 0 {
+		units := map[byte]uint64{'b': 512, 'c': 1, 'w': 2, 'k': 1 << 10, 'M': 1 << 20, 'G': 1 << 30, 'T': 1 << 40, 'P': 1 << 50}
+		if size, ok := units[value[len(value)-1]]; ok {
+			unit, value = size, value[:len(value)-1]
+		}
+	}
+	target, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return nil, usageErrorf("invalid -size argument %q", input)
+	}
+	return func(e *findEntry) (bool, error) {
+		var bytes uint64
+		if e.node.Mode.IsRegular() || e.node.Mode.Type() == fs.ModeSymlink {
+			data, err := e.walker.parser.call.FS.ReadBlob(e.ctx, e.target)
+			if err != nil {
+				return false, err
+			}
+			bytes = uint64(len(data))
+		}
+		size := (bytes + unit - 1) / unit
+		switch comparison {
+		case '+':
+			return size > target, nil
+		case '-':
+			return size < target, nil
+		default:
+			return size == target, nil
+		}
+	}, nil
+}
+
+type findNewer struct {
+	reference     string
+	referenceTime time.Time
+}
+
+func (n *findNewer) matches(e *findEntry) (bool, error) {
+	modified, err := e.walker.parser.call.FS.ModTime(e.ctx, e.target)
+	return modified.After(n.referenceTime), err
+}
+
+func findDelete(e *findEntry) (bool, error) {
+	filesystem := e.walker.parser.call.FS
+	if e.node.Mode.IsDir() {
+		children, err := filesystem.ReadDir(e.ctx, e.target)
+		if err != nil {
+			return false, err
+		}
+		if len(children) != 0 {
+			err := fmt.Errorf("cannot delete %q: directory not empty", e.target)
+			return false, e.walker.diagnostic(e.ctx, err)
+		}
+		// Native find leaves the starting '.' directory in place.
+		if path.Clean(e.target) == "." {
+			return true, nil
+		}
+	}
+	if err := filesystem.Remove(e.ctx, e.target, e.node.Mode.IsDir()); err != nil {
+		return false, e.walker.diagnostic(e.ctx, err)
+	}
+	return true, nil
+}
+
+func (w *findWalker) walk(ctx context.Context, target string, node scm.Entry, depth int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p := w.parser
+	e := &findEntry{ctx: ctx, target: target, node: node, walker: w}
+	visit := func() error {
+		if depth < p.minDepth {
+			return nil
+		}
+		match, err := w.expr(e)
+		if err != nil {
+			return err
+		}
+		if match && !p.explicitAction {
+			return writeText(p.call.Stdout, target+"\n")
+		}
+		return nil
+	}
+	if !p.depthFirst {
+		if err := visit(); err != nil {
+			return err
+		}
+	}
+	if node.Mode.IsDir() && (p.depthFirst || !e.pruned) && (p.maxDepth < 0 || depth < p.maxDepth) {
+		children, err := p.call.FS.ReadDir(ctx, target)
+		if err != nil {
+			return w.diagnostic(ctx, err)
+		}
+		prefix := target
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		for _, child := range children {
+			if err := w.walk(ctx, prefix+child.Name, child, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	if p.depthFirst {
+		return visit()
+	}
+	return nil
+}
+
+func (w *findWalker) diagnostic(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isLimitError(err) {
+		return err
+	}
+	w.failed = true
+	return writeText(w.parser.call.Stderr, fmt.Sprintf("find: %v\n", err))
+}
+
+type findExec struct {
+	template   []string
+	batch      []string
+	batchBytes int
+	plus       bool
+}
+
+func (p *findParser) exec() (findExpression, error) {
+	end := -1
+	for i, arg := range p.args {
+		if arg == ";" || arg == "+" && i > 0 && p.args[i-1] == "{}" {
+			end = i
+			break
+		}
+	}
+	if end <= 0 {
+		return nil, usageErrorf("-exec requires a registered command and a terminating ';' or '{} +'")
+	}
+	template, plus := p.args[:end], p.args[end] == "+"
+	p.args = p.args[end+1:]
+	if p.call.shell == nil || p.call.shell.engine.Commands[template[0]] == nil {
+		return nil, usageErrorf("-exec command %q is not registered", template[0])
+	}
+	if strings.Contains(template[0], "{}") {
+		return nil, usageErrorf("-exec requires a fixed command name")
+	}
+	action := &findExec{template: template, plus: plus}
+	if plus {
+		if len(template) < 2 || template[len(template)-1] != "{}" ||
+			slices.ContainsFunc(template[:len(template)-1], func(arg string) bool { return strings.Contains(arg, "{}") }) {
+			return nil, usageErrorf("-exec ... + requires one '{}' immediately before '+'")
+		}
+		action.template = template[:len(template)-1]
+		p.execs = append(p.execs, action)
+	}
+	return action.run, nil
+}
+
+func (a *findExec) run(e *findEntry) (bool, error) {
+	if !a.plus {
+		args := make([]string, len(a.template))
+		remaining := maxExpansionBytes
+		for i, arg := range a.template {
+			length := len(arg) + strings.Count(arg, "{}")*(len(e.target)-2) + 1
+			if length > remaining {
+				return false, fmt.Errorf("find -exec arguments exceed %d bytes", maxExpansionBytes)
+			}
+			remaining -= length
+			args[i] = strings.ReplaceAll(arg, "{}", e.target)
+		}
+		status, err := e.walker.invoke(e.ctx, args)
+		return status == 0, err
+	}
+	if a.batchBytes+len(e.target)+1 > 128<<10 && len(a.batch) > 0 {
+		if err := a.flush(e.ctx, e.walker); err != nil {
+			return false, err
+		}
+	}
+	a.batch = append(a.batch, e.target)
+	a.batchBytes += len(e.target) + 1
+	return true, nil
+}
+
+func (a *findExec) flush(ctx context.Context, w *findWalker) error {
+	if len(a.batch) == 0 {
+		return nil
+	}
+	args := make([]string, 0, len(a.template)+len(a.batch))
+	args = append(args, a.template...)
+	args = append(args, a.batch...)
+	clear(a.batch)
+	a.batch, a.batchBytes = a.batch[:0], 0
+	status, err := w.invoke(ctx, args)
+	if err == nil && status != 0 {
+		w.failed = true
+	}
+	return err
+}
+
+func (w *findWalker) invoke(ctx context.Context, args []string) (int, error) {
+	r := w.parser.call.shell
+	if err := r.budget.take(ctx); err != nil {
+		return 1, err
+	}
+	child, restore := r.subshell()
+	defer restore()
+	if err := child.enter(); err != nil {
+		return 1, err
+	}
+	call := *w.parser.call
+	call.shell = child
+	call.Args = args
+	return subshellStatus(child.engine.invoke(ctx, &call))
+}

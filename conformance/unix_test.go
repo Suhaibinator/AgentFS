@@ -378,6 +378,7 @@ func runOracle(t *testing.T, c oracleCase) {
 			continue
 		}
 		virtual, providers := virtualFixtureFiles(t, ctx, mounted, links, files)
+		virtual.State.Env["LC_ALL"] = locale
 		var gotOut, gotErr capture
 		calls := c.calls
 		if len(calls) == 0 {

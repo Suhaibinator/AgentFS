@@ -83,9 +83,10 @@ func testBinary(left, operator, right string) (matched, recognized bool, err err
 		return left < right, true, nil
 	case ">":
 		return left > right, true, nil
-	case "-eq", "-ne", "-lt", "-le", "-gt", "-ge":
 	default:
-		return false, false, nil
+		if !integerTestOperator(operator) {
+			return false, false, nil
+		}
 	}
 	a, err := testInteger(left)
 	if err != nil {
@@ -112,6 +113,15 @@ func testBinary(left, operator, right string) (matched, recognized bool, err err
 	return matched, true, nil
 }
 
+func integerTestOperator(operator string) bool {
+	switch operator {
+	case "-eq", "-ne", "-lt", "-le", "-gt", "-ge":
+		return true
+	default:
+		return false
+	}
+}
+
 func testInteger(value string) (int64, error) {
 	number, err := strconv.ParseInt(strings.Trim(value, " \t\n\r\v\f"), 10, 64)
 	if err != nil {
@@ -120,14 +130,23 @@ func testInteger(value string) (int64, error) {
 	return number, nil
 }
 
+func unaryTestOperator(operator string) bool {
+	switch operator {
+	case "-n", "-z", "-e", "-f", "-d", "-h", "-L", "-r", "-w", "-x", "-s", "-c":
+		return true
+	default:
+		return false
+	}
+}
+
 func testUnary(ctx context.Context, workspace *vfs.FS, operator, value string) (bool, error) {
 	switch operator {
 	case "-n":
 		return value != "", nil
 	case "-z":
 		return value == "", nil
-	case "-e", "-f", "-d", "-h", "-L", "-r", "-w", "-x", "-s", "-c":
-	default:
+	}
+	if !unaryTestOperator(operator) {
 		return false, fmt.Errorf("unsupported unary operator %q", operator)
 	}
 	entry, err := workspace.Stat(ctx, value)

@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"path"
 	"slices"
 	"sort"
 	"strconv"
@@ -504,6 +503,7 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 		return fmt.Errorf("missing git add path. %s", gitAddUsage)
 	}
 	scopes := make([]string, 0, len(args))
+	var globs []gitAddGlob
 	directoryOnly := make(map[string]bool)
 	literal, all := false, false
 	for _, arg := range args {
@@ -529,6 +529,14 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 			return fmt.Errorf("path outside Git mount: %s", arg)
 		}
 		needsDirectory := strings.HasSuffix(arg, "/") || strings.HasSuffix(arg, "/.")
+		glob, err := r.addGlob(arg, p, needsDirectory)
+		if err != nil {
+			return err
+		}
+		if glob != nil {
+			globs = append(globs, *glob)
+			continue
+		}
 		if previous, ok := directoryOnly[p]; ok {
 			directoryOnly[p] = previous || needsDirectory
 			continue
@@ -536,7 +544,7 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 		directoryOnly[p] = needsDirectory
 		scopes = append(scopes, p)
 	}
-	if len(scopes) == 0 {
+	if len(scopes) == 0 && len(globs) == 0 {
 		if !all {
 			return fmt.Errorf("missing git add path. %s", gitAddUsage)
 		}
@@ -552,11 +560,7 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 			}
 			// A selected child can replace an ancestor file only if the child
 			// exists in the working tree. A missing child stages removal alone.
-			for p := path.Dir(scope); p != r.root && r.owns(p); p = path.Dir(p) {
-				if _, changed := state.Overlay[p]; changed || state.Index[p].Kind == vfs.File {
-					paths[p] = vfs.Node{}
-				}
-			}
+			r.addAncestors(paths, scope)
 			continue
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -591,6 +595,11 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 	// that names an ignored path, or a path inside an ignored directory,
 	// is reported after the other paths are staged.
 	ignores := r.ignores()
+	for _, glob := range globs {
+		if err := r.addGlobPaths(ctx, glob, paths, ignores); err != nil {
+			return err
+		}
+	}
 	reported := make(map[string]bool)
 	for _, scope := range scopes {
 		entry, err := r.call.FS.Stat(ctx, scope)
@@ -796,6 +805,11 @@ func (r gitRepo) checkout(ctx context.Context, branch string) error {
 			for p := range state.Overlay {
 				if r.owns(p) {
 					delete(state.Overlay, p)
+				}
+			}
+			for p := range state.Modified {
+				if r.owns(p) {
+					delete(state.Modified, p)
 				}
 			}
 			fmt.Fprintf(r.call.Stdout, "Switched to branch %q\n", branch)

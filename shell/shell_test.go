@@ -146,7 +146,7 @@ func TestUnsupportedShellSyntaxIsRejectedBeforeExecution(t *testing.T) {
 		{"function keyword", "function f { echo example; }", "functions"},
 		{"parenthesis group", "(echo example)", "grouping"},
 		{"negation", "! true", "Use ||"},
-		{"extended test", "[[ example == example ]]", "extended shell tests"},
+		{"unsupported extended test operator", "[[ -o nounset ]]", "test operator"},
 		{"background", "echo example&", "Use ; or &&"},
 		{"arbitrary descriptor", "echo example 12>extra", "redirection \"12>\""},
 		{"combined output", "echo example&>extra", "redirection \"&>\""},

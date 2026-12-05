@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -267,20 +266,28 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	flags := options.flags
 	var expressions []string
-	wordRune := asciiWordRune
+	utf8Locale := true
 	if ripgrep {
-		wordRune = unicodeWordRune
 		pattern, err := ripgrepPattern(options.patterns, flags['F'])
 		if err != nil {
 			return failure(err)
 		}
 		expressions = append(expressions, pattern)
 	} else {
-		dialect := posixDialect{extended: flags['E'], backreferenceHint: "Use grep -F for literal text"}
+		if c.FS != nil && c.FS.State != nil {
+			utf8Locale = usesUTF8Locale(c.FS.State.Env)
+		}
+		var warnings []string
+		dialect := posixDialect{
+			extended: flags['E'], gnuGrep: true,
+			byteMode: !utf8Locale, unicodeClasses: utf8Locale, ignoreCase: flags['i'],
+			backreferenceHint: "Use grep -F for literal text",
+			warning:           func(message string) { warnings = append(warnings, message) },
+		}
 		for _, argument := range options.patterns {
 			for pattern := range strings.SplitSeq(argument, "\n") {
 				if flags['F'] {
-					pattern = regexp.QuoteMeta(pattern)
+					pattern = posixFixedPattern(pattern, utf8Locale, flags['i'])
 				} else {
 					var err error
 					if pattern, err = translatePOSIX(pattern, dialect); err != nil {
@@ -288,6 +295,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					}
 				}
 				expressions = append(expressions, pattern)
+			}
+		}
+		for _, warning := range warnings {
+			if err := writeText(c.Stderr, "grep: warning: "+warning+"\n"); err != nil {
+				return err
 			}
 		}
 	}
@@ -299,14 +311,21 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			word := "[:alnum:]_"
 			if ripgrep {
 				word = ripgrepWordClass
+			} else if utf8Locale {
+				word = `\p{L}\p{Nd}_`
 			}
 			delimiter := "[^" + word + "]"
 			pattern = "(?:^|" + delimiter + ")(?:" + pattern + ")(?:$|" + delimiter + ")"
 		}
-		if flags['i'] {
-			pattern = "(?i)" + pattern
+		var compiled *lineRegexp
+		if ripgrep {
+			if flags['i'] {
+				pattern = "(?i)" + pattern
+			}
+			compiled, err = compileLineRegexp(pattern, unicodeWordRune)
+		} else {
+			compiled, err = compilePOSIXLineRegexp(pattern, utf8Locale)
 		}
-		compiled, err := compileLineRegexp(pattern, wordRune)
 		if err != nil {
 			return failure(err)
 		}
@@ -321,6 +340,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		paths = []string{"-"}
 	}
 	matched := false
+	searched := false
 	var outputErr error
 	output := func(value string) error {
 		outputErr = writeText(c.Stdout, value)
@@ -337,6 +357,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	// search reads one input. It returns stopTextSearch when -q has found a
 	// match, which ends the whole search.
 	search := func(name string, data []byte, prefix bool, mode binarySearch, streamed bool) error {
+		searched = true
 		header := ""
 		if !flags['h'] && (prefix || flags['H']) {
 			header = name + ":"
@@ -572,6 +593,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	if searchFailure != nil {
 		return searchFailure
+	}
+	if ripgrep && len(options.paths) == 0 && !searched {
+		return failure(errors.New("No files were searched. Check ignore rules or use --no-ignore and --hidden"))
 	}
 	if !matched {
 		return Exit(1)

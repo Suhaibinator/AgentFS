@@ -24,7 +24,7 @@ var commandForms = map[string]string{
 	"cd":          "cd [-LP] [PATH|-]",
 	"ls":          "ls [-1aAdl] [PATH ...]",
 	"tree":        "tree [-ad] [-L DEPTH] [PATH ...]",
-	"find":        "find [PATH ...] [-name PATTERN] [-type d|f|l] [-mindepth DEPTH] [-maxdepth DEPTH] [-print]",
+	"find":        "find [PATH ...] [EXPRESSION] (use -name, -type, -path, -not, -o, -prune, -print0, -exec or -delete)",
 	"cat":         "cat [-n] [FILE ...]",
 	"head":        "head [-n COUNT] [FILE ...]",
 	"tail":        "tail [-n COUNT] [FILE ...]",
@@ -77,6 +77,7 @@ func (e *Engine) help(_ context.Context, c *Call) error {
 					"while COMMANDS; do COMMANDS; done (until also supported)\n"+
 					"if COMMANDS; then COMMANDS; [elif COMMANDS; then COMMANDS;] [else COMMANDS;] fi\n"+
 					"case WORD in PATTERN) COMMANDS;; esac\n"+
+					"[[ EXPRESSION ]] tests values, virtual paths, glob patterns or extended regular expressions.\n"+
 					"NAME() { COMMANDS; } defines a session function with its own positional arguments.\n"+
 					"$(COMMANDS) substitutes stdout with trailing newlines removed.\n"+
 					"$((EXPR)) expands an integer expression. ${NAME:-WORD} gives a default, and ${#NAME} gives the value's length.\n"+

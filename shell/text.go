@@ -34,6 +34,10 @@ func textInputs(ctx context.Context, c *Call, paths []string, read func(string, 
 
 // Commands that supply their name report operand errors and keep reading.
 func readTextInputs(ctx context.Context, c *Call, paths []string, command string, read func(string, io.Reader) error) error {
+	return readTextOperands(ctx, c, paths, command, read, nil)
+}
+
+func readTextOperands(ctx context.Context, c *Call, paths []string, command string, read func(string, io.Reader) error, unreadable func(string, error) error) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
@@ -58,10 +62,12 @@ func readTextInputs(ctx context.Context, c *Call, paths []string, command string
 			if command == "" || ctx.Err() != nil {
 				return err
 			}
-			if c.Stderr != nil {
-				if err := writeText(c.Stderr, fmt.Sprintf("%s: %v\n", command, err)); err != nil {
+			if unreadable != nil {
+				if err := unreadable(name, err); err != nil {
 					return err
 				}
+			} else if err := reportTextOperand(c, command, err); err != nil {
+				return err
 			}
 			status = Exit(1)
 			continue
@@ -71,6 +77,14 @@ func readTextInputs(ctx context.Context, c *Call, paths []string, command string
 		}
 	}
 	return status
+}
+
+func reportTextOperand(c *Call, command string, err error) error {
+	if c.Stderr == nil {
+		return nil
+	}
+	_, writeErr := fmt.Fprintf(c.Stderr, "%s: %v\n", command, err)
+	return writeErr
 }
 
 func textLines(ctx context.Context, r io.Reader, visit func(string) error) error {
@@ -479,16 +493,34 @@ func wcCommand(ctx context.Context, c *Call) error {
 		return writeText(c.Stdout, strings.Join(fields, " ")+"\n")
 	}
 	var total wordCounts
-	err = readTextInputs(ctx, c, paths, "wc", func(name string, r io.Reader) error {
-		counts, err := countText(ctx, r, strings.ContainsRune(flags, 'w'), strings.ContainsRune(flags, 'm'))
+	countWords := strings.ContainsRune(flags, 'w')
+	countChars := strings.ContainsRune(flags, 'm')
+	multibyte := countChars && usesUTF8Locale(c.FS.State.Env)
+	err = readTextOperands(ctx, c, paths, "wc", func(name string, r io.Reader) error {
+		counts, err := countText(ctx, r, countWords, multibyte)
 		if err != nil {
 			return err
+		}
+		if countChars && !multibyte {
+			counts.chars = counts.bytes
 		}
 		total.add(counts)
 		if len(paths) == 0 {
 			name = ""
 		}
 		return printCounts(name, counts)
+	}, func(name string, readErr error) error {
+		entry, err := c.FS.Stat(ctx, name)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && entry.Mode.IsDir() {
+			if err := printCounts(name, wordCounts{}); err != nil {
+				return err
+			}
+			readErr = fmt.Errorf("%s: Is a directory", name)
+		}
+		return reportTextOperand(c, "wc", readErr)
 	})
 	if err != nil && err != Exit(1) {
 		return err
@@ -523,7 +555,15 @@ func countText(ctx context.Context, r io.Reader, countWords, countChars bool) (w
 		}
 		counts.bytes += len(line)
 		if countChars {
-			counts.chars += utf8.RuneCountInString(line)
+			for rest := line; rest != ""; {
+				r, width := utf8.DecodeRuneInString(rest)
+				// An encoded replacement character has width three.
+				// A width-one error is an invalid byte, not a character.
+				if r != utf8.RuneError || width != 1 {
+					counts.chars++
+				}
+				rest = rest[width:]
+			}
 		}
 		if countWords {
 			inWord := false

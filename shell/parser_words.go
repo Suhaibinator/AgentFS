@@ -193,58 +193,81 @@ func (p *astAdapter) parameter(n *syntax.ParamExp, depth int, mode literalMode) 
 		}
 		return unsupported()
 	}
-	if !n.Length && n.Exp == nil {
+	if !n.Length && n.Exp == nil && n.Slice == nil && n.Repl == nil {
 		return piece{variable: true, value: name, quoted: quoted}, nil
 	}
 	if !p.extended || name == "@" || name == "*" {
 		return unsupported()
 	}
 	parameter := &parameterExpansion{name: name, length: n.Length}
-	if n.Exp != nil {
-		parameter.op = n.Exp.Op
-		switch n.Exp.Op {
-		case syntax.AssignUnset, syntax.AssignUnsetOrNull:
-			if !validName(name) {
-				return unsupported()
-			}
-		case syntax.DefaultUnset, syntax.DefaultUnsetOrNull, syntax.AlternateUnset, syntax.AlternateUnsetOrNull,
-			syntax.ErrorUnset, syntax.ErrorUnsetOrNull, syntax.RemSmallPrefix, syntax.RemLargePrefix,
-			syntax.RemSmallSuffix, syntax.RemLargeSuffix:
-		default:
-			return unsupported()
-		}
-		if n.Exp.Word != nil {
-			// Parameter operands preserve any explicit quotes in the AST.
-			// Double quotes surrounding the whole expansion also affect
-			// the interpretation of backslashes in its replacement text.
-			operandMode := mode
-			switch n.Exp.Op {
-			case syntax.RemSmallPrefix, syntax.RemLargePrefix, syntax.RemSmallSuffix, syntax.RemLargeSuffix:
-				// Quoting the expansion does not quote its pattern. Quote
-				// the pattern characters inside the braces to make them literal.
-				operandMode = unquotedLiteral
-			}
-			operand, err := p.wordParts(n.Exp.Word.Parts, depth+1, operandMode)
-			if err != nil {
-				return piece{}, err
-			}
-			if operandMode == unquotedLiteral && mode != hereDocLiteral {
-				operand, err = markTildes(operand, false, int(n.Exp.Word.Pos().Offset()))
-				if err != nil {
+	switch {
+	case n.Slice != nil:
+		for _, expr := range []syntax.ArithmExpr{n.Slice.Offset, n.Slice.Length} {
+			if expr != nil {
+				if err := p.validateArithmetic(expr, depth+1, false); err != nil {
 					return piece{}, err
 				}
 			}
-			parameter.operand = operand
 		}
+		parameter.slice = n.Slice
+	case n.Repl != nil:
+		pattern, err := p.parameterOperand(n.Repl.Orig, depth, mode, true)
+		if err != nil {
+			return piece{}, err
+		}
+		replacement, err := p.parameterOperand(n.Repl.With, depth, mode, false)
+		if err != nil {
+			return piece{}, err
+		}
+		parameter.replace = &parameterReplacement{n.Repl.All, pattern, replacement}
+	case n.Exp != nil:
+		operator := n.Exp.Op
+		switch {
+		case operator == syntax.AssignUnset || operator == syntax.AssignUnsetOrNull:
+			if !validName(name) {
+				return unsupported()
+			}
+		case operator == syntax.DefaultUnset || operator == syntax.DefaultUnsetOrNull,
+			operator == syntax.AlternateUnset || operator == syntax.AlternateUnsetOrNull,
+			operator == syntax.ErrorUnset || operator == syntax.ErrorUnsetOrNull,
+			scalarPatternOperator(operator):
+		default:
+			return unsupported()
+		}
+		operand, err := p.parameterOperand(n.Exp.Word, depth, mode, scalarPatternOperator(operator))
+		if err != nil {
+			return piece{}, err
+		}
+		parameter.op, parameter.operand = operator, operand
 	}
 	return piece{parameter: parameter, quoted: quoted}, nil
+}
+
+// Quotes enclosing the expansion affect the text operand's backslash
+// interpretation, but pattern metacharacters keep their own quoting.
+func (p *astAdapter) parameterOperand(w *syntax.Word, depth int, outer literalMode, pattern bool) (word, error) {
+	if w == nil {
+		return nil, nil
+	}
+	mode := outer
+	if pattern {
+		mode = unquotedLiteral
+	}
+	result, err := p.wordParts(w.Parts, depth+1, mode)
+	if err != nil {
+		return nil, err
+	}
+	if mode == unquotedLiteral && outer != hereDocLiteral {
+		return markTildes(result, false, int(w.Pos().Offset()))
+	}
+	return result, nil
 }
 
 func scalarParamShape(n *syntax.ParamExp) bool {
 	return n.Param != nil && n.Flags == nil && !n.Excl && !n.Width && !n.IsSet &&
 		n.Split == syntax.OptUnset && n.GlobSubst == syntax.OptUnset && n.RcExpand == syntax.OptUnset &&
 		n.NestedParam == nil && n.Index == nil && len(n.Subscripts) == 0 && len(n.Modifiers) == 0 &&
-		n.Slice == nil && n.Repl == nil && n.Names == 0
+		n.Names == 0
 }
 
 func (p *astAdapter) validateArithmetic(x syntax.ArithmExpr, depth int, ternaryBranch bool) error {
@@ -264,7 +287,7 @@ func (p *astAdapter) validateArithmetic(x syntax.ArithmExpr, depth int, ternaryB
 					return nil
 				}
 			case *syntax.ParamExp:
-				if scalarParamShape(part) && !part.Length && part.Exp == nil {
+				if scalarParamShape(part) && !part.Length && part.Exp == nil && part.Slice == nil && part.Repl == nil {
 					name := part.Param.Value
 					if validName(name) || positionalName(name) || len(name) == 1 && strings.Contains("#?$", name) {
 						return nil

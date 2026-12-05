@@ -67,6 +67,18 @@ func TestRipgrepIgnoreFiles(t *testing.T) {
 	}
 	run("rg needle /repo/dir", 2, "", "/repo/dir/.ignore")
 	run("rg --no-ignore needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
+
+	run("mkdir -p /priority/.git /priority/sub; echo needle > /priority/sub/keep.log", 0, "", "")
+	run("echo '*.log' > /priority/.ignore; echo '!keep.log' > /priority/sub/.gitignore", 0, "", "")
+	run("rg needle /priority", 1, "", "")
+	run("echo '*.log' > /priority/.rgignore; echo '!keep.log' > /priority/sub/.ignore", 0, "", "")
+	run("rg needle /priority", 1, "", "")
+	run("echo '!keep.log' > /priority/sub/.rgignore; rg needle /priority", 0, "/priority/sub/keep.log:needle\n", "")
+
+	run("mkdir /ignored; cd /ignored; echo needle > file; echo '*' > .ignore; rg needle", 2, "", "No files were searched")
+	run("rg -q needle", 2, "", "No files were searched")
+	run("rg needle .", 1, "", "")
+	run("rg needle file", 0, "needle\n", "")
 }
 
 type ripgrepDirectoryCounter struct {
