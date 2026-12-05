@@ -753,6 +753,63 @@ func (r gitRepo) branch(ctx context.Context) error {
 	return nil
 }
 
+// firstLocalChange returns the first path of the mount that differs between
+// the pinned commit, the index and the work tree, or "" when it is clean.
+func (r gitRepo) firstLocalChange(ctx context.Context) (string, error) {
+	for _, p := range gitPaths(r.candidates(r.root)) {
+		base, index, work, err := r.files(ctx, p)
+		if err != nil {
+			return "", err
+		}
+		if gitChange(base, index) != ' ' || gitChange(index, work) != ' ' {
+			return p, nil
+		}
+	}
+	return "", nil
+}
+
+// fastForward moves a clean mount on its branch to the branch's remote tip,
+// as git merge --ff-only with the remote branch does after a fetch.
+func (r gitRepo) fastForward(ctx context.Context) error {
+	if r.mount.Branch == "" {
+		return errors.New("the mount is not on a branch")
+	}
+	tip, err := r.provider.Resolve(ctx, r.mount.Repository, "refs/heads/"+r.mount.Branch)
+	if err != nil {
+		return err
+	}
+	if tip == r.mount.Commit {
+		fmt.Fprintln(r.call.Stdout, "Already up to date.")
+		return nil
+	}
+	if n := len(r.call.FS.State.Pending[r.root]); n != 0 {
+		return fmt.Errorf("branch %q has %d unpushed local commit(s) and the remote branch has moved; not possible to fast-forward", r.mount.Branch, n)
+	}
+	if len(r.index()) != 0 {
+		return errors.New("cannot fast-forward with staged changes; commit or unstage them first")
+	}
+	if p, err := r.firstLocalChange(ctx); err != nil {
+		return err
+	} else if p != "" {
+		return fmt.Errorf("cannot fast-forward: local changes would be overwritten: %s", r.relative(p))
+	}
+	old := r.mount
+	next := old
+	next.Commit, next.DetachedAt = tip, ""
+	if err := r.switchMount(ctx, next, nil); err != nil {
+		return err
+	}
+	fmt.Fprintf(r.call.Stdout, "Updating %s..%s\nFast-forward\n", shortCommit(old.Commit), shortCommit(tip))
+	return nil
+}
+
+func shortCommit(commit string) string {
+	if len(commit) > 7 {
+		return commit[:7]
+	}
+	return commit
+}
+
 // gitCleanMessage applies git's default cleanup of a message given with -m:
 // trailing whitespace is removed from each line, runs of empty lines become
 // one, leading and trailing empty lines are dropped, and the message ends

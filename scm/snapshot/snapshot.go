@@ -115,6 +115,10 @@ func (p *provider) PublishAuthor(repo string) (string, string, bool) {
 	return "", "", false
 }
 
+// Forge exposes the wrapped provider's optional Forge capability. Forge
+// operations are not cached and keep the wrapped provider's authorization.
+func (p *provider) Forge() (scm.Forge, bool) { return scm.AsForge(p.Provider) }
+
 // Tags forwards to the wrapped provider, which applies its own access policy.
 func (p *provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
 	return scm.ListTags(ctx, p.Provider, repo)

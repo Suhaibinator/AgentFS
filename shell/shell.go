@@ -41,7 +41,10 @@ type Call struct {
 type Command func(context.Context, *Call) error
 
 type Engine struct {
-	Commands             map[string]Command
+	Commands map[string]Command
+	// Forms optionally describes host-registered commands for help NAME and
+	// usage diagnostics, for example Forms["gh"] = "gh <command> ...".
+	Forms                map[string]string
 	MaxIntermediateBytes int
 	// MaxSteps and MaxDuration bound the entire script, including nested execution.
 	// Nonpositive values use the defaults.
@@ -412,7 +415,7 @@ func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 		return 0, err
 	}
 	if _, ok := errors.AsType[usageError](err); ok {
-		if form := commandForms[name]; form != "" {
+		if form := e.form(name); form != "" {
 			err = fmt.Errorf("%w (supported form: %s)", err, form)
 		}
 	}

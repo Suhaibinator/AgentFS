@@ -88,13 +88,21 @@ func (e *Engine) help(_ context.Context, c *Call) error {
 		if _, ok := e.Commands[name]; !ok {
 			return fmt.Errorf("unknown command %q (%s)", name, e.commandHint(name))
 		}
-		if form, ok := commandForms[name]; ok {
+		if form := e.form(name); form != "" {
 			return writeText(c.Stdout, form+"\n")
 		}
 		return writeText(c.Stdout, name+" is registered by the host\n")
 	default:
 		return usageErrorf("expected at most one command name")
 	}
+}
+
+// form returns the synopsis of a built-in or host-registered command.
+func (e *Engine) form(name string) string {
+	if form, ok := commandForms[name]; ok {
+		return form
+	}
+	return e.Forms[name]
 }
 
 func (e *Engine) commandHint(name string) string {
