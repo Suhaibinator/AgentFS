@@ -128,9 +128,10 @@ func appendLiteral(result word, literal string, mode literalMode) word {
 	}
 	quoted := mode != unquotedLiteral
 	escapable := ""
-	if mode == doubleQuotedLiteral {
+	switch mode {
+	case doubleQuotedLiteral:
 		escapable = "$`\"\\\n"
-	} else if mode == hereDocLiteral {
+	case hereDocLiteral:
 		escapable = "$`\\\n"
 	}
 	start := 0

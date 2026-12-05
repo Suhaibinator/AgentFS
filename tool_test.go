@@ -66,7 +66,7 @@ func TestExecJSONArgumentErrors(t *testing.T) {
 		"wrong type":     []byte(`{"command":"true","tail":"yes"}`),
 		"offset too big": []byte(`{"command":"true","offset":9223372036854775808}`),
 		"empty stream":   []byte(`{"command":"true","stream":""}`),
-		"invalid UTF-8":  []byte{'{', '"', 0xff, '"', ':', '0', '}'},
+		"invalid UTF-8":  {'{', '"', 0xff, '"', ':', '0', '}'},
 		"too large":      bytes.Repeat([]byte(" "), maxToolArgumentBytes+1),
 	}
 	for name, args := range invalid {

@@ -654,7 +654,8 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 	var message strings.Builder
 	message.WriteString("The following paths are ignored by one of your .gitignore files:\n")
 	for _, name := range slices.Sorted(maps.Keys(reported)) {
-		message.WriteString(gitQuotePath(name) + "\n")
+		message.WriteString(gitQuotePath(name))
+		message.WriteString("\n")
 	}
 	message.WriteString("hint: The other paths were added. git add -f is unsupported; change the .gitignore rules to add an ignored path.")
 	return errors.New(message.String())
@@ -821,7 +822,8 @@ func gitCleanMessage(message string) string {
 			out.WriteByte('\n')
 		}
 		empties = 0
-		out.WriteString(line + "\n")
+		out.WriteString(line)
+		out.WriteString("\n")
 	}
 	return out.String()
 }
