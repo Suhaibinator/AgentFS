@@ -103,9 +103,7 @@ func nodeFlags(n *node) []*Flag {
 		return nil
 	}
 	f := newFlagSet()
-	if n.spec.Setup != nil {
-		n.spec.Setup(f)
-	}
+	n.spec.Setup(f)
 	var s string
 	var b bool
 	var ss []string

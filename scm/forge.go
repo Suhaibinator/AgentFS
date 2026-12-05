@@ -64,10 +64,6 @@ func AsForge(p Provider) (Forge, bool) {
 // object, such as an open pull request for the same head and base.
 var ErrAlreadyExists = errors.New("already exists")
 
-// ErrNotImplemented reports a Forge operation that this provider version
-// does not implement yet.
-var ErrNotImplemented = errors.New("not implemented")
-
 // Actor is a user, bot or app. JSON follows gh's author shape.
 type Actor struct {
 	ID    string `json:"id,omitempty"`

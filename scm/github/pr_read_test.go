@@ -62,6 +62,7 @@ func TestPullRequestReaderSearchScope(t *testing.T) {
 		{opts("fix"), "fix repo:octo/hello state:open type:pr"},
 		{opts("a OR b"), "( a OR b ) repo:octo/hello state:open type:pr"},
 		{opts("(a) b"), "( (a) b ) repo:octo/hello state:open type:pr"},
+		{opts(`"exact phrase" fix`), `"exact phrase" fix repo:octo/hello state:open type:pr`},
 		{scm.PullRequestListOptions{State: "merged", Labels: []string{"z", "needs tests"}, Author: "app/dependabot", Limit: 5, Fields: []string{"number"}},
 			`author:app/dependabot is:merged label:"needs tests" label:z repo:octo/hello type:pr`},
 	} {
@@ -75,6 +76,8 @@ func TestPullRequestReaderSearchScope(t *testing.T) {
 	}
 	for _, bad := range []scm.PullRequestListOptions{
 		opts("a) OR (repo:evil/x"), opts("(a"), opts("a)"),
+		// An open quote would swallow the repo: qualifier that follows.
+		opts(`"fix`), opts(`"a" "b`), opts(`fix \" x`),
 		{Author: `x" repo:evil/x "`, Limit: 1, Fields: []string{"number"}},
 		{Labels: []string{`a\`}, Limit: 1, Fields: []string{"number"}},
 		{Assignee: "x\ny", Limit: 1, Fields: []string{"number"}},

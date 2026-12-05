@@ -52,7 +52,7 @@ func authStatus(ctx context.Context, inv *Invocation, hostname string) error {
 				return ctx.Err()
 			}
 			failed = true
-			fmt.Fprintf(&b, "  X Failed to log in to %s using the host's credentials\n  - %s\n", host, errorText(err))
+			fmt.Fprintf(&b, "  X Failed to log in to %s using the host's credentials\n  - %s\n", host, err.Error())
 			continue
 		}
 		method := status.Method

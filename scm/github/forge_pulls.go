@@ -692,20 +692,10 @@ func pullRequestSearchQuery(repo string, opts scm.PullRequestListOptions) (strin
 // parentheses when it uses boolean operators or parentheses (as gh's
 // advanced search string does), after checking that parentheses balance.
 func groupKeywords(keywords string) (string, error) {
-	depth := 0
-	for _, r := range keywords {
-		switch r {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth < 0 {
-				return "", errors.New("search query has unbalanced parentheses")
-			}
-		}
-	}
-	if depth != 0 {
-		return "", errors.New("search query has unbalanced parentheses")
+	// An unterminated quote or unbalanced parenthesis would swallow or
+	// regroup the repo: qualifier that follows the keywords.
+	if err := checkSearchGrouping(keywords); err != nil {
+		return "", err
 	}
 	operator := strings.ContainsAny(keywords, "()")
 	for _, word := range strings.Fields(keywords) {

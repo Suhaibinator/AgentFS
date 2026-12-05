@@ -222,10 +222,7 @@ func (inv *Invocation) runLeaf(ctx context.Context, n *node, args []string) erro
 	spec := n.spec
 	inv.Spec = spec
 	f := newFlagSet()
-	var run Runner
-	if spec.Setup != nil {
-		run = spec.Setup(f)
-	}
+	run := spec.Setup(f)
 	var help, web, editor bool
 	var jsonFields []string
 	var jq, tmpl string
@@ -283,7 +280,7 @@ func (inv *Invocation) runLeaf(ctx context.Context, n *node, args []string) erro
 		return err
 	}
 	if run == nil {
-		return notImplemented(spec.Path)
+		return fmt.Errorf("gh %s: internal error: command has no runner", spec.Path)
 	}
 	return run(ctx, inv, positional)
 }

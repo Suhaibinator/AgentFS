@@ -161,11 +161,6 @@ func splitRepo(repo string) (owner, name string, err error) {
 	return owner, name, nil
 }
 
-// notImplemented reports a Forge operation that a later change implements.
-func notImplemented(operation string) error {
-	return fmt.Errorf("github %s: %w", operation, scm.ErrNotImplemented)
-}
-
 // GraphQLError carries the messages of a GraphQL error response, formatted
 // as gh formats them.
 type GraphQLError struct {

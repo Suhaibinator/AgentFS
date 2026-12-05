@@ -45,7 +45,6 @@ func init() {
 			return NewNoResultsError("no pull requests match your search in octo/hello")
 		}
 	}})
-	AddCommand(Spec{Path: "__test-stub", Hidden: true})
 	AddCommand(Spec{
 		Path: "__test-export", Hidden: true, JSONFields: []string{"number", "title", "author", "createdAt", "labels"},
 		WebFlag: true, EditorFlag: true, Args: NoArgs,
@@ -196,7 +195,6 @@ func TestDispatchHelpAndErrors(t *testing.T) {
 	e.expect("gh auth status --hostname", "", "~flag needs an argument: --hostname\n\nUsage:  gh auth status [flags]", 1)
 	e.expect("gh __test-export --web", "", "--web is not supported in AgentFS because there is no browser; omit --web to print the result\n", 1)
 	e.expect("gh __test-export -e", "", "~--editor is not supported in AgentFS", 1)
-	e.expect("gh __test-stub", "", "gh __test-stub is not implemented yet in AgentFS\n", 1)
 	e.expect("gh __test-pending", "", "", ExitPending)
 	e.expect("gh __test-noresults", "", "", 0)
 

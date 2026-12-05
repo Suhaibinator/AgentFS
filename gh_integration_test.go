@@ -2,7 +2,6 @@ package agentfs_test
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -34,16 +33,6 @@ func TestGHThroughServiceIsRetrySafe(t *testing.T) {
 	newWorker := func(store *session.Memory, attachments session.Attachments) *agentfs.Service {
 		engine := shell.New()
 		gh.Register(engine, gh.Config{})
-		// A stand-in for gh issue comment until group G3 implements it.
-		engine.Commands["comment-once"] = func(ctx context.Context, call *shell.Call) error {
-			target := &gh.Repo{Host: "github.com", Owner: "octo", Name: "hello", Forge: provider}
-			c, err := gh.CreateCommentOnce(ctx, &gh.Invocation{Config: &gh.Config{}}, target, 1, call.Args[0])
-			if err != nil {
-				return err
-			}
-			_, err = fmt.Fprintln(call.Stdout, c.URL)
-			return err
-		}
 		return &agentfs.Service{
 			Heads: store, Attachments: attachments, Shell: engine, MaxOutputBytes: agentfs.MinMaxOutputBytes,
 			Providers: func(context.Context, session.Scope) (map[string]scm.Provider, error) {
@@ -58,7 +47,7 @@ func TestGHThroughServiceIsRetrySafe(t *testing.T) {
 	}
 	store := session.NewMemory()
 	scope := session.Scope{OwnerID: 1, SessionID: 2}
-	req := agentfs.Request{Command: "cd /repo && comment-once hello && comment-once hello && gh auth status"}
+	req := agentfs.Request{Command: "cd /repo && gh issue comment 1 --body hello && gh issue comment 1 --body hello && gh auth status"}
 	first := newWorker(store, &interruptedAttachments{Attachments: store, interrupt: true})
 	if _, err := first.Exec(context.Background(), scope, "k", req); err == nil {
 		t.Fatal("expected storage interruption")

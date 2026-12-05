@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-
-	"github.com/Suhaibinator/AgentFS/scm"
 )
 
 // Exit statuses, as GitHub CLI uses them.
@@ -91,20 +89,6 @@ func Unsupportedf(format string, args ...any) error {
 // and `--body` when not running interactively".
 func PromptError(message string) error { return FlagErrorf("%s", message) }
 
-// notImplemented is returned by registered commands whose group has not
-// implemented them yet, and by providers lacking a capability.
-func notImplemented(path string) error {
-	return Unsupportedf("gh %s is not implemented yet in AgentFS", path)
-}
-
-// errorText adapts provider errors to gh's wording.
-func errorText(err error) string {
-	if errors.Is(err, scm.ErrNotImplemented) {
-		return strings.TrimSuffix(err.Error(), ": "+scm.ErrNotImplemented.Error()) + " is not implemented yet by this provider"
-	}
-	return err.Error()
-}
-
 // finish prints err as gh does and returns the exit status.
 func finish(ctx context.Context, stderr io.Writer, inv *Invocation, err error) int {
 	if err == nil {
@@ -123,7 +107,7 @@ func finish(ctx context.Context, stderr io.Writer, inv *Invocation, err error) i
 	if _, ok := errors.AsType[NoResultsError](err); ok {
 		return ExitOK
 	}
-	text := errorText(err)
+	text := err.Error()
 	fmt.Fprintln(stderr, text)
 	if _, ok := errors.AsType[*FlagError](err); ok || strings.HasPrefix(text, "unknown command ") {
 		if !strings.HasSuffix(text, "\n") {

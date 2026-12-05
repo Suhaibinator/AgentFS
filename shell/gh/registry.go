@@ -56,8 +56,8 @@ type Spec struct {
 	Args func(args []string) error
 	// Hidden omits the command from help listings (used by tests).
 	Hidden bool
-	// Setup defines the command's own flags and returns its Runner. A nil
-	// Setup or Runner reports that the command is not implemented yet.
+	// Setup defines the command's own flags and returns its Runner. It is
+	// required and must return a non-nil Runner.
 	Setup func(f *FlagSet) Runner
 }
 
@@ -160,6 +160,9 @@ func AddCommand(spec Spec) {
 	n := ensure(spec.Path)
 	if n.spec != nil {
 		panic("gh: duplicate command " + spec.Path)
+	}
+	if spec.Setup == nil {
+		panic("gh: command " + spec.Path + " has no Setup")
 	}
 	if len(n.children) > 0 {
 		panic("gh: command " + spec.Path + " has subcommands")
