@@ -123,10 +123,10 @@ func TestShellSyntaxFeatures(t *testing.T) {
 
 func TestShellSyntaxRejections(t *testing.T) {
 	for _, tc := range []struct{ script, diagnostic string }{
-		{"{ echo x", `expected "}"`},
-		{"{ }", "expected a command inside the brace group"},
-		{"echo x; }", `unexpected "}"`},
-		{"{ echo x; } y", "unexpected word after a brace group"},
+		{"{ echo x", "without matching"},
+		{"{ }", "statement list"},
+		{"echo x; }", "close a block"},
+		{"{ echo x; } y", "statements must be separated"},
 		{"{ if true; then echo; fi; }", `"if"`},
 		{"echo x 3>&1", `redirection "3>"`},
 		{"echo x >&file", "needs descriptor 1 or 2"},

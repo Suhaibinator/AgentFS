@@ -105,6 +105,8 @@ Keep URLs, credentials, repository names, and mount config under host control. A
 
 ## Shell and Git
 
+AgentFS parses shell scripts with mvdan/sh v3.15.0 and validates the entire syntax tree before executing registered Go commands against the virtual workspace. [Upstream source](https://github.com/mvdan/sh/tree/967d10da4ad3279b595dfe8cb514839b2c443314) · [BSD 3-Clause license](https://github.com/mvdan/sh/blob/967d10da4ad3279b595dfe8cb514839b2c443314/LICENSE)
+
 | Commands | Examples and behavior |
 | --- | --- |
 | `help` | List registered commands. Use `help NAME` to see a command's supported form. |

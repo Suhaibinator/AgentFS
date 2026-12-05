@@ -9,6 +9,12 @@ RUN apt-get update \
 	&& apt-get install --yes --no-install-recommends ripgrep tree \
 	&& rm -rf /var/lib/apt/lists/*
 
+# Fetch the checked-in Go modules during the image build so the test run can
+# keep networking disabled and mount the checkout read-only.
+ENV GOMODCACHE=/opt/agentfs-go-mod
+COPY go.mod go.sum /tmp/agentfs-module/
+RUN cd /tmp/agentfs-module && go mod download && rm -rf /tmp/agentfs-module
+
 # Run as an unprivileged user so permission cases behave as they do for
 # developers. UID 1001 matches the GitHub-hosted runner's checkout owner.
 RUN useradd --create-home --uid 1001 tester

@@ -53,7 +53,7 @@ func TestShellRun(t *testing.T) {
 		{"unquoted heredoc", "cat <<END | cat\n$VALUE\nEND\necho done", "first   last\ndone\n", 0, ""},
 		{"continued heredoc", "cat <<-$END\n\tvalue=\\\n\t$VALUE\n\t$END", "value=\tfirst   last\n", 0, ""},
 		{"patch heredoc", "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: made\n+hello\n*** End Patch\nPATCH\ncat made", "hello\n", 0, ""},
-		{"parse before effects", "echo bad > file.txt; echo \"", "", 2, "unclosed quote"},
+		{"parse before effects", "echo bad > file.txt; echo \"", "", 2, "without closing quote"},
 		{"effects after parse error", "cat file.txt", "data\nmore\n", 0, ""},
 		{"unsupported syntax", "echo $(pwd)", "", 2, "substitution"},
 		{"unregistered command", "/bin/sh", "", 127, "command not found"},
