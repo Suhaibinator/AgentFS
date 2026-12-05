@@ -262,3 +262,33 @@ func TestPullRequestReaderStatusEnterprise(t *testing.T) {
 		t.Errorf("enterprise queries = %q", queries)
 	}
 }
+
+// A token without access to Projects fails any query that selects
+// projectItems. Like gh, the reader retries without projects instead of
+// failing pr view (seen live with a classic token lacking read:project).
+func TestPullRequestReaderIgnoresProjectScopeErrors(t *testing.T) {
+	server, provider := fakeForge(t)
+	repo := server.AddRepo("octo", "hello")
+	pr := server.AddPull(repo, "feature", "Feature", "Body")
+	ctx := context.Background()
+	const scopeError = `{"data":null,"errors":[{"type":"INSUFFICIENT_SCOPES","message":"Your token has not been granted the required scopes to execute this query. The 'id' field requires one of the following scopes: ['read:project'], but your token has only been granted the: ['repo'] scopes."}]}`
+
+	server.FailNext("POST", "/graphql", 200, scopeError)
+	got, err := provider.PullRequest(ctx, "octo/hello", pr.Number, []string{"number", "title", "projectItems"})
+	if err != nil || got.Title != "Feature" || len(got.ProjectItems) != 0 {
+		t.Fatalf("view with projects unavailable = %+v, %v", got, err)
+	}
+	server.FailNext("POST", "/graphql", 200, scopeError)
+	if _, err := provider.PullRequestForBranch(ctx, "octo/hello", scm.PullRequestBranchOptions{HeadBranch: "feature", Fields: []string{"number", "projectItems"}}); err != nil {
+		t.Fatalf("branch lookup with projects unavailable: %v", err)
+	}
+	server.FailNext("POST", "/graphql", 200, scopeError)
+	if list, err := provider.ListPullRequests(ctx, "octo/hello", scm.PullRequestListOptions{State: "open", Limit: 5, Fields: []string{"number", "projectItems"}}); err != nil || len(list.PullRequests) != 1 {
+		t.Fatalf("list with projects unavailable = %v, %v", list, err)
+	}
+	// Without projectItems the same error is not retried.
+	server.FailNext("POST", "/graphql", 200, scopeError)
+	if _, err := provider.PullRequest(ctx, "octo/hello", pr.Number, []string{"number"}); err == nil || !strings.Contains(err.Error(), "read:project") {
+		t.Fatalf("unrelated scope error = %v", err)
+	}
+}

@@ -479,10 +479,10 @@ func validNumber(number int) error {
 	return nil
 }
 
-// ListPullRequests implements scm.PullRequestReader. Filters that only the
+// listPullRequests lists pull requests for ListPullRequests. Filters that only the
 // search API supports (author, assignee, labels, draft and free text) use
 // it, as gh does; the provider builds the query and scopes it to repo.
-func (p *Provider) ListPullRequests(ctx context.Context, repo string, opts scm.PullRequestListOptions) (*scm.PullRequestList, error) {
+func (p *Provider) listPullRequests(ctx context.Context, repo string, opts scm.PullRequestListOptions) (*scm.PullRequestList, error) {
 	owner, name, err := splitRepo(repo)
 	if err != nil {
 		return nil, err
@@ -714,8 +714,8 @@ func groupKeywords(keywords string) (string, error) {
 	return keywords, nil
 }
 
-// PullRequest implements scm.PullRequestReader.
-func (p *Provider) PullRequest(ctx context.Context, repo string, number int, fields []string) (*scm.PullRequest, error) {
+// pullRequest fetches one pull request for PullRequest.
+func (p *Provider) pullRequest(ctx context.Context, repo string, number int, fields []string) (*scm.PullRequest, error) {
 	owner, name, err := splitRepo(repo)
 	if err != nil {
 		return nil, err
@@ -858,10 +858,10 @@ func (p *Provider) checksPage(ctx context.Context, owner, name string, number in
 	return checks, page.PageInfo, nil
 }
 
-// PullRequestForBranch implements scm.PullRequestReader with gh's finder
+// pullRequestForBranch implements PullRequestForBranch with gh's finder
 // logic: candidates whose head is the branch, open ones first, skipping
 // closed and merged ones when the branch is the default branch.
-func (p *Provider) PullRequestForBranch(ctx context.Context, repo string, opts scm.PullRequestBranchOptions) (*scm.PullRequest, error) {
+func (p *Provider) pullRequestForBranch(ctx context.Context, repo string, opts scm.PullRequestBranchOptions) (*scm.PullRequest, error) {
 	owner, name, err := splitRepo(repo)
 	if err != nil {
 		return nil, err
@@ -1014,10 +1014,10 @@ func (p *Provider) PullRequestChecks(ctx context.Context, repo string, number in
 	return checks, nil
 }
 
-// PullRequestStatus implements scm.PullRequestReader with gh pr status's
+// pullRequestStatus implements PullRequestStatus with gh pr status's
 // query: the current branch's pull requests and two searches for the
 // viewer, all scoped to repo.
-func (p *Provider) PullRequestStatus(ctx context.Context, repo string, opts scm.PullRequestStatusOptions) (*scm.PullRequestStatus, error) {
+func (p *Provider) pullRequestStatus(ctx context.Context, repo string, opts scm.PullRequestStatusOptions) (*scm.PullRequestStatus, error) {
 	owner, name, err := splitRepo(repo)
 	if err != nil {
 		return nil, err
@@ -1125,4 +1125,56 @@ func (p *Provider) PullRequestStatus(ctx context.Context, repo string, opts scm.
 		}
 	}
 	return status, nil
+}
+
+// Tokens without access to Projects (a classic token without read:project,
+// or a GitHub App without the projects permission) fail any query that
+// selects projectItems. gh fetches project items separately and ignores
+// that failure, so a pull request still shows with no projects. The
+// methods below retry once without projectItems in that case.
+
+func withoutProjectItems(fields []string) ([]string, bool) {
+	if !slices.Contains(fields, "projectItems") {
+		return fields, false
+	}
+	return slices.DeleteFunc(slices.Clone(fields), func(f string) bool { return f == "projectItems" }), true
+}
+
+// ListPullRequests implements scm.PullRequestReader.
+func (p *Provider) ListPullRequests(ctx context.Context, repo string, opts scm.PullRequestListOptions) (*scm.PullRequestList, error) {
+	list, err := p.listPullRequests(ctx, repo, opts)
+	if fields, ok := withoutProjectItems(opts.Fields); ok && err != nil && projectsIgnorable(err) {
+		opts.Fields = fields
+		return p.listPullRequests(ctx, repo, opts)
+	}
+	return list, err
+}
+
+// PullRequest implements scm.PullRequestReader.
+func (p *Provider) PullRequest(ctx context.Context, repo string, number int, fields []string) (*scm.PullRequest, error) {
+	pr, err := p.pullRequest(ctx, repo, number, fields)
+	if reduced, ok := withoutProjectItems(fields); ok && err != nil && projectsIgnorable(err) {
+		return p.pullRequest(ctx, repo, number, reduced)
+	}
+	return pr, err
+}
+
+// PullRequestForBranch implements scm.PullRequestReader.
+func (p *Provider) PullRequestForBranch(ctx context.Context, repo string, opts scm.PullRequestBranchOptions) (*scm.PullRequest, error) {
+	pr, err := p.pullRequestForBranch(ctx, repo, opts)
+	if fields, ok := withoutProjectItems(opts.Fields); ok && err != nil && projectsIgnorable(err) {
+		opts.Fields = fields
+		return p.pullRequestForBranch(ctx, repo, opts)
+	}
+	return pr, err
+}
+
+// PullRequestStatus implements scm.PullRequestReader.
+func (p *Provider) PullRequestStatus(ctx context.Context, repo string, opts scm.PullRequestStatusOptions) (*scm.PullRequestStatus, error) {
+	status, err := p.pullRequestStatus(ctx, repo, opts)
+	if fields, ok := withoutProjectItems(opts.Fields); ok && err != nil && projectsIgnorable(err) {
+		opts.Fields = fields
+		return p.pullRequestStatus(ctx, repo, opts)
+	}
+	return status, err
 }
