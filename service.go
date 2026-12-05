@@ -141,7 +141,9 @@ func (s *Service) exec(ctx context.Context, scope session.Scope, key string, req
 		// Persist the initial pins and invocation time before executing anything
 		// externally visible. If a worker dies after publishing a commit, a retry
 		// can construct the same Git objects from the same base and timestamp.
+		prepared := false
 		stamp, err := s.Heads.Apply(ctx, scope, "prepare/"+key, digest, func(head uint64) (uint64, []byte, error) {
+			prepared = true
 			if head == 0 {
 				var err error
 				head, err = s.initialize(ctx, scope)
@@ -159,6 +161,10 @@ func (s *Service) exec(ctx context.Context, scope session.Scope, key string, req
 			return nil, fmt.Errorf("decode invocation time: %w", err)
 		}
 		ctx = scm.WithCommitTime(ctx, t)
+		// Forge writes such as gh pr comment use the same identity to
+		// recognize a write an earlier attempt already made. An attempt that
+		// found the prepare record already stored is a retry.
+		ctx = scm.WithInvocation(ctx, scm.Invocation{Key: invocationID(scope, key), PreparedAt: t, Retry: !prepared})
 	}
 	body, err := s.Heads.Apply(ctx, scope, "exec/"+key, digest, func(head uint64) (uint64, []byte, error) {
 		if req.OutputID != "" {
@@ -183,6 +189,13 @@ func (s *Service) exec(ctx context.Context, scope session.Scope, key string, req
 		return nil, errors.New("invocation receipt contains an invalid output ID")
 	}
 	return s.readOutput(ctx, scope, replay)
+}
+
+// invocationID derives an opaque identifier for one logical invocation that
+// is stable across retries and distinct across sessions.
+func invocationID(scope session.Scope, key string) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%d\x00%d\x00%s", scope.OwnerID, scope.SessionID, key))
+	return fmt.Sprintf("%x", sum[:16])
 }
 
 func (s *Service) initialize(ctx context.Context, scope session.Scope) (uint64, error) {

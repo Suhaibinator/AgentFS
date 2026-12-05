@@ -69,6 +69,10 @@ func (c *objectCache) PublishAuthor(repo string) (string, string, bool) {
 	return "", "", false
 }
 
+// Forge exposes the wrapped provider's optional Forge capability. Forge
+// operations are not cached and keep the wrapped provider's authorization.
+func (c *objectCache) Forge() (Forge, bool) { return AsForge(c.Provider) }
+
 func (c *objectCache) PrepareSearch(ctx context.Context, repo, commit string) error {
 	preparer, ok := c.Provider.(SearchPreparer)
 	if !ok {

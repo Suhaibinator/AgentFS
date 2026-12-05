@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/githttp"
 	"github.com/Suhaibinator/AgentFS/scm/internal/rest"
 )
@@ -88,11 +89,52 @@ func NewInstallation(config InstallationConfig) (*Installation, error) {
 		endpoint: rest.Path("app", "installations", strconv.FormatInt(config.InstallationID, 10), "access_tokens"),
 		apiBase:  apiBase, client: *client, gate: make(chan struct{}, 1), now: time.Now,
 	}
-	provider, err := New(apiBase, "", installationClient(client, apiURL, tokens, false))
+	// GraphQL is served beside the REST root (/api/graphql on Enterprise
+	// Server), so the API transport also admits that one endpoint.
+	graphqlURL, err := installationURL(graphQLRoot(apiBase) + "/graphql")
+	if err != nil {
+		return nil, fmt.Errorf("GitHub App GraphQL URL: %w", err)
+	}
+	apiClient := installationClient(client, apiURL, tokens, false)
+	transport := apiClient.Transport.(installationTransport)
+	transport.extra = graphqlURL
+	apiClient.Transport = transport
+	provider, err := New(apiBase, "", apiClient)
 	if err != nil {
 		return nil, err
 	}
-	return &Installation{Provider: provider, gitBase: gitURL, client: *client, tokens: tokens}, nil
+	installation := &Installation{Provider: provider, gitBase: gitURL, client: *client, tokens: tokens}
+	provider.forge.method = "GitHub App installation"
+	provider.forge.viewer = installation.appViewer
+	return installation, nil
+}
+
+// appViewer identifies the installation's bot account, which installation
+// tokens cannot read from /user. The App's slug comes from GET /app, which
+// authenticates with the App JWT.
+func (i *Installation) appViewer(ctx context.Context) (scm.Actor, error) {
+	jwt, err := i.tokens.jwt()
+	if err != nil {
+		return scm.Actor{}, err
+	}
+	headers := http.Header{}
+	headers.Set("Accept", "application/vnd.github+json")
+	headers.Set("X-GitHub-Api-Version", "2022-11-28")
+	headers.Set("Authorization", "Bearer "+jwt)
+	client, err := rest.New(i.tokens.apiBase, &i.tokens.client, headers)
+	if err != nil {
+		return scm.Actor{}, err
+	}
+	var app struct {
+		Slug string `json:"slug"`
+	}
+	if _, err := client.Do(ctx, http.MethodGet, "/app", nil, nil, &app); err != nil {
+		return scm.Actor{}, fmt.Errorf("GitHub App lookup: %w", err)
+	}
+	if !validSegment(app.Slug) {
+		return scm.Actor{}, errors.New("GitHub App returned an invalid slug")
+	}
+	return scm.Actor{Login: app.Slug + "[bot]", IsBot: true, Type: "Bot"}, nil
 }
 
 // WithInstallationGitHTTP configures publication using the installation token.
@@ -246,6 +288,9 @@ type installationTransport struct {
 	next   http.RoundTripper
 	tokens *installationTokens
 	git    bool
+	// extra is one additional exact endpoint outside base, such as the
+	// Enterprise Server GraphQL endpoint beside the REST root.
+	extra *url.URL
 }
 
 func installationClient(client *http.Client, base *url.URL, tokens *installationTokens, git bool) *http.Client {
@@ -254,7 +299,7 @@ func installationClient(client *http.Client, base *url.URL, tokens *installation
 	if next == nil {
 		next = http.DefaultTransport
 	}
-	configured.Transport = installationTransport{base, next, tokens, git}
+	configured.Transport = installationTransport{base: base, next: next, tokens: tokens, git: git}
 	configured.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &configured
 }
@@ -268,10 +313,13 @@ func (t installationTransport) RoundTrip(req *http.Request) (*http.Response, err
 	}()
 	prefix := strings.TrimSuffix(t.base.Path, "/")
 	escapedPrefix := strings.TrimSuffix(t.base.EscapedPath(), "/")
-	if req.URL.Scheme != t.base.Scheme || !strings.EqualFold(req.URL.Host, t.base.Host) ||
+	extra := !t.git && t.extra != nil && req.URL.Scheme == t.extra.Scheme && strings.EqualFold(req.URL.Host, t.extra.Host) &&
+		(req.Host == "" || strings.EqualFold(req.Host, t.extra.Host)) && req.URL.User == nil && req.URL.Opaque == "" &&
+		req.URL.Path == t.extra.Path && req.URL.EscapedPath() == t.extra.EscapedPath()
+	if !extra && (req.URL.Scheme != t.base.Scheme || !strings.EqualFold(req.URL.Host, t.base.Host) ||
 		(req.Host != "" && !strings.EqualFold(req.Host, t.base.Host)) || req.URL.User != nil || req.URL.Opaque != "" ||
 		!safeInstallationPath(req.URL.Path) || !strings.HasPrefix(req.URL.Path, prefix+"/") ||
-		!strings.HasPrefix(req.URL.EscapedPath(), escapedPrefix+"/") {
+		!strings.HasPrefix(req.URL.EscapedPath(), escapedPrefix+"/")) {
 		return nil, errors.New("refusing to send GitHub App credentials outside the configured URL scope")
 	}
 	if t.git {

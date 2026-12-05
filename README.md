@@ -166,6 +166,39 @@ The suite includes all one-, two-, and three-operation sequences over seven file
 
 The `cp`, `mv`, and `rm` commands roll back multi-operand edits on failure. Recursive copy and move preserve symlinks as entries, including dangling links. Reads and writes through a symlink are refused. Long listings expose virtual modes and names. `touch FILE` creates an empty file or advances its logical modification time without changing its contents. Use `touch -c FILE` to update existing entries only. If one path fails, `touch` reports the error and processes the other paths. `find -newer` compares the recorded order of virtual workspace changes. Untouched Git mount entries and legacy files without a recorded modification share the oldest baseline.
 
+## GitHub CLI (gh)
+
+`shell/gh` adds a `gh` command with a native, GitHub CLI compatible subset of `gh`. It does not run or embed the `gh` binary. Each command calls the `scm.Forge` capability of the mount's provider (the GitHub adapter implements it). Requests go only to that provider's configured API host through its existing client and credentials. `gh` never starts a process, reads host files or the process environment, or opens a browser, editor, pager or prompt. Register it on the engine that the service uses:
+
+```go
+engine := shell.New()
+gh.Register(engine, gh.Config{
+    // Destructive operations are off by default. Enable each one by name.
+    Enable: []string{"pr merge"},
+    // Optional: allow -R or URLs for repositories that are not mounted.
+    Authorize: func(ctx context.Context, host, repo string) bool { return repo == "acme/docs" },
+})
+service := &agentfs.Service{Shell: engine /* ... */}
+```
+
+| Commands | Behavior |
+| --- | --- |
+| `gh pr list`, `view`, `diff`, `checks`, `status` | Read pull requests. `gh pr checks` exits 8 while checks are pending and 1 when one fails. |
+| `gh pr create`, `edit`, `ready`, `comment`, `review` | Allowed by default. Text comes from flags or `--body-file`. |
+| `gh pr merge`, `close`, `reopen` | The host must enable each one with `Config.Enable`. |
+| `gh pr checkout` | Switches the current mount to the pull request's branch, as `git checkout` does. |
+| `gh issue list`, `view`, `create`, `comment`, `close`, `reopen` | `close` and `reopen` need host enablement. |
+| `gh repo view`, `gh run list`, `gh run view`, `gh api` | Read-only. `gh api` sends GET requests to repository paths only. |
+| `gh auth status`, `gh version`, `gh help` | `gh auth status` shows the account and credential type, never the credential. `gh auth token` is refused. |
+
+`gh` uses the repository mounted at the current directory. `-R [HOST/]OWNER/REPO` and pull request or issue URLs can select another mounted repository, or one the host allows with `Config.Authorize`. `Config.ReadOnly` refuses every command that changes GitHub. `--search` queries stay scoped to the repository. They cannot contain `repo:`, `org:`, `user:` or `owner:` qualifiers.
+
+Output matches `gh` without a terminal: tab-separated tables without headers, `key:<TAB>value` views, RFC 3339 times, and gh's `--json` field names. `--jq` evaluates a sandboxed [gojq](https://github.com/itchyny/gojq) v0.12.20 (MIT license). In that sandbox `env` and `$ENV` are empty, and `input`, `inputs`, `debug`, `stderr`, modules and local time zones are unavailable. Evaluation stops with an error when it exceeds its limits on steps, memory, value size, output size, or time (10 seconds). `--template` supports gh's template functions. `color` and `autocolor` print plain text, and `hyperlink` prints only the link text. Templates cannot call themselves recursively, and their loops and output size are bounded. Unsupported commands, `--web`, `--editor`, interactive prompts, forks, and unknown flags fail with an error.
+
+The service records a prepare time and an invocation identity before it runs a command. If a worker retries an invocation, `gh` checks for its earlier writes and does not repeat them. A retried `pr create` that finds the same head and base with a matching title and body reports the existing pull request. A retried comment or issue matches an identical item by the same account created after the prepare time, allowing 30 seconds of clock skew (`Config.ClockSkew`). Edits, ready, review and merge first compare the current state.
+
+Output formats, `--json` field names and help text follow GitHub CLI v2.106.1 (MIT license). The template helpers port go-gh v2.17.1 (MIT license).
+
 ## Register the tool and bind session storage
 
 Register `agentfs.ToolName` with `agentfs.ToolDescription`, `agentfs.InputSchema`, and `agentfs.OutputSchema`. Mark the tool as side-effecting and use the host's approval policy for mutations. Set the host's tool result limit to accommodate `MaxOutputBytes` plus any envelope it counts. The handler calls `service.ExecJSON(ctx, scope, requestKey, args)` once per invocation and returns the JSON body and tool error flag. The JSON tool accepts exactly one of `command` and `output_id`. Invalid arguments and unavailable output produce an error object. A nonzero command exit sets the tool error flag and includes the full result metadata and paged output. Operational failures return a Go error. Direct Go callers can use `service.Exec` with an `agentfs.Request`.

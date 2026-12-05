@@ -93,7 +93,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return resp.Header, &statusError{code: resp.StatusCode}
+		return resp.Header, &statusError{code: resp.StatusCode, messages: errorMessages(resp.Body)}
 	}
 	if out == nil {
 		return resp.Header, nil
@@ -147,7 +147,62 @@ func requestError(ctx context.Context, err error, message string) error {
 	return errors.New(message)
 }
 
-type statusError struct{ code int }
+type statusError struct {
+	code     int
+	messages []string
+}
+
+// maxErrorBodyBytes bounds the error response read for API messages.
+const maxErrorBodyBytes = 64 << 10
+
+// errorMessages extracts the human-readable messages of a GitHub, GitLab or
+// Gitea style JSON error body. Only message strings are kept; URLs and other
+// fields are dropped.
+func errorMessages(body io.Reader) []string {
+	data, err := io.ReadAll(io.LimitReader(body, maxErrorBodyBytes))
+	if err != nil {
+		return nil
+	}
+	var parsed struct {
+		Message string            `json:"message"`
+		Errors  []json.RawMessage `json:"errors"`
+	}
+	if json.Unmarshal(data, &parsed) != nil {
+		return nil
+	}
+	var messages []string
+	if parsed.Message != "" {
+		messages = append(messages, parsed.Message)
+	}
+	for _, raw := range parsed.Errors {
+		var item struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+			Field   string `json:"field"`
+		}
+		var text string
+		if json.Unmarshal(raw, &item) == nil {
+			text = item.Message
+			if text == "" && item.Code != "" {
+				text = strings.TrimSpace(item.Field + " " + item.Code)
+			}
+		} else if json.Unmarshal(raw, &text) != nil {
+			continue
+		}
+		if text != "" {
+			messages = append(messages, text)
+		}
+	}
+	return messages
+}
+
+// Messages returns the messages from an API error response body, if any.
+func Messages(err error) []string {
+	if status, ok := errors.AsType[*statusError](err); ok {
+		return status.messages
+	}
+	return nil
+}
 
 func (e *statusError) Error() string {
 	return fmt.Sprintf("SCM API returned HTTP %d", e.code)

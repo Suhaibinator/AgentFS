@@ -24,6 +24,7 @@ type Provider struct {
 	mu         sync.RWMutex
 	publishers map[string]*githttp.Publisher
 	archives   *archiveDownloads
+	forge      forgeState
 }
 
 var _ scm.Provider = (*Provider)(nil)
@@ -44,7 +45,11 @@ func New(baseURL, token string, client *http.Client) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Provider{client: api, publishers: make(map[string]*githttp.Publisher)}, nil
+	p := &Provider{client: api, publishers: make(map[string]*githttp.Publisher)}
+	if err := p.initForge(baseURL, client, headers); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 type object struct {

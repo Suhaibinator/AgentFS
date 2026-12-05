@@ -117,6 +117,10 @@ func (p *provider) PublishAuthor(repo string) (string, string, bool) {
 	return "", "", false
 }
 
+// Forge exposes the wrapped provider's optional Forge capability. Forge
+// operations are not cached and keep the wrapped provider's authorization.
+func (p *provider) Forge() (scm.Forge, bool) { return scm.AsForge(p.Provider) }
+
 func (p *provider) PrepareSearch(ctx context.Context, repo, commit string) error {
 	if err := p.check(ctx, repo); err != nil {
 		return err
