@@ -60,7 +60,12 @@ func TestTemplateBoundsMemory(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.err) {
 				t.Fatalf("error = %v, want %q (output %d bytes)", err, tc.err, out.Len())
 			}
-			if elapsed > 5*time.Second {
+			// The allocation bound below is what proves the budget stops a
+			// template early: unbounded, these cases allocate gigabytes. The
+			// time bound only catches a runaway loop. It is generous because
+			// a budget-limited case still takes about 5s under -race on CI's
+			// macOS runners, against well over a minute unbounded.
+			if elapsed > 30*time.Second {
 				t.Errorf("took %s", elapsed)
 			}
 			growth := int64(peak) - int64(before.HeapAlloc)
