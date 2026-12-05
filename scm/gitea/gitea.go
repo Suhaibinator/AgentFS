@@ -70,7 +70,8 @@ func (p *Provider) get(ctx context.Context, endpoint string, query url.Values, o
 type commitResponse struct {
 	SHA    string `json:"sha"`
 	Commit struct {
-		Message string `json:"message"`
+		Message string         `json:"message"`
+		Author  githttp.Person `json:"author"`
 	} `json:"commit"`
 	Parents []struct {
 		SHA string `json:"sha"`
@@ -346,7 +347,7 @@ func (p *Provider) Log(ctx context.Context, repo, commit string, limit int) ([]s
 			if item.SHA == "" {
 				return nil, errors.New("Gitea returned a commit without a SHA")
 			}
-			commit := scm.Commit{ID: item.SHA, Message: item.Commit.Message}
+			commit := scm.Commit{ID: item.SHA, Message: item.Commit.Message, Author: item.Commit.Author.Signature()}
 			for _, parent := range item.Parents {
 				commit.Parents = append(commit.Parents, parent.SHA)
 			}
@@ -394,6 +395,15 @@ func (p *Provider) WithGitHTTP(repo string, config githttp.Config) error {
 	}
 	p.publishers.Store(repo, publisher)
 	return nil
+}
+
+func (p *Provider) PublishAuthor(repo string) (string, string, bool) {
+	publisher, ok := p.publishers.Load(repo)
+	if !ok {
+		return "", "", false
+	}
+	name, email := publisher.(*githttp.Publisher).Author()
+	return name, email, true
 }
 
 func (p *Provider) Publish(ctx context.Context, repo, branch, parent string, changes []scm.Change, message string) (string, error) {

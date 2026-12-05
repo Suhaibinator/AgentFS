@@ -98,10 +98,22 @@ func TestShellSyntaxFeatures(t *testing.T) {
 		{"echo escapes", "echo -e 'a\\tb\\x41\\0101\\u00e9\\\\\\q'; echo -ne 'x\\cy'; echo -E 'p\\tq'", "a\tbAAé\\\\q\nxp\\tq\n", 0, ""},
 		{"echo options in first word only", "echo -n -n x", "-n x", 0, ""},
 		{"echo ambiguous options", "echo -n -e x", "", 1, "Combine them"},
+		{"assignment braces are literal", "A={x,y} B=p{q}; echo \"$A $B\"", "{x,y} p{q}\n", 0, ""},
+		{"export operands are assignments", "HOME=/h; V='a  *'; export A=~:~/b B={x,y} C=$V; echo \"$A|$B|$C\"", "/h:/h/b|{x,y}|a  *\n", 0, ""},
+		{"export of an expanded word is not a declaration", "E=export V='a 1'; $E C=$V", "", 1, "not a valid identifier"},
+		{"prefix assignments persist before special builtins", "A=1 export B=2; C=3 set -e; echo \"$A$B$C\"", "123\n", 0, ""},
+		{"prefix assignments are temporary before other commands", "A=0; A=1 B=2 true; echo \"[$A][$B]\"", "[0][]\n", 0, ""},
+		{"temporary assignment keeps command changes", "X=1 cd dir; echo \"[$X][$OLDPWD]\"", "[][/w]\n", 0, ""},
+		{"group shares redirected input", "{ head -n 1; cat; } < o; { head -n 2 | cat; head -n 1; cat; } < o", "1\n2\n3\n1\n2\n3\n", 0, ""},
+		{"pipe input is not repositioned", "cat o | { head -n 1; cat; }", "1\n", 0, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			status, out, diagnostic := runScript(t, syntaxWorkspace(t), tt.script)
+			workspace := syntaxWorkspace(t)
+			if err := workspace.WriteFile(context.Background(), "/w/o", []byte("1\n2\n3\n")); err != nil {
+				t.Fatal(err)
+			}
+			status, out, diagnostic := runScript(t, workspace, tt.script)
 			if status != tt.status || out != tt.stdout || !strings.Contains(diagnostic, tt.stderr) || tt.stderr == "" && diagnostic != "" {
 				t.Fatalf("Run(%q) = status %d, stdout %q, stderr %q; want status %d, stdout %q, stderr containing %q", tt.script, status, out, diagnostic, tt.status, tt.stdout, tt.stderr)
 			}

@@ -18,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -143,7 +144,9 @@ type extraFile = fixtureFile
 // where GNU and BSD agree on the code, such as grep's 0/1/2 or 127 for an
 // unknown command. scratchOnly skips the mounted repository variant, for
 // behavior that depends on being outside a Git repository, such as rg's
-// handling of .gitignore files.
+// handling of .gitignore files. utf8 runs the reference in a UTF-8 locale
+// (C.UTF-8 on Linux, en_US.UTF-8 on macOS) instead of the C locale, for
+// character semantics that AgentFS models on UTF-8 text.
 type oracleCase struct {
 	script, reference string
 	normalize         func(string) string
@@ -151,6 +154,46 @@ type oracleCase struct {
 	files             []extraFile
 	exactStatus       bool
 	scratchOnly       bool
+	utf8              bool
+	// bash runs the reference under /bin/bash instead of /bin/sh, for shell
+	// language behavior where AgentFS follows bash and the POSIX-mode sh
+	// (bash with xpg_echo on macOS, dash on Linux) differs, such as echo.
+	// macOS ships bash 3.2 and Linux bash 5, so assert only what both agree on.
+	bash bool
+	// calls runs each element as a separate AgentFS exec call, persisting
+	// and reopening the session state between calls, and the reference as
+	// one script with the calls on separate lines. Use it only for calls
+	// whose state carries over in both models: the directory, files, and
+	// variables, but not exit or shell options.
+	calls []string
+}
+
+// reopenState persists a session to JSON and reopens it, as a worker does
+// between exec calls.
+func reopenState(t *testing.T, fsys *vfs.FS, providers map[string]scm.Provider) *vfs.FS {
+	t.Helper()
+	fsys.State.Prune()
+	encoded, err := json.Marshal(fsys.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored vfs.State
+	if err = json.Unmarshal(encoded, &restored); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := vfs.Open(&restored, providers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reopened
+}
+
+// utf8Locale names a UTF-8 locale that each reference platform provides.
+func utf8Locale() string {
+	if runtime.GOOS == "darwin" {
+		return "en_US.UTF-8"
+	}
+	return "C.UTF-8"
 }
 
 // compareStatus is compare with an exact exit status check.
@@ -183,6 +226,9 @@ func (c oracleCase) allFiles() []extraFile {
 func runOracle(t *testing.T, c oracleCase) {
 	t.Helper()
 	script, reference, normalize, links := c.script, c.reference, c.normalize, c.links
+	if len(c.calls) > 0 && script == "" {
+		script = strings.Join(c.calls, "\n")
+	}
 	if reference == "" {
 		reference = script
 	}
@@ -240,10 +286,18 @@ func runOracle(t *testing.T, c oracleCase) {
 	// Limit a reference process's output files to at most 256 KiB (the
 	// shell's -f unit is 512 or 1024 bytes). A fresh process group lets the
 	// deadline stop pipeline children as well as the parent.
-	cmd := oracleCommand(t, ctx, base, "/bin/sh", "-c",
+	shellPath := "/bin/sh"
+	if c.bash {
+		shellPath = "/bin/bash"
+	}
+	cmd := oracleCommand(t, ctx, base, shellPath, "-c",
 		"ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125\numask 022\ntrap 'command pwd >&3' EXIT\n"+reference)
 	cmd.Dir = root
-	cmd.Env = []string{"PATH=" + unixTools, "HOME=" + base, "TMPDIR=" + base, "LC_ALL=C", "TZ=UTC", "TERM=dumb", "RIPGREP_CONFIG_PATH="}
+	locale := "C"
+	if c.utf8 {
+		locale = utf8Locale()
+	}
+	cmd.Env = []string{"PATH=" + unixTools, "HOME=" + base, "TMPDIR=" + base, "LC_ALL=" + locale, "TZ=UTC", "TERM=dumb", "RIPGREP_CONFIG_PATH="}
 	cmd.ExtraFiles = []*os.File{cwd}
 	cmd.Stdout, cmd.Stderr = &wantOut, &wantErr
 	boundOracleProcess(cmd)
@@ -325,9 +379,20 @@ func runOracle(t *testing.T, c oracleCase) {
 		}
 		virtual, providers := virtualFixtureFiles(t, ctx, mounted, links, files)
 		var gotOut, gotErr capture
-		gotStatus, err := shell.New().Run(ctx, virtual, script, &gotOut, &gotErr)
-		if err != nil || gotOut.overflow || gotErr.overflow {
-			t.Fatalf("virtual execution failed: %v", err)
+		calls := c.calls
+		if len(calls) == 0 {
+			calls = []string{script}
+		}
+		var gotStatus int
+		for i, call := range calls {
+			if i > 0 {
+				virtual = reopenState(t, virtual, providers)
+			}
+			var err error
+			gotStatus, err = shell.New().Run(ctx, virtual, call, &gotOut, &gotErr)
+			if err != nil || gotOut.overflow || gotErr.overflow {
+				t.Fatalf("virtual execution failed: %v", err)
+			}
 		}
 		want, got := rewrite(wantOut.data.String()), gotOut.data.String()
 		if normalize != nil {

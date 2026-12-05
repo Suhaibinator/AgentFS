@@ -62,6 +62,13 @@ func (c *objectCache) check(ctx context.Context, repo string) error {
 	return ctx.Err()
 }
 
+func (c *objectCache) PublishAuthor(repo string) (string, string, bool) {
+	if authors, ok := c.Provider.(AuthorProvider); ok {
+		return authors.PublishAuthor(repo)
+	}
+	return "", "", false
+}
+
 func (c *objectCache) PrepareSearch(ctx context.Context, repo, commit string) error {
 	preparer, ok := c.Provider.(SearchPreparer)
 	if !ok {

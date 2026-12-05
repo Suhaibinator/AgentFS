@@ -50,6 +50,21 @@ type Commit struct {
 	ID      string
 	Message string
 	Parents []string
+	// Author is who wrote the commit and when, if the provider reports it.
+	Author Signature
+}
+
+// Signature identifies a commit's author and the time it was written.
+type Signature struct {
+	Name  string
+	Email string
+	When  time.Time
+}
+
+// AuthorProvider optionally reports the author identity that Publish records
+// in commits for repo, so pending local commits can show it before push.
+type AuthorProvider interface {
+	PublishAuthor(repo string) (name, email string, ok bool)
 }
 
 // Provider resolves mutable references to immutable commit IDs. ReadDir,

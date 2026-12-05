@@ -110,6 +110,13 @@ func (p *provider) check(ctx context.Context, repo string) error {
 
 // PrepareSearch attempts to warm the cache. Download and verification failures
 // leave the underlying pinned reads available.
+func (p *provider) PublishAuthor(repo string) (string, string, bool) {
+	if authors, ok := p.Provider.(scm.AuthorProvider); ok {
+		return authors.PublishAuthor(repo)
+	}
+	return "", "", false
+}
+
 func (p *provider) PrepareSearch(ctx context.Context, repo, commit string) error {
 	if err := p.check(ctx, repo); err != nil {
 		return err

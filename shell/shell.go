@@ -185,7 +185,17 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 	}
 	assignments := make(map[string]string)
 	commandWord := false
-	for _, w := range command.words {
+	for index, w := range command.words {
+		if command.declarations[index] {
+			// An assignment operand of export expands as an assignment
+			// does: to one field, without pathname expansion.
+			fields, err := expansion.fields(w, false)
+			if err != nil {
+				return expansionError(err)
+			}
+			call.Args = append(call.Args, fields[0].value)
+			continue
+		}
 		if !commandWord {
 			if name, value, ok := assignment(w); ok {
 				expansion.assigned = assignments
@@ -265,7 +275,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			if err != nil {
 				return report(call.Stderr, target, err)
 			}
-			call.Stdin, call.HasStdin = bytes.NewReader(contents), true
+			call.Stdin, call.HasStdin = &fileInput{bytes.NewReader(contents)}, true
 			inputPath = fsys.Abs(target)
 			continue
 		}
@@ -304,12 +314,30 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		return code, ctx.Err()
 	}
 	if len(assignments) > 0 {
-		if len(call.Args) > 0 && !isolated {
-			defer func() { fsys.State.Env = env }()
-			fsys.State.Env = maps.Clone(env)
-		}
 		if fsys.State.Env == nil {
 			fsys.State.Env = make(map[string]string)
+		}
+		// Assignments before a special builtin, or without a command,
+		// persist in the shell. Before any other command they last only
+		// for that command, which may still change other variables.
+		if len(call.Args) > 0 && !specialBuiltins[call.Args[0]] {
+			previous := make(map[string]*string, len(assignments))
+			for name := range assignments {
+				if value, ok := fsys.State.Env[name]; ok {
+					previous[name] = &value
+				} else {
+					previous[name] = nil
+				}
+			}
+			defer func() {
+				for name, value := range previous {
+					if value == nil {
+						delete(fsys.State.Env, name)
+					} else {
+						fsys.State.Env[name] = *value
+					}
+				}
+			}()
 		}
 		maps.Copy(fsys.State.Env, assignments)
 	}
@@ -399,6 +427,24 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 		return 0, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, b.limit)
 	}
 	return b.Buffer.Write(p)
+}
+
+// fileInput is standard input redirected from a file. The commands of a
+// brace group share it as they would share an open file description, so each
+// reads from where the previous one stopped.
+type fileInput struct{ *bytes.Reader }
+
+// inputPosition records where a utility starts reading standard input. A
+// utility that stops before the end of a redirected file reports the bytes it
+// processed, and the input is left just past them, as POSIX requires of
+// utilities reading seekable input. Other input has no position to restore.
+func inputPosition(stdin io.Reader) func(processed int64) {
+	file, ok := stdin.(*fileInput)
+	if !ok {
+		return func(int64) {}
+	}
+	start, _ := file.Seek(0, io.SeekCurrent)
+	return func(processed int64) { _, _ = file.Seek(start+processed, io.SeekStart) }
 }
 
 type redirectFile struct {

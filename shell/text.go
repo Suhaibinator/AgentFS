@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -354,6 +355,7 @@ func headCommand(ctx context.Context, c *Call) error {
 		return err
 	}
 	done := errors.New("line limit reached")
+	settle := inputPosition(c.Stdin)
 	index := 0
 	header := func(name string) error {
 		err := lineFileHeader(c, name, paths, index)
@@ -364,11 +366,12 @@ func headCommand(ctx context.Context, c *Call) error {
 		if count == 0 {
 			return nil
 		}
-		remaining := count
+		remaining, processed := count, int64(0)
 		err := textLines(ctx, r, func(line string) error {
 			if err := writeText(c.Stdout, line); err != nil {
 				return err
 			}
+			processed += int64(len(line))
 			remaining--
 			if remaining == 0 {
 				return done
@@ -376,14 +379,30 @@ func headCommand(ctx context.Context, c *Call) error {
 			return nil
 		})
 		if err == done {
+			if name == "-" {
+				settle(processed)
+			}
 			return nil
 		}
 		return err
 	})
 }
 
+// tailObsoleteOffset matches the obsolescent "tail +N" form, which GNU and BSD
+// tail accept as the first argument when at most one file operand follows.
+var tailObsoleteOffset = regexp.MustCompile(`^\+([0-9]+)([bcl]?)(f?)$`)
+
 func tailCommand(ctx context.Context, c *Call) error {
-	count, fromStart, paths, err := lineCountArgs(c.Args, true)
+	args := c.Args
+	if len(args) > 0 && len(args) <= 2 {
+		if match := tailObsoleteOffset.FindStringSubmatch(args[0]); match != nil {
+			if match[2] == "b" || match[2] == "c" || match[3] != "" {
+				return usageErrorf("unsupported obsolete option %q. Use tail -n +N for a line offset", args[0])
+			}
+			args = append([]string{"-n", "+" + match[1], "--"}, args[1:]...)
+		}
+	}
+	count, fromStart, paths, err := lineCountArgs(args, true)
 	if err != nil {
 		return err
 	}

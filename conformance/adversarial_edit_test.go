@@ -12,7 +12,7 @@ func TestAdversarialCopyDevNull(t *testing.T) {
 		{"copy_from_dev_null_truncates", `cp /dev/null a.txt; wc -c < a.txt | sed 's/ //g'`},
 		{"copy_to_dev_null", `cp a.txt /dev/null; echo $?`},
 	} {
-		t.Run(tc.name, func(t *testing.T) { knownGap(t); compareStatus(t, tc.script) })
+		t.Run(tc.name, func(t *testing.T) { compareStatus(t, tc.script) })
 	}
 }
 

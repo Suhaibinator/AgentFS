@@ -315,7 +315,8 @@ func (p *Provider) Log(ctx context.Context, repo, commit string, limit int) ([]s
 		var batch []struct {
 			object
 			Commit struct {
-				Message string `json:"message"`
+				Message string         `json:"message"`
+				Author  githttp.Person `json:"author"`
 			} `json:"commit"`
 			Parents []object `json:"parents"`
 		}
@@ -328,7 +329,7 @@ func (p *Provider) Log(ctx context.Context, repo, commit string, limit int) ([]s
 			for _, parent := range item.Parents {
 				parents = append(parents, parent.SHA)
 			}
-			commits = append(commits, scm.Commit{ID: item.SHA, Message: item.Commit.Message, Parents: parents})
+			commits = append(commits, scm.Commit{ID: item.SHA, Message: item.Commit.Message, Parents: parents, Author: item.Commit.Author.Signature()})
 			if len(commits) == limit {
 				return commits, nil
 			}
@@ -374,6 +375,17 @@ func (p *Provider) WithGitHTTP(repo string, config githttp.Config) error {
 	p.publishers[repo] = publisher
 	p.mu.Unlock()
 	return nil
+}
+
+func (p *Provider) PublishAuthor(repo string) (string, string, bool) {
+	p.mu.RLock()
+	publisher := p.publishers[repo]
+	p.mu.RUnlock()
+	if publisher == nil {
+		return "", "", false
+	}
+	name, email := publisher.Author()
+	return name, email, true
 }
 
 func (p *Provider) Publish(ctx context.Context, repo, branch, parent string, changes []scm.Change, message string) (string, error) {

@@ -89,10 +89,14 @@ func runGit(ctx context.Context, call *Call) error {
 	case "add":
 		return r.add(ctx, args)
 	case "commit":
-		if len(args) != 2 || args[0] != "-m" || strings.TrimSpace(args[1]) == "" {
+		if len(args) != 2 || args[0] != "-m" {
 			return gitArgumentError(subcommand, args, "git commit -m message")
 		}
-		return r.commit(ctx, args[1])
+		message := gitCleanMessage(args[1])
+		if message == "" {
+			return fmt.Errorf("Aborting commit due to empty commit message. Use git commit -m message")
+		}
+		return r.commit(ctx, message)
 	case "push":
 		if len(args) != 0 {
 			return gitArgumentError(subcommand, args, "git push")
@@ -270,16 +274,21 @@ func gitRelative(cwd, p string) string {
 type gitStatusEntry struct {
 	x, y byte
 	path string
+	from string // the source of a staged rename
 }
 
-var gitStatusLabels = map[byte]string{'A': "new file:", 'D': "deleted:", 'M': "modified:", 'T': "typechange:"}
+var gitStatusLabels = map[byte]string{'A': "new file:", 'D': "deleted:", 'M': "modified:", 'R': "renamed:", 'T': "typechange:"}
 
 // status prints the long format, the cwd-relative short format, or the
-// repository-relative porcelain v1 format.
+// repository-relative porcelain v1 format, with git's defaults: staged
+// renames are detected, ignored files are left out, and an untracked
+// directory is listed once rather than file by file.
 func (r gitRepo) status(ctx context.Context, format string) error {
 	paths := r.candidates(r.root)
+	ignores := r.ignores()
 	var changes []gitStatusEntry
-	var untracked []string
+	var staged []gitDelta
+	var untrackedFiles []string
 	for _, p := range gitPaths(paths) {
 		base, index, work, err := r.files(ctx, p)
 		if err != nil {
@@ -287,18 +296,59 @@ func (r gitRepo) status(ctx context.Context, format string) error {
 		}
 		x, y := gitChange(base, index), gitChange(index, work)
 		if y == 'A' {
-			untracked = append(untracked, p)
+			ignored, err := ignores.ignored(ctx, p)
+			if err != nil {
+				return err
+			}
+			if !ignored {
+				untrackedFiles = append(untrackedFiles, p)
+			}
 			y = ' '
 		}
 		if x != ' ' || y != ' ' {
-			changes = append(changes, gitStatusEntry{x, y, p})
+			changes = append(changes, gitStatusEntry{x: x, y: y, path: p})
+			staged = append(staged, gitDelta{path: p, old: base, new: index})
 		}
+	}
+	// A staged rename replaces its source's deletion; git lists it by its
+	// destination, whose worktree state fills the second column.
+	renamed, err := r.renames(ctx, staged)
+	if err != nil {
+		return err
+	}
+	sources := make(map[string]string)
+	for _, delta := range renamed {
+		if delta.from != "" {
+			sources[delta.path] = delta.from
+		}
+	}
+	renamedFrom := make(map[string]bool)
+	for i, change := range changes {
+		if from, ok := sources[change.path]; ok {
+			changes[i].x, changes[i].from = 'R', from
+			renamedFrom[from] = true
+		}
+	}
+	changes = slices.DeleteFunc(changes, func(change gitStatusEntry) bool {
+		return renamedFrom[change.path] && change.x == 'D' && change.y == ' '
+	})
+	untracked, err := r.untrackedEntries(ctx, untrackedFiles)
+	if err != nil {
+		return err
 	}
 	cwd := r.call.FS.Abs(".")
 	name := func(p string, quoteSpace bool) string {
+		directory := strings.HasSuffix(p, "/")
+		p = strings.TrimSuffix(p, "/")
 		relative := r.relative(p)
 		if format != "porcelain" {
 			relative = gitRelative(cwd, p)
+		}
+		if directory {
+			relative += "/"
+			if relative == "/" {
+				relative = "./"
+			}
 		}
 		quoted := gitQuotePath(relative)
 		if quoteSpace && quoted == relative && strings.ContainsRune(relative, ' ') {
@@ -306,10 +356,16 @@ func (r gitRepo) status(ctx context.Context, format string) error {
 		}
 		return quoted
 	}
+	changeName := func(change gitStatusEntry, quoteSpace bool) string {
+		if change.from == "" {
+			return name(change.path, quoteSpace)
+		}
+		return name(change.from, quoteSpace) + " -> " + name(change.path, quoteSpace)
+	}
 	out := r.call.Stdout
 	if format != "long" {
 		for _, change := range changes {
-			if _, err := fmt.Fprintf(out, "%c%c %s\n", change.x, change.y, name(change.path, true)); err != nil {
+			if _, err := fmt.Fprintf(out, "%c%c %s\n", change.x, change.y, changeName(change, true)); err != nil {
 				return err
 			}
 		}
@@ -338,11 +394,11 @@ func (r gitRepo) status(ctx context.Context, format string) error {
 			fmt.Fprintf(&text, "Your branch is ahead of '%s' by %d commit%s.\n  (use \"git push\" to publish your local commits)\n\n", upstream, ahead, plural)
 		}
 	}
-	var staged, unstaged []gitStatusEntry
+	var stagedChanges, unstaged []gitStatusEntry
 	deleted := false
 	for _, change := range changes {
 		if change.x != ' ' {
-			staged = append(staged, change)
+			stagedChanges = append(stagedChanges, change)
 		}
 		if change.y != ' ' {
 			unstaged = append(unstaged, change)
@@ -366,15 +422,15 @@ func (r gitRepo) status(ctx context.Context, format string) error {
 	describe := func(entries []gitStatusEntry, staged bool) []string {
 		lines := make([]string, 0, len(entries))
 		for _, entry := range entries {
-			code := entry.y
+			code, label := entry.y, name(entry.path, false)
 			if staged {
-				code = entry.x
+				code, label = entry.x, changeName(entry, false)
 			}
-			lines = append(lines, fmt.Sprintf("%-12s%s", gitStatusLabels[code], name(entry.path, false)))
+			lines = append(lines, fmt.Sprintf("%-12s%s", gitStatusLabels[code], label))
 		}
 		return lines
 	}
-	section("Changes to be committed", []string{`git restore --staged <file>..." to unstage`}, describe(staged, true))
+	section("Changes to be committed", []string{`git restore --staged <file>..." to unstage`}, describe(stagedChanges, true))
 	add := "git add"
 	if deleted {
 		add = "git add/rm"
@@ -386,7 +442,7 @@ func (r gitRepo) status(ctx context.Context, format string) error {
 	}
 	section("Untracked files", []string{`git add <file>..." to include in what will be committed`}, untrackedLines)
 	switch {
-	case len(staged) != 0:
+	case len(stagedChanges) != 0:
 	case len(unstaged) != 0:
 		text.WriteString("no changes added to commit (use \"git add\" and/or \"git commit -a\")\n")
 	case len(untracked) != 0:
@@ -394,8 +450,53 @@ func (r gitRepo) status(ctx context.Context, format string) error {
 	default:
 		text.WriteString("nothing to commit, working tree clean\n")
 	}
-	_, err := io.WriteString(out, text.String())
+	_, err = io.WriteString(out, text.String())
 	return err
+}
+
+// untrackedEntries lists untracked files as git status does by default
+// (status.showUntrackedFiles=normal): a file inside a directory that holds
+// no tracked files is shown as its outermost such directory, with a slash.
+// The result is sorted, a directory name sorting with its slash.
+func (r gitRepo) untrackedEntries(ctx context.Context, files []string) ([]string, error) {
+	tracked := &gitTracked{r: r, cache: make(map[string]bool)}
+	seen := make(map[string]bool)
+	var entries []string
+	for _, p := range files {
+		entry := p
+		for dir := r.root; ; {
+			rest := strings.TrimPrefix(p, dir+"/")
+			first, _, nested := strings.Cut(rest, "/")
+			if !nested {
+				break
+			}
+			dir = dir + "/" + first
+			inside, err := tracked.under(ctx, dir)
+			if err != nil {
+				return nil, err
+			}
+			if !inside {
+				entry = dir + "/"
+				break
+			}
+		}
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		// A directory that replaces a file still in the index is not listed:
+		// git matches the entry against the index without its slash.
+		if strings.HasSuffix(entry, "/") {
+			if _, index, _, err := r.files(ctx, strings.TrimSuffix(entry, "/")); err != nil {
+				return nil, err
+			} else if index.found {
+				continue
+			}
+		}
+		entries = append(entries, entry)
+	}
+	sort.Strings(entries)
+	return entries, nil
 }
 
 func (r gitRepo) add(ctx context.Context, args []string) error {
@@ -486,16 +587,41 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 			return fmt.Errorf("pathspec did not match: %s", scope)
 		}
 	}
-	staged := make(map[string]vfs.Node)
-	blobs := make(map[string][]byte)
-	for _, p := range gitPaths(paths) {
-		base, err := r.base(ctx, p)
+	// Untracked files that .gitignore excludes are not added. A pathspec
+	// that names an ignored path, or a path inside an ignored directory,
+	// is reported after the other paths are staged.
+	ignores := r.ignores()
+	reported := make(map[string]bool)
+	for _, scope := range scopes {
+		entry, err := r.call.FS.Stat(ctx, scope)
+		excluded, err := ignores.excludedAt(ctx, scope, err == nil && entry.Mode.IsDir())
 		if err != nil {
 			return err
 		}
-		work, err := r.work(ctx, p)
+		if excluded == "" {
+			continue
+		}
+		if _, index, _, err := r.files(ctx, excluded); err != nil {
+			return err
+		} else if !index.found {
+			reported[r.relative(excluded)] = true
+		}
+	}
+	staged := make(map[string]vfs.Node)
+	blobs := make(map[string][]byte)
+	for _, p := range gitPaths(paths) {
+		base, index, work, err := r.files(ctx, p)
 		if err != nil {
 			return err
+		}
+		if !index.found && work.found {
+			ignored, err := ignores.ignored(ctx, p)
+			if err != nil {
+				return err
+			}
+			if ignored {
+				continue
+			}
 		}
 		switch gitChange(base, work) {
 		case ' ':
@@ -522,7 +648,16 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 		}
 	}
 	maps.Copy(state.Blobs, blobs)
-	return nil
+	if len(reported) == 0 {
+		return nil
+	}
+	var message strings.Builder
+	message.WriteString("The following paths are ignored by one of your .gitignore files:\n")
+	for _, name := range slices.Sorted(maps.Keys(reported)) {
+		message.WriteString(gitQuotePath(name) + "\n")
+	}
+	message.WriteString("hint: The other paths were added. git add -f is unsupported; change the .gitignore rules to add an ignored path.")
+	return errors.New(message.String())
 }
 
 func (r gitRepo) commit(ctx context.Context, message string) error {
@@ -669,6 +804,28 @@ func (r gitRepo) checkout(ctx context.Context, branch string) error {
 	return fmt.Errorf("unknown branch %q. Use git branch --list to find an existing branch", branch)
 }
 
+// gitCleanMessage applies git's default cleanup of a message given with -m:
+// trailing whitespace is removed from each line, runs of empty lines become
+// one, leading and trailing empty lines are dropped, and the message ends
+// with a newline. A message with no text becomes empty.
+func gitCleanMessage(message string) string {
+	var out strings.Builder
+	empties := 0
+	for line := range strings.SplitSeq(message, "\n") {
+		line = strings.TrimRight(line, " \t\n\v\f\r")
+		if line == "" {
+			empties++
+			continue
+		}
+		if empties > 0 && out.Len() > 0 {
+			out.WriteByte('\n')
+		}
+		empties = 0
+		out.WriteString(line + "\n")
+	}
+	return out.String()
+}
+
 func gitSubject(message string) string {
 	var subject []string
 	for line := range strings.SplitSeq(message, "\n") {
@@ -684,19 +841,43 @@ func gitSubject(message string) string {
 	return strings.Join(subject, " ")
 }
 
-func (r gitRepo) printCommit(id, message string, oneLine bool) error {
+// printCommit prints a commit in git's medium format, or as one line.
+func (r gitRepo) printCommit(id, message string, author scm.Signature, oneLine bool) error {
 	if oneLine {
 		_, err := fmt.Fprintf(r.call.Stdout, "%.12s %s\n", id, gitSubject(message))
 		return err
 	}
+	identity := "(unknown)"
+	if author.Name != "" || author.Email != "" {
+		identity = author.Name + " <" + author.Email + ">"
+	}
+	date := "(unknown)"
+	if !author.When.IsZero() {
+		date = author.When.Format("Mon Jan 2 15:04:05 2006 -0700")
+	}
 	var text strings.Builder
-	fmt.Fprintf(&text, "commit %s\n\n", id)
+	fmt.Fprintf(&text, "commit %s\nAuthor: %s\nDate:   %s\n\n", id, identity, date)
 	for line := range strings.SplitSeq(strings.TrimSuffix(message, "\n"), "\n") {
 		fmt.Fprintf(&text, "    %s\n", line)
 	}
-	text.WriteString("\n")
 	_, err := io.WriteString(r.call.Stdout, text.String())
 	return err
+}
+
+// localAuthor is the author of a pending commit: the identity the provider
+// will record when it publishes the commit, dated when it was committed.
+func (r gitRepo) localAuthor(commit vfs.LocalCommit) scm.Signature {
+	var author scm.Signature
+	if authors, ok := r.provider.(scm.AuthorProvider); ok {
+		if name, email, ok := authors.PublishAuthor(r.mount.Repository); ok {
+			author.Name, author.Email = name, email
+		}
+	}
+	author.When = commit.CreatedAt
+	if author.When.IsZero() {
+		author.When = time.Unix(0, 0).UTC()
+	}
+	return author
 }
 
 // gitLogPage is the first history request of an unlimited git log. Later
@@ -729,9 +910,20 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 			return fmt.Errorf("invalid git log count %q. %s", arg, gitLogUsage)
 		}
 	}
+	// A blank line separates commits in the medium format.
+	shown := false
+	print := func(id, message string, author scm.Signature) error {
+		if shown && !oneLine {
+			if err := writeText(r.call.Stdout, "\n"); err != nil {
+				return err
+			}
+		}
+		shown = true
+		return r.printCommit(id, message, author, oneLine)
+	}
 	pending := r.call.FS.State.Pending[r.root]
 	for i := len(pending) - 1; i >= 0 && limit != 0; i-- {
-		if err := r.printCommit(pending[i].ID, pending[i].Message, oneLine); err != nil {
+		if err := print(pending[i].ID, pending[i].Message, r.localAuthor(pending[i])); err != nil {
 			return err
 		}
 		limit--
@@ -751,7 +943,7 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 			return err
 		}
 		for _, commit := range commits[min(printed, len(commits)):min(request, len(commits))] {
-			if err := r.printCommit(commit.ID, commit.Message, oneLine); err != nil {
+			if err := print(commit.ID, commit.Message, commit.Author); err != nil {
 				return err
 			}
 			printed++

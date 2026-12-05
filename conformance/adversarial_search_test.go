@@ -34,7 +34,7 @@ func TestAdversarialSearchRound2(t *testing.T) {
 		{"tail_plus_offset", `tail +2 a.txt`},
 		{"tail_plus_offset_stdin", `tail +3 < a.txt`},
 	} {
-		t.Run(tc.name, func(t *testing.T) { knownGap(t); compareStatus(t, tc.script) })
+		t.Run(tc.name, func(t *testing.T) { compareStatus(t, tc.script) })
 	}
 }
 
@@ -50,7 +50,7 @@ func TestAdversarialGNUGrepRecursiveDefaultOperand(t *testing.T) {
 		`grep -rl alpha | sort`,
 		`grep -rc delta | sort`,
 	} {
-		t.Run(script, func(t *testing.T) { knownGap(t); compareStatus(t, script) })
+		t.Run(script, func(t *testing.T) { compareStatus(t, script) })
 	}
 }
 

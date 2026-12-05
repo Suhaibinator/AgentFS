@@ -32,14 +32,58 @@ type ignoreRule struct {
 // highest precedence. .gitignore applies only inside a Git repository.
 var ignoreFileNames = []string{".gitignore", ".ignore", ".rgignore"}
 
+// ignoreRules holds the gitignore-style rules in effect within each loaded
+// directory: those of its parent followed by its own. Later rules take
+// precedence, so deeper files and higher-precedence files override. ripgrep
+// and the virtual git share this engine.
+type ignoreRules map[string][]ignoreRule
+
+// extend records the rules in effect within dir given the rules of its own
+// ignore files. The parent's rules must already be recorded if they apply.
+func (s ignoreRules) extend(dir string, own []ignoreRule) {
+	var rules []ignoreRule
+	if dir != "/" {
+		rules = append(rules, s[path.Dir(dir)]...)
+	}
+	s[dir] = append(rules, own...)
+}
+
+// excludes reports whether the rules in effect in the parent of the
+// absolute path name exclude it.
+func (s ignoreRules) excludes(name string, isDir bool) bool {
+	return ignoredPath(s[path.Dir(name)], name, isDir)
+}
+
+// readIgnoreFile parses the ignore file described by entry in dir. Only
+// regular files are read; a symlinked ignore file is reported as unsupported.
+func readIgnoreFile(ctx context.Context, filesystem *vfs.FS, dir string, entry scm.Entry) ([]ignoreRule, error) {
+	filename := path.Join(dir, entry.Name)
+	if entry.Mode.Type() == fs.ModeSymlink {
+		return nil, fmt.Errorf("symlinked ignore file %q is unsupported", filename)
+	}
+	data, err := filesystem.ReadFile(ctx, filename)
+	if err != nil {
+		return nil, fmt.Errorf("cannot check ignore file %q: %w", filename, err)
+	}
+	rules, err := parseIgnoreFile(dir, string(data))
+	if err != nil {
+		return nil, fmt.Errorf("cannot read ignore file %q: %w", filename, err)
+	}
+	return rules, nil
+}
+
+// isIgnoreFile reports whether entry is an ignore file to read: a regular
+// file or a symlink, which readIgnoreFile rejects.
+func isIgnoreFile(entry scm.Entry) bool {
+	return entry.Mode.IsRegular() || entry.Mode.Type() == fs.ModeSymlink
+}
+
 // ripgrepIgnoreReadDir lists directories for a ripgrep traversal of target
 // and leaves out entries that ignore files in the directory or its parents
 // exclude. An explicit file argument never calls this reader.
 func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Context, string) ([]scm.Entry, error) {
 	gitDirs := make(map[string]bool)
-	// rules holds the rules in effect within each listed directory. Rules
-	// from deeper directories and higher-precedence files come later.
-	rules := make(map[string][]ignoreRule)
+	rules := make(ignoreRules)
 	load := func(ctx context.Context, dir string, entries []scm.Entry) error {
 		_, _, mounted := filesystem.MountFor(dir)
 		byName := make(map[string]scm.Entry, len(entries))
@@ -50,16 +94,9 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 			}
 		}
 		var own []ignoreRule
-		if dir != "/" {
-			own = append(own, rules[path.Dir(dir)]...)
-		}
 		for _, name := range ignoreFileNames {
 			entry, ok := byName[name]
-			if !ok {
-				continue
-			}
-			isLink := entry.Mode.Type() == fs.ModeSymlink
-			if !entry.Mode.IsRegular() && !isLink {
+			if !ok || !isIgnoreFile(entry) {
 				continue
 			}
 			if name == ".gitignore" {
@@ -74,21 +111,13 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 					continue
 				}
 			}
-			filename := path.Join(dir, name)
-			if isLink {
-				return &ripgrepIgnoreError{fmt.Errorf("symlinked ignore file %q is unsupported. Use rg --no-ignore to search without ignore rules", filename)}
-			}
-			data, err := filesystem.ReadFile(ctx, filename)
+			parsed, err := readIgnoreFile(ctx, filesystem, dir, entry)
 			if err != nil {
-				return &ripgrepIgnoreError{fmt.Errorf("cannot check ignore file %q: %w. Use rg --no-ignore to search without ignore rules", filename, err)}
-			}
-			parsed, err := parseIgnoreFile(dir, string(data))
-			if err != nil {
-				return &ripgrepIgnoreError{fmt.Errorf("cannot read ignore file %q: %w. Use rg --no-ignore to search without ignore rules", filename, err)}
+				return &ripgrepIgnoreError{fmt.Errorf("%w. Use rg --no-ignore to search without ignore rules", err)}
 			}
 			own = append(own, parsed...)
 		}
-		rules[dir] = own
+		rules.extend(dir, own)
 		return nil
 	}
 	root := filesystem.Abs(target)
@@ -118,13 +147,12 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 		if err := load(ctx, abs, entries); err != nil {
 			return nil, err
 		}
-		applicable := rules[abs]
-		if len(applicable) == 0 {
+		if len(rules[abs]) == 0 {
 			return entries, nil
 		}
 		kept := make([]scm.Entry, 0, len(entries))
 		for _, entry := range entries {
-			if !ignoredPath(applicable, path.Join(abs, entry.Name), entry.Mode.IsDir()) {
+			if !rules.excludes(path.Join(abs, entry.Name), entry.Mode.IsDir()) {
 				kept = append(kept, entry)
 			}
 		}
@@ -135,7 +163,6 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 // ignoredPath applies gitignore precedence: the last matching rule wins.
 func ignoredPath(rules []ignoreRule, name string, isDir bool) bool {
 	for _, rule := range slices.Backward(rules) {
-
 		if rule.dirOnly && !isDir {
 			continue
 		}

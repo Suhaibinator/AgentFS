@@ -72,9 +72,12 @@ func (p *Provider) get(ctx context.Context, endpoint string, query url.Values, o
 }
 
 type commitRecord struct {
-	ID      string   `json:"id"`
-	Message string   `json:"message"`
-	Parents []string `json:"parent_ids"`
+	ID          string   `json:"id"`
+	Message     string   `json:"message"`
+	Parents     []string `json:"parent_ids"`
+	AuthorName  string   `json:"author_name"`
+	AuthorEmail string   `json:"author_email"`
+	AuthorDate  string   `json:"authored_date"`
 }
 
 func (p *Provider) Resolve(ctx context.Context, repo, ref string) (string, error) {
@@ -246,7 +249,8 @@ func (p *Provider) Log(ctx context.Context, repo, commit string, limit int) ([]s
 	}
 	commits := make([]scm.Commit, 0, len(records))
 	for _, record := range records {
-		commits = append(commits, scm.Commit{ID: record.ID, Message: record.Message, Parents: record.Parents})
+		author := githttp.Person{Name: record.AuthorName, Email: record.AuthorEmail, Date: record.AuthorDate}
+		commits = append(commits, scm.Commit{ID: record.ID, Message: record.Message, Parents: record.Parents, Author: author.Signature()})
 	}
 	return commits, nil
 }
@@ -332,6 +336,15 @@ func (p *Provider) WithGitHTTP(repo string, config githttp.Config) error {
 	}
 	p.publishers.Store(repo, publisher)
 	return nil
+}
+
+func (p *Provider) PublishAuthor(repo string) (string, string, bool) {
+	publisher, ok := p.publishers.Load(repo)
+	if !ok {
+		return "", "", false
+	}
+	name, email := publisher.(*githttp.Publisher).Author()
+	return name, email, true
 }
 
 func (p *Provider) Publish(ctx context.Context, repo, branch, parent string, changes []scm.Change, message string) (string, error) {
