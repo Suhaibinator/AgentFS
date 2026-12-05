@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/githttp"
 	"github.com/Suhaibinator/AgentFS/scm/internal/rest"
 )
@@ -44,6 +45,11 @@ type Installation struct {
 	client  http.Client
 	tokens  *installationTokens
 }
+
+var (
+	_ scm.Provider  = (*Installation)(nil)
+	_ scm.TagLister = (*Installation)(nil)
+)
 
 // NewInstallation constructs a provider. The first authenticated request
 // exchanges an App JWT for an installation token; tokens are kept in memory.

@@ -28,7 +28,10 @@ type Provider struct {
 	publishers sync.Map
 }
 
-var _ scm.Provider = (*Provider)(nil)
+var (
+	_ scm.Provider  = (*Provider)(nil)
+	_ scm.TagLister = (*Provider)(nil)
+)
 
 // New uses a Gitea API root, including any installation subpath and /api/v1.
 // Pass an empty token to access public repositories anonymously.
@@ -297,6 +300,38 @@ func (p *Provider) Branches(ctx context.Context, repo string) ([]string, error) 
 		if !hasNext(headers, len(branches), len(response), pageSize) {
 			sort.Strings(branches)
 			return branches, nil
+		}
+	}
+}
+
+// Tags lists the repository's tags with the commits they point to, sorted by name.
+func (p *Provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
+	endpoint, err := repoPath(repo, "tags")
+	if err != nil {
+		return nil, err
+	}
+	var tags []scm.Tag
+	for page := 1; ; page++ {
+		var response []struct {
+			Name   string `json:"name"`
+			Commit struct {
+				SHA string `json:"sha"`
+			} `json:"commit"`
+		}
+		query := url.Values{"page": {strconv.Itoa(page)}, "limit": {strconv.Itoa(pageSize)}}
+		headers, err := p.get(ctx, endpoint, query, &response)
+		if err != nil {
+			return nil, err
+		}
+		for _, tag := range response {
+			if !scm.ValidTagName(tag.Name) || (tag.Commit.SHA != "" && !validComponent(tag.Commit.SHA)) {
+				return nil, fmt.Errorf("Gitea returned an invalid tag %q", tag.Name)
+			}
+			tags = append(tags, scm.Tag{Name: tag.Name, Commit: tag.Commit.SHA})
+		}
+		if !hasNext(headers, len(tags), len(response), pageSize) {
+			sort.Slice(tags, func(i, j int) bool { return tags[i].Name < tags[j].Name })
+			return tags, nil
 		}
 	}
 }
