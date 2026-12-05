@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // oracleCommand starts a reference process that may write only beneath
@@ -53,4 +54,16 @@ func TestOracleSandbox(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(outside, "out")); !os.IsNotExist(err) {
 		t.Fatalf("write outside the sandbox was not blocked: %v", err)
 	}
+}
+
+// referenceAccepts reports whether a reference utility exits successfully for
+// args. Callers pass only read-only arguments such as os.DevNull.
+func referenceAccepts(t *testing.T, tool string, args ...string) bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := oracleCommand(t, ctx, t.TempDir(), filepath.Join(unixTools, tool), args...)
+	cmd.Env = []string{"PATH=" + unixTools, "LC_ALL=C"}
+	boundOracleProcess(cmd)
+	return cmd.Run() == nil
 }

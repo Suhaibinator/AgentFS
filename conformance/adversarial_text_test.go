@@ -3,10 +3,12 @@
 package conformance
 
 import (
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -196,7 +198,7 @@ func TestAdversarialTextGuards(t *testing.T) {
 		`rg -c '' empty; echo $?`, `rg -x '' a.txt; echo $?`, `rg alpha a.txt missing; echo $?`, `rg -w al a.txt; echo $?`,
 		`sed -n '/alpha/,1p' a.txt`, `sed -n '3,/alpha/p' a.txt b.txt`, `sed '/beta/,/beta/d' a.txt b.txt`, `sed 's/a/b/g' a.txt > a.txt; cat a.txt`,
 		`sed -E 's/(x)?a/[\1]/' a.txt`, `sed 's/x*$/!/' a.txt`, `sed 's/a*/<&>/g' b.txt`,
-		`head -n 99999999999999999999 a.txt`, `tail -n 1 b.txt a.txt`, `tail -n -0 a.txt`, `cat a.txt dir; echo $?`,
+		`tail -n 1 b.txt a.txt`, `tail -n -0 a.txt`, `cat a.txt dir; echo $?`,
 		`uniq dir; echo $?`, `wc -l missing; echo $?`, `sort -ru < a.txt`,
 		`echo '1 b
 1 a
@@ -205,5 +207,22 @@ func TestAdversarialTextGuards(t *testing.T) {
 -1' | sort -n`,
 	} {
 		t.Run(script, func(t *testing.T) { compareStatus(t, script) })
+	}
+}
+
+// GNU and BSD reject a line count beyond the integer range, and AgentFS
+// follows them. uutils coreutils (the default on Ubuntu 25.10 and later,
+// including CI's ubuntu-latest) treats it as unlimited, so each case is
+// skipped where the reference accepts the count.
+func TestAdversarialOversizedLineCount(t *testing.T) {
+	const huge = "99999999999999999999"
+	for _, args := range [][]string{{"head", "-n", huge}, {"tail", "-n", huge}, {"tail", "-n", "+" + huge}} {
+		script := strings.Join(args, " ") + " a.txt"
+		t.Run(script, func(t *testing.T) {
+			if referenceAccepts(t, args[0], append(args[1:], os.DevNull)...) {
+				t.Skipf("reference %s accepts an out-of-range count (uutils coreutils); GNU and BSD reject it", args[0])
+			}
+			compareStatus(t, script)
+		})
 	}
 }
