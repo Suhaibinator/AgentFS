@@ -23,11 +23,14 @@ type memoryRepoJSON struct {
 	Commits  map[string]memoryCommitJSON `json:"commits"`
 }
 
+// memoryCommitJSON stores a commit's first parent in Parent and a merge's
+// other parents, in order, in MergeParents.
 type memoryCommitJSON struct {
-	Parent  string                    `json:"parent,omitempty"`
-	Message string                    `json:"message"`
-	Time    time.Time                 `json:"time"`
-	Files   map[string]memoryFileJSON `json:"files"`
+	Parent       string                    `json:"parent,omitempty"`
+	MergeParents []string                  `json:"merge_parents,omitempty"`
+	Message      string                    `json:"message"`
+	Time         time.Time                 `json:"time"`
+	Files        map[string]memoryFileJSON `json:"files"`
 }
 
 type memoryFileJSON struct {
@@ -47,6 +50,7 @@ func (m *Memory) MarshalJSON() ([]byte, error) {
 			commit := memoryCommitJSON{Message: s.commit.Message, Time: s.stamp, Files: make(map[string]memoryFileJSON, len(s.files))}
 			if len(s.commit.Parents) > 0 {
 				commit.Parent = s.commit.Parents[0]
+				commit.MergeParents = s.commit.Parents[1:]
 			}
 			for p, f := range s.files {
 				sum := sha256.Sum256(f.Data)
@@ -97,15 +101,23 @@ func (m *Memory) UnmarshalJSON(data []byte) error {
 			if err := validateTree(s.files); err != nil {
 				return err
 			}
-			s.identify(c.Parent, c.Message, c.Time)
+			var parents []string
+			if c.Parent != "" {
+				parents = append([]string{c.Parent}, c.MergeParents...)
+			} else if len(c.MergeParents) > 0 {
+				return bad("commit %q has merge parents but no first parent", id)
+			}
+			s.identify(parents, c.Message, c.Time)
 			if s.commit.ID != id {
 				return bad("commit %q does not match its contents", id)
 			}
 			r.commits[id] = s
 		}
-		for id, c := range saved.Commits {
-			if c.Parent != "" && r.commits[c.Parent] == nil {
-				return bad("commit %q has a missing parent", id)
+		for id, s := range r.commits {
+			for _, parent := range s.commit.Parents {
+				if r.commits[parent] == nil {
+					return bad("commit %q has a missing parent", id)
+				}
 			}
 		}
 		for branch, id := range saved.Branches {

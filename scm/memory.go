@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -88,7 +89,7 @@ func (m *Memory) SeedFiles(repo, branch string, files []Change) (string, error) 
 	if err := validateTree(s.files); err != nil {
 		return "", err
 	}
-	s.identify("", "Initial commit", time.Time{})
+	s.identify(nil, "Initial commit", time.Time{})
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -106,12 +107,20 @@ func (m *Memory) SeedFiles(repo, branch string, files []Change) (string, error) 
 	return s.commit.ID, nil
 }
 
-func (s *snapshot) identify(parent, message string, timestamp time.Time) {
+func (s *snapshot) identify(parents []string, message string, timestamp time.Time) {
 	s.stamp = timestamp
 	h := sha256.New()
 	// String-keyed maps have deterministic order in JSON.
 	enc := json.NewEncoder(h)
+	parent := ""
+	if len(parents) > 0 {
+		parent = parents[0]
+	}
 	_ = enc.Encode(parent)
+	// Only merges encode further parents, so other commit IDs are unchanged.
+	for _, other := range parents[min(1, len(parents)):] {
+		_ = enc.Encode(other)
+	}
 	_ = enc.Encode(message)
 	_ = enc.Encode(timestamp.Unix())
 	_ = enc.Encode(s.files)
@@ -122,7 +131,7 @@ func (s *snapshot) identify(parent, message string, timestamp time.Time) {
 	author := Signature{Name: MemoryAuthorName, Email: MemoryAuthorEmail, When: timestamp.UTC()}
 	s.commit = Commit{ID: hex.EncodeToString(h.Sum(nil)), Message: message, Author: author}
 	if parent != "" {
-		s.commit.Parents = []string{parent}
+		s.commit.Parents = slices.Clone(parents)
 	}
 }
 
@@ -348,6 +357,7 @@ func (m *Memory) Branches(ctx context.Context, repo string) ([]string, error) {
 	return names, nil
 }
 
+// Log follows first parents, so it omits commits that a merge brought in.
 func (m *Memory) Log(ctx context.Context, repo, commit string, limit int) ([]Commit, error) {
 	s, err := m.immutable(ctx, repo, commit)
 	if err != nil {
@@ -370,6 +380,26 @@ func (m *Memory) Log(ctx context.Context, repo, commit string, limit int) ([]Com
 }
 
 func (m *Memory) Publish(ctx context.Context, repo, branch, parent string, changes []Change, message string) (string, error) {
+	return m.publish(ctx, repo, branch, []string{parent}, changes, message)
+}
+
+// PublishMerge commits a merge of the branch tip parents[0] with the other
+// parents. Changes apply to the first parent's tree, as git diff of the first
+// parent and the merge would show them.
+func (m *Memory) PublishMerge(ctx context.Context, repo, branch string, parents []string, changes []Change, message string) (string, error) {
+	if len(parents) < 2 {
+		return "", fmt.Errorf("merge needs at least two parents: %w", fs.ErrInvalid)
+	}
+	for _, other := range parents[1:] {
+		if _, err := m.immutable(ctx, repo, other); err != nil {
+			return "", err
+		}
+	}
+	return m.publish(ctx, repo, branch, parents, changes, message)
+}
+
+func (m *Memory) publish(ctx context.Context, repo, branch string, parents []string, changes []Change, message string) (string, error) {
+	parent := parents[0]
 	base, err := m.immutable(ctx, repo, parent)
 	if err != nil {
 		return "", err
@@ -402,7 +432,7 @@ func (m *Memory) Publish(ctx context.Context, repo, branch, parent string, chang
 		return "", err
 	}
 	timestamp, _ := CommitTime(ctx)
-	s.identify(parent, message, timestamp)
+	s.identify(parents, message, timestamp)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
