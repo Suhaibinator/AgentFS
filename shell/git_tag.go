@@ -138,8 +138,88 @@ func (r gitRepo) tag(ctx context.Context, args []string) error {
 	return writeText(r.call.Stdout, out.String())
 }
 
-// gitVersionCompare orders names as git's version:refname sort does.
-// It returns a negative, zero or positive result.
+// gitVersionCompare orders names as git's version:refname sort does when
+// versionsort.suffix is not set. It returns a negative, zero or positive
+// result.
+//
+// Names compare byte by byte up to their first difference. When that
+// difference is not inside a run of digits, the byte values decide (a name
+// that ends first is smaller). When it is, the whole digit runs that hold it
+// are compared as numbers instead; see compareDigitRuns.
 func gitVersionCompare(l, r string) int {
-	panic("TODO: reimplement from the documented rules")
+	i := 0
+	for i < len(l) && i < len(r) && l[i] == r[i] {
+		i++
+	}
+	if i == len(l) && i == len(r) {
+		return 0
+	}
+	// start is where the digit run that the shared prefix ends with begins,
+	// or i if the prefix does not end with a digit.
+	start := i
+	for start > 0 && isASCIIDigit(l[start-1]) {
+		start--
+	}
+	lDigit, rDigit := i < len(l) && isASCIIDigit(l[i]), i < len(r) && isASCIIDigit(r[i])
+	// The difference lies in digit runs when both names have a digit there,
+	// or when one name's run continues past the shared digits and the
+	// other's stops.
+	if (lDigit && rDigit) || ((lDigit || rDigit) && start < i) {
+		if c := compareDigitRuns(digitRun(l, start), digitRun(r, start)); c != 0 {
+			return c
+		}
+	}
+	return byteAt(l, i) - byteAt(r, i)
 }
+
+// compareDigitRuns compares two digit runs that start at the same place and
+// differ, or returns 0 when the byte at the first difference decides. A run
+// with no leading zero is an integer. Integers compare by value: the longer is
+// bigger, and between two of one length the first differing digit decides. A
+// run with a leading zero is a fraction ("012" is like .012), and every fraction
+// sorts before every integer. Of two fractions, the one with more leading
+// zeros is smaller; with as many leading zeros, the first differing byte
+// decides, as in plain text, even when it is the byte after one of the runs.
+// The last digit of a run is never counted as a leading zero, so "0" is the
+// integer zero and "00" is a fraction with one leading zero. This gives the
+// documented example order 000 < 00 < 01 < 010 < 09 < 0 < 1 < 9 < 10.
+func compareDigitRuns(a, b string) int {
+	za, zb := leadingZeros(a), leadingZeros(b)
+	switch {
+	case za != zb:
+		return zb - za
+	case za == 0 && len(a) != len(b):
+		return len(a) - len(b)
+	}
+	return 0
+}
+
+// leadingZeros counts the zeros that start the digit run s, not counting its
+// last digit.
+func leadingZeros(s string) int {
+	n := 0
+	for n < len(s)-1 && s[n] == '0' {
+		n++
+	}
+	return n
+}
+
+// digitRun returns the run of digits in s that starts at start.
+func digitRun(s string, start int) string {
+	end := start
+	for end < len(s) && isASCIIDigit(s[end]) {
+		end++
+	}
+	return s[start:end]
+}
+
+// byteAt returns s[i], or -1 past the end of s, so that a name sorts before
+// any longer name that it is a prefix of.
+func byteAt(s string, i int) int {
+	if i < len(s) {
+		return int(s[i])
+	}
+	return -1
+}
+
+func isASCIIDigit(c byte) bool { return '0' <= c && c <= '9' }
