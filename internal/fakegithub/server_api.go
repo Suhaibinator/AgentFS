@@ -45,7 +45,9 @@ func (s *Server) fixtures() *apiFixtures {
 }
 
 // SetAPIFixture serves f for GET path, an API path such as
-// "/repos/octo/hello/releases" or "/repositories/7/releases".
+// "/repos/octo/hello/releases" or "/repositories/7/releases". A path with a
+// query, such as "/repos/octo/hello/git/trees/ID?recursive=1", serves
+// requests with exactly that query in place of the fixture for the path.
 func (s *Server) SetAPIFixture(path string, f APIFixture) {
 	st := s.fixtures()
 	st.mu.Lock()
@@ -62,7 +64,10 @@ func serveFixture(s *Server, w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, s.prefix)
 	st := s.fixtures()
 	st.mu.Lock()
-	f, ok := st.m[path]
+	f, ok := st.m[path+"?"+r.URL.RawQuery]
+	if !ok {
+		f, ok = st.m[path]
+	}
 	st.mu.Unlock()
 	if !ok {
 		NotFound(w)

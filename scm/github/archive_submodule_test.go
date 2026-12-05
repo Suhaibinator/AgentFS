@@ -3,6 +3,7 @@ package github_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +34,9 @@ func (f archiveTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 type gitFixture struct {
 	commit, tree string
 	tarball      []byte
+	// listing is the whole tree by path, as GitHub answers a recursive
+	// tree request.
+	listing []map[string]string
 }
 
 // serveGitRepo commits files and submodules (path to commit ID) with git and
@@ -91,29 +96,41 @@ func serveGitRepo(t *testing.T, server *fakegithub.Server, files, submodules map
 		Status: http.StatusFound,
 		Header: http.Header{"Location": {"https://codeload.github.com/octo/hello/legacy.tar.gz/" + fixture.commit}},
 	})
-	trees := []string{fixture.tree}
-	for line := range strings.SplitSeq(strings.TrimSpace(run("ls-tree", "-r", "-t", "HEAD")), "\n") {
-		fields := strings.Fields(line)
+	// Each tree alone, and the whole tree by path in one answer.
+	trees := map[string][]map[string]string{"": {}}
+	ids := map[string]string{"": fixture.tree}
+	for line := range strings.SplitSeq(strings.TrimSuffix(run("ls-tree", "-r", "-t", "HEAD"), "\n"), "\n") {
+		meta, name, _ := strings.Cut(line, "\t")
+		fields := strings.Fields(meta)
+		entry := map[string]string{"path": name, "mode": fields[0], "type": fields[1], "sha": fields[2]}
+		fixture.listing = append(fixture.listing, entry)
+		dir, base := path.Split(name)
+		dir = strings.TrimSuffix(dir, "/")
+		trees[dir] = append(trees[dir], map[string]string{"path": base, "mode": fields[0], "type": fields[1], "sha": fields[2]})
 		switch fields[1] {
 		case "tree":
-			trees = append(trees, fields[2])
+			ids[name], trees[name] = fields[2], []map[string]string{}
 		case "blob":
-			content := run("cat-file", "blob", fields[2])
+			content := files[name]
+			if blobID(content) != fields[2] {
+				content = run("cat-file", "blob", fields[2])
+			}
 			server.SetAPIFixture(api+"/git/blobs/"+fields[2], fakegithub.APIFixture{
 				Body: body(map[string]string{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(content))}),
 			})
 		}
 	}
-	for _, tree := range trees {
-		var entries []map[string]string
-		for line := range strings.SplitSeq(strings.TrimSuffix(run("ls-tree", tree), "\n"), "\n") {
-			meta, name, _ := strings.Cut(line, "\t")
-			fields := strings.Fields(meta)
-			entries = append(entries, map[string]string{"path": name, "mode": fields[0], "type": fields[1], "sha": fields[2]})
-		}
-		server.SetAPIFixture(api+"/git/trees/"+tree, fakegithub.APIFixture{Body: body(map[string]any{"sha": tree, "tree": entries, "truncated": false})})
+	for dir, entries := range trees {
+		server.SetAPIFixture(api+"/git/trees/"+ids[dir], fakegithub.APIFixture{Body: body(map[string]any{"sha": ids[dir], "tree": entries, "truncated": false})})
 	}
+	server.SetAPIFixture(api+"/git/trees/"+fixture.tree+"?recursive=1", fakegithub.APIFixture{
+		Body: body(map[string]any{"sha": fixture.tree, "tree": fixture.listing, "truncated": false}),
+	})
 	return fixture
+}
+
+func blobID(content string) string {
+	return fmt.Sprintf("%x", sha1.Sum([]byte(fmt.Sprintf("blob %d\x00%s", len(content), content))))
 }
 
 // A recursive search reads one verified archive although the repository has
@@ -215,13 +232,11 @@ func TestRecursiveSearchWithSubmodulesUsesArchive(t *testing.T) {
 				if len(rejections) != 0 {
 					t.Fatalf("archive rejected: %v", rejections)
 				}
-				// The search costs the commit, the tarball redirect and the
-				// trees that differ from the tarball: the root, vendor,
-				// modules and modules/deep for the submodules, and build if
-				// the tarball has it as an empty directory, as GitHub's do.
-				// Each left-out path is then read through the API: its
-				// commit, its trees and its blob.
-				if blobs != leftOut || downloads != 1 || total > 7+5*leftOut {
+				// The search costs the commit, the tarball redirect and one
+				// listing of the whole tree, whichever directories differ
+				// from the tarball. Each left-out file is then read by the
+				// blob ID that the tree gives for it.
+				if blobs != leftOut || downloads != 1 || count("/git/trees/") != 1 || total != 3+leftOut {
 					t.Fatalf("with the archive: %d blob requests, %d downloads, %d API requests: %v", blobs, downloads, total, requestPaths(server))
 				}
 			}

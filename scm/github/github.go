@@ -260,16 +260,20 @@ func (p *Provider) ReadFile(ctx context.Context, repo, commit, path string) ([]b
 	if entry.Type != "blob" {
 		return nil, fmt.Errorf("github file %q has unsupported Git object type %q: %w", path, entry.Type, scm.ErrUnsupported)
 	}
+	return p.readBlob(ctx, endpoint, entry.SHA)
+}
+
+func (p *Provider) readBlob(ctx context.Context, endpoint, id string) ([]byte, error) {
 	var blob struct {
 		Content  string `json:"content"`
 		Encoding string `json:"encoding"`
 	}
-	_, err = p.request(ctx, http.MethodGet, endpoint+"/git/blobs/"+url.PathEscape(entry.SHA), nil, nil, &blob)
+	_, err := p.request(ctx, http.MethodGet, endpoint+"/git/blobs/"+url.PathEscape(id), nil, nil, &blob)
 	if err != nil {
 		return nil, err
 	}
 	if blob.Encoding != "base64" {
-		return nil, fmt.Errorf("github blob %q has unsupported encoding %q", entry.SHA, blob.Encoding)
+		return nil, fmt.Errorf("github blob %q has unsupported encoding %q", id, blob.Encoding)
 	}
 	return base64.StdEncoding.DecodeString(blob.Content)
 }

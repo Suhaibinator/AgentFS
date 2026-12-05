@@ -33,13 +33,23 @@ func (r contextReader) Read(data []byte) (int, error) {
 	return r.Reader.Read(data)
 }
 
+// rejection is a reason to reject an archive that holds for every download
+// of it: the archive is over a limit or does not match the commit's tree.
+// The wrapper remembers these. A failed download or tree lookup is not one.
+type rejection struct{ reason string }
+
+func (r *rejection) Error() string        { return r.reason + ": " + fs.ErrInvalid.Error() }
+func (r *rejection) Is(target error) bool { return target == fs.ErrInvalid }
+
 // rejectf describes why an archive was rejected. The reasons reach
 // Config.Rejected, so they name repository paths but never archive URLs.
 func rejectf(format string, args ...any) error {
-	return fmt.Errorf(format+": %w", append(args, fs.ErrInvalid)...)
+	return &rejection{fmt.Sprintf(format, args...)}
 }
 
-func parse(ctx context.Context, k key, archive Archive, config Config) (*tree, error) {
+// parse reads an archive into memory and hashes it. The archive is not
+// verified until it matches the commit's tree or is reconciled with it.
+func parse(ctx context.Context, k key, archive Archive, config Config) (*verifier, error) {
 	expected, err := hex.DecodeString(archive.TreeID)
 	if err != nil {
 		return nil, rejectf("the commit's tree ID is not hexadecimal")
@@ -77,7 +87,12 @@ func parse(ctx context.Context, k key, archive Archive, config Config) (*tree, e
 		size:   512 + int64(len(k.repo)) + int64(len(k.commit)),
 		dirs:   map[string][]scm.Entry{"": nil},
 		files:  make(map[string][]byte),
+		blobs:  make(map[string][]byte),
 		absent: make(map[string]struct{}),
+
+		readBlob: archive.ReadBlob,
+		newHash:  newHash,
+		fetched:  make(map[string][]byte),
 	}
 	if t.size > config.MaxCacheBytes {
 		return nil, rejectf("the archive exceeds the cache of %d bytes", config.MaxCacheBytes)
@@ -146,17 +161,15 @@ func parse(ctx context.Context, k key, archive Archive, config Config) (*tree, e
 	if compressed.N == 0 && !atEOF(contextReader{ctx, archive.Body}) {
 		return nil, rejectf("the archive exceeds %d bytes compressed", config.MaxCompressedBytes)
 	}
-	v := verifier{
-		tree: t, ctx: ctx, config: config, newHash: newHash, readTree: archive.ReadTree,
-		ids: make(map[string][]byte), entries: len(b.modes),
+	v := &verifier{
+		tree: t, ctx: ctx, config: config, want: expected,
+		readTree: archive.ReadTree, readTrees: archive.ReadTreeRecursive,
+		ids: make(map[string][]byte), trees: make(map[string][]listedEntry), entries: len(b.modes),
 	}
 	if err := v.hash(""); err != nil {
 		return nil, err
 	}
-	if err := v.reconcile("", expected); err != nil {
-		return nil, err
-	}
-	return t, nil
+	return v, nil
 }
 
 // readError explains a failed read of the archive stream. Reaching a size
@@ -185,7 +198,7 @@ func consumePadding(reader io.Reader) error {
 		n, err := reader.Read(buffer[:])
 		for _, b := range buffer[:n] {
 			if b != 0 {
-				return fs.ErrInvalid
+				return rejectf("the archive has data after its end marker")
 			}
 		}
 		if err == io.EOF {
@@ -292,32 +305,51 @@ func (b *archiveBuilder) addEntry(name string, mode fs.FileMode, size int64) err
 	return nil
 }
 
-// maxTreeLookups bounds the ReadTree calls for one archive: the directories
-// in which the archive may differ from the commit's tree, and their parents.
-const maxTreeLookups = 256
+// maxTreeReads bounds the ReadTree calls for one archive. One
+// ReadTreeRecursive call covers every directory of all but very large
+// repositories, so these serve the directories that differ where the
+// provider has no such call or cut its answer short. At 100 to 200 ms a
+// call, the bound keeps verification well within a command's time limit.
+const maxTreeReads = 32
+
+// maxRewritten bounds the archived files that may differ from their blobs.
+// The export-subst, ident and eol attributes rewrite a few files of an
+// honest archive. An archive that differs in more is not worth keeping.
+const maxRewritten = 256
 
 // verifier checks an archive against the commit's root tree ID.
 //
 // An archive that holds every file of the commit hashes to that ID, which
-// needs nothing but the archive. Two things make an honest archive differ.
+// needs nothing but the archive. Three things make an honest archive differ.
 // A submodule is a gitlink in the tree (mode 160000 with the submodule's
-// commit) and an empty directory in the archive. And git archive leaves out
-// paths that have the export-ignore attribute. So where a directory of the
-// archive does not hash to the tree ID expected for it, the verifier reads
-// that tree object with ReadTree, checks that the answer hashes to the ID it
-// asked for, and compares the directory with it entry by entry, descending
-// only into subdirectories that differ in turn. Every byte the archive
-// serves is thus still bound to the root tree ID by Git's own hashes, and
-// that ID stays the only trusted input.
+// commit) and an empty directory in the archive. git archive leaves out
+// paths that have the export-ignore attribute. And it rewrites files that
+// have the export-subst, ident or eol attributes.
+//
+// So where a directory of the archive does not hash to the tree ID expected
+// for it, the verifier compares it entry by entry with that tree object,
+// descending only into subdirectories that differ in turn. It trusts a tree
+// object only for the ID that its entries hash to, whether the provider
+// returned it alone or in a listing of the whole tree, and it follows only
+// IDs that a trusted tree names, starting from the root tree ID. An archived
+// file is served only if it hashes to the blob ID that its tree names. Every
+// byte the archive serves is thus bound to the root tree ID by Git's own
+// hashes, and that ID stays the only trusted input.
 type verifier struct {
 	*tree
-	ctx      context.Context
-	config   Config
-	newHash  func() hash.Hash
-	readTree func(ctx context.Context, id string) ([]TreeEntry, error)
-	ids      map[string][]byte // tree IDs of the archive's directories
-	lookups  int
-	entries  int
+	ctx       context.Context
+	config    Config
+	want      []byte // the commit's root tree ID
+	readTree  func(ctx context.Context, id string) ([]TreeEntry, error)
+	readTrees func(ctx context.Context, id string) ([]TreeEntry, error)
+	ids       map[string][]byte        // tree IDs of the archive's directories
+	trees     map[string][]listedEntry // tree objects by ID, each checked against it
+	listErr   error                    // why readTrees failed, if it did
+	reads     int                      // readTree calls
+	requests  int                      // readTree and readTrees calls
+	entries   int
+	rewritten []string
+	differs   bool
 }
 
 // hash records the Git tree ID of dir and of every directory below it, as
@@ -363,37 +395,36 @@ func (v *verifier) hash(dir string) error {
 	return nil
 }
 
-// reconcile accepts dir if it hashes to want. Otherwise it compares dir with
-// the tree object want and accepts only the differences an honest archive
-// has: a submodule held as an empty directory, which becomes the irregular
-// entry that providers list for a gitlink, and paths left out of the
-// archive, which are from then on read from the wrapped provider.
-func (v *verifier) reconcile(dir string, want []byte) error {
+// matches reports whether the archive alone hashes to the commit's tree.
+func (v *verifier) matches() bool { return bytes.Equal(v.ids[""], v.want) }
+
+// reconcile verifies an archive that does not match the commit's tree
+// against that tree's objects, which it reads from the provider.
+func (v *verifier) reconcile() error {
+	v.differs = true
+	return v.reconcileDir("", v.want)
+}
+
+// differences describes a reconciled archive, and is nil for one that
+// matched the commit's tree.
+func (v *verifier) differences() *Differences {
+	if !v.differs {
+		return nil
+	}
+	return &Differences{OnDemand: len(v.blobs) + len(v.absent), Rewritten: v.rewritten, TreeRequests: v.requests}
+}
+
+// reconcileDir accepts dir if it hashes to want. Otherwise it compares dir
+// with the tree object want and accepts only the differences an honest
+// archive has: a submodule held as an empty directory, which becomes the
+// irregular entry that providers list for a gitlink; paths left out of the
+// archive; and a few files whose bytes are not their blob's, which the
+// archive then does not serve.
+func (v *verifier) reconcileDir(dir string, want []byte) error {
 	if bytes.Equal(v.ids[dir], want) {
 		return nil
 	}
-	shown := dir
-	if dir == "" {
-		shown = "."
-	}
-	if v.readTree == nil {
-		return rejectf("the archive's tree %x does not match the commit's tree %x; an archive of a repository with submodules or export-ignore attributes needs Archive.ReadTree", v.ids[""], want)
-	}
-	if v.lookups >= maxTreeLookups {
-		return rejectf("the archive differs from the commit's tree in more than %d directories", maxTreeLookups)
-	}
-	v.lookups++
-	if err := v.ctx.Err(); err != nil {
-		return err
-	}
-	listed, err := v.readTree(v.ctx, hex.EncodeToString(want))
-	if err != nil {
-		if v.ctx.Err() != nil {
-			return v.ctx.Err()
-		}
-		return fmt.Errorf("reading tree %x of %q: %w", want, shown, err)
-	}
-	items, err := v.listing(listed, want)
+	items, err := v.object(dir, want)
 	if err != nil {
 		return err
 	}
@@ -407,7 +438,7 @@ func (v *verifier) reconcile(dir string, want []byte) error {
 		have, present := archived[item.name]
 		delete(archived, item.name)
 		switch {
-		case item.mode == fs.ModeIrregular:
+		case item.gitlink:
 			if present {
 				if !have.Mode.IsDir() || len(v.dirs[name]) != 0 {
 					return rejectf("the archive has content at %q, which is a submodule in the commit's tree", name)
@@ -420,15 +451,27 @@ func (v *verifier) reconcile(dir string, want []byte) error {
 			if err := v.account(name); err != nil {
 				return err
 			}
-			v.absent[name] = struct{}{}
-		case have.Mode != item.mode:
+			v.add(name, item)
+		case item.mode == fs.ModeIrregular && !have.Mode.IsRegular(), item.mode != fs.ModeIrregular && have.Mode != item.mode:
 			return rejectf("the archive's %q has another type or mode than in the commit's tree", name)
 		case item.mode.IsDir():
-			if err := v.reconcile(name, item.id); err != nil {
+			if err := v.reconcileDir(name, item.id); err != nil {
 				return err
 			}
 		case !bytes.Equal(objectID(v.newHash, "blob", v.files[name]), item.id):
-			return rejectf("the archive's %q differs from blob %x in the commit's tree; attributes such as export-subst, ident and eol rewrite archived files", name, item.id)
+			// The archive's bytes are not the commit's, so they are not
+			// served. The file is read by its blob ID instead.
+			if item.mode.Type() == fs.ModeSymlink {
+				return rejectf("the archive's symbolic link %q differs from blob %x in the commit's tree", name, item.id)
+			}
+			v.rewritten = append(v.rewritten, name)
+			if len(v.rewritten) > maxRewritten {
+				return rejectf("more than %d archived files differ from their blobs in the commit's tree, such as %q; attributes such as export-subst, ident and eol rewrite archived files",
+					maxRewritten, v.rewritten[:min(3, len(v.rewritten))])
+			}
+			v.size -= int64(len(v.files[name]))
+			delete(v.files, name)
+			v.onDemand(name, item.id)
 		}
 		merged = append(merged, scm.Entry{Name: item.name, Mode: item.mode})
 	}
@@ -443,6 +486,171 @@ func (v *verifier) reconcile(dir string, want []byte) error {
 	sort.Slice(merged, func(i, j int) bool { return merged[i].Name < merged[j].Name })
 	v.dirs[dir] = merged
 	return nil
+}
+
+// object returns the entries of the tree object id, which the commit's tree
+// names for dir.
+func (v *verifier) object(dir string, id []byte) ([]listedEntry, error) {
+	if v.readTree == nil && v.readTrees == nil {
+		return nil, rejectf("the archive's tree %x does not match the commit's tree %x; an archive of a repository with submodules or export attributes needs Archive.ReadTree or Archive.ReadTreeRecursive", v.ids[""], v.want)
+	}
+	// The root is the first tree to differ, and the only one to list from.
+	if dir == "" && v.readTrees != nil {
+		if err := v.list(id); err != nil {
+			return nil, err
+		}
+	}
+	if items, ok := v.trees[string(id)]; ok {
+		return items, nil
+	}
+	shown := dir
+	if dir == "" {
+		shown = "."
+	}
+	switch {
+	case v.readTree == nil && v.listErr != nil:
+		return nil, fmt.Errorf("listing the commit's tree %x: %w", v.want, v.listErr)
+	case v.readTree == nil:
+		return nil, rejectf("the provider's listing of the commit's tree lacks tree %x of %q, which needs Archive.ReadTree", id, shown)
+	case v.reads >= maxTreeReads && v.listErr != nil:
+		return nil, fmt.Errorf("the archive differs from the commit's tree in more than %d directories, and listing that tree in one request failed: %w", maxTreeReads, v.listErr)
+	case v.reads >= maxTreeReads:
+		return nil, rejectf("the archive differs from the commit's tree in more than %d directories that the provider did not list in one request", maxTreeReads)
+	}
+	v.reads++
+	v.requests++
+	if err := v.ctx.Err(); err != nil {
+		return nil, err
+	}
+	listed, err := v.readTree(v.ctx, hex.EncodeToString(id))
+	if err != nil {
+		if v.ctx.Err() != nil {
+			return nil, v.ctx.Err()
+		}
+		return nil, fmt.Errorf("reading tree %x of %q: %w", id, shown, err)
+	}
+	items, err := v.listing(listed, id)
+	if err != nil {
+		return nil, err
+	}
+	v.trees[string(id)] = items
+	return items, nil
+}
+
+// list reads the tree root and every tree below it in one request. It keeps
+// each tree object whose entries hash to the ID that the listing gives for
+// it, and drops the others without a word: a tree object is trusted for what
+// its entries hash to, not for where the listing put it, and reconcileDir
+// looks up only IDs that a trusted tree names. So the paths of the listing
+// need no checks of their own. The directories that a partial listing does
+// not hold, or holds in part, fail the check and are read one by one.
+func (v *verifier) list(root []byte) error {
+	v.requests++
+	listed, err := v.readTrees(v.ctx, hex.EncodeToString(root))
+	if v.ctx.Err() != nil {
+		return v.ctx.Err()
+	}
+	if err != nil {
+		v.listErr = err
+		return nil
+	}
+	children := make(map[string][]TreeEntry)
+	ids := map[string]string{"": hex.EncodeToString(root)}
+	for _, entry := range listed {
+		dir := parentDir(entry.Name)
+		children[dir] = append(children[dir], TreeEntry{Name: path.Base(entry.Name), Mode: entry.Mode, ID: entry.ID})
+		if strings.TrimLeft(entry.Mode, "0") == "40000" {
+			ids[entry.Name] = entry.ID
+		}
+	}
+	for dir, id := range ids {
+		if err := v.ctx.Err(); err != nil {
+			return err
+		}
+		want, err := hex.DecodeString(id)
+		if err != nil || len(want) != len(root) {
+			continue
+		}
+		if _, known := v.trees[string(want)]; known {
+			continue
+		}
+		if items, err := v.listing(children[dir], want); err == nil {
+			v.trees[string(want)] = items
+		}
+	}
+	return nil
+}
+
+// add records name, which the commit's tree has and the archive left out,
+// so that it is read from the provider on demand. A directory is listed from
+// the tree objects known so far, with its files read by blob ID, if all of it
+// is known and fits the limits. Otherwise it is read through the wrapped
+// provider as a whole, which costs no request now.
+func (v *verifier) add(name string, item listedEntry) {
+	if !item.mode.IsDir() {
+		v.onDemand(name, item.id)
+		return
+	}
+	entries, size := v.config.MaxEntries-v.entries, v.config.MaxCacheBytes-v.size
+	if !v.fits(name, item.id, &entries, &size) {
+		v.absent[name] = struct{}{}
+		return
+	}
+	v.expand(name, item.id)
+}
+
+// fits reports whether the directory dir, with the tree object id, can be
+// listed from the tree objects known so far within the remaining limits.
+// It stops at the limits, so a tree that names one subtree many times over
+// costs no more to measure than one that fits.
+func (v *verifier) fits(dir string, id []byte, entries *int, size *int64) bool {
+	items, known := v.trees[string(id)]
+	if !known || strings.Count(dir, "/") >= 127 {
+		return false
+	}
+	for _, item := range items {
+		name := dir + "/" + item.name
+		*entries--
+		*size -= 256 + int64(len(name))
+		if len(name) > 4096 || *entries < 0 || *size < 0 {
+			return false
+		}
+		if item.mode.IsDir() && !v.fits(name, item.id, entries, size) {
+			return false
+		}
+	}
+	return true
+}
+
+// expand lists the left-out directory dir from tree objects that fits found.
+func (v *verifier) expand(dir string, id []byte) {
+	items := v.trees[string(id)]
+	entries := make([]scm.Entry, 0, len(items))
+	for _, item := range items {
+		name := dir + "/" + item.name
+		v.entries++
+		v.size += 256 + int64(len(name))
+		switch {
+		case item.gitlink:
+		case item.mode.IsDir():
+			v.expand(name, item.id)
+		default:
+			v.onDemand(name, item.id)
+		}
+		entries = append(entries, scm.Entry{Name: item.name, Mode: item.mode})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	v.dirs[dir] = entries
+}
+
+// onDemand records a file that the archive does not serve: by its blob ID
+// if the provider reads blobs, or else for a read by path.
+func (v *verifier) onDemand(name string, id []byte) {
+	if v.readBlob != nil {
+		v.blobs[name] = id
+		return
+	}
+	v.absent[name] = struct{}{}
 }
 
 // account charges an entry that the tree has and the archive lacks.
@@ -461,16 +669,15 @@ func (v *verifier) account(name string) error {
 
 type listedEntry struct {
 	name string
-	mode fs.FileMode
-	id   []byte
+	// mode is the mode that the adapters list for the entry.
+	mode    fs.FileMode
+	id      []byte
+	gitlink bool
 }
 
 // listing validates the entries a provider returned for the tree object
 // want, and requires that they hash to want.
 func (v *verifier) listing(listed []TreeEntry, want []byte) ([]listedEntry, error) {
-	if len(listed) > v.config.MaxEntries {
-		return nil, rejectf("tree %x has more than %d entries", want, v.config.MaxEntries)
-	}
 	type raw struct {
 		sortName, mode string
 	}
@@ -487,23 +694,29 @@ func (v *verifier) listing(listed []TreeEntry, want []byte) ([]listedEntry, erro
 		}
 		seen[entry.Name] = struct{}{}
 		gitMode := strings.TrimLeft(entry.Mode, "0")
+		item := listedEntry{name: entry.Name, id: id}
 		sortName := entry.Name
-		var mode fs.FileMode
+		// The modes are those the GitHub adapter lists, so that a path
+		// looks the same with and without the archive. It lists a mode
+		// other than these four as irregular, as it does a submodule. Git
+		// wrote 100664 in the past and still reads it.
 		switch gitMode {
 		case "40000":
-			mode, sortName = directoryMode, entry.Name+"/"
-		case "100644", "100664":
-			mode = 0o644
+			item.mode, sortName = directoryMode, entry.Name+"/"
+		case "100644":
+			item.mode = 0o644
 		case "100755":
-			mode = 0o755
+			item.mode = 0o755
 		case "120000":
-			mode = fs.ModeSymlink | 0o777
+			item.mode = fs.ModeSymlink | 0o777
+		case "100664":
+			item.mode = fs.ModeIrregular
 		case "160000":
-			mode = fs.ModeIrregular
+			item.mode, item.gitlink = fs.ModeIrregular, true
 		default:
 			return nil, rejectf("the provider returned an invalid listing of tree %x", want)
 		}
-		items[i], raws[i], order[i] = listedEntry{entry.Name, mode, id}, raw{sortName, gitMode}, i
+		items[i], raws[i], order[i] = item, raw{sortName, gitMode}, i
 	}
 	sort.Slice(order, func(i, j int) bool { return raws[order[i]].sortName < raws[order[j]].sortName })
 	var data []byte
