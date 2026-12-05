@@ -34,6 +34,7 @@ type Call struct {
 	shell                *runner // the invoking script, for shell builtins
 	status               int     // $? when the command started
 	compoundStatus       bool    // a body evaluated errexit for its own commands
+	ignoreErrexit        bool    // the command runs where errexit is ignored
 	temporaryAssignments map[string]savedVariable
 }
 
@@ -95,6 +96,7 @@ type runner struct {
 	locals      map[string]savedVariable
 	depth       int
 	loopDepth   int
+	sourceDepth int // files being run by . or source
 	inFunction  bool
 	errexit     bool
 	nounset     bool
@@ -386,6 +388,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 	if len(call.Args) == 0 && expansion.didSubstitute {
 		return expansion.substitutionStatus, ctx.Err()
 	}
+	call.ignoreErrexit = ignoreErrexit
 	code, runErr = r.invoke(ctx, call, ignoreErrexit)
 	if runErr != nil {
 		return code, runErr

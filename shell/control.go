@@ -318,8 +318,8 @@ func (r *runner) invoke(ctx context.Context, call *Call, ignoreErrexit bool) (in
 }
 
 func returnBuiltin(_ context.Context, c *Call) error {
-	if !c.shell.inFunction {
-		return usageErrorf("only available in a function")
+	if !c.shell.inFunction && c.shell.sourceDepth == 0 {
+		return usageErrorf("only available in a function or a sourced file")
 	}
 	status := c.status
 	if len(c.Args) > 1 {
