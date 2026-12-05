@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"path"
@@ -21,11 +23,31 @@ import (
 // of the archive contents. Prefix is the archive's enclosing directory, or
 // empty for a rootless archive. StripTopLevel infers a single enclosing
 // directory and requires an empty Prefix. The wrapper closes Body.
+//
+// An honest archive can differ from the commit's tree in two ways. It holds
+// a submodule (a gitlink entry, mode 160000) as an empty directory, and it
+// leaves out paths with the export-ignore attribute. Where the archive alone
+// does not hash to TreeID, the wrapper calls ReadTree for the Git tree object
+// of each directory that differs, and checks that every answer hashes to the
+// ID it asked for, so TreeID stays the only trusted input. It then lists a
+// submodule as the adapters do, as an entry of mode fs.ModeIrregular, and
+// reads the paths the archive left out from the wrapped provider. Any other
+// difference rejects the archive, as every difference does without ReadTree.
 type Archive struct {
 	Body          io.ReadCloser
 	TreeID        string
 	Prefix        string
 	StripTopLevel bool
+	ReadTree      func(ctx context.Context, id string) ([]TreeEntry, error)
+}
+
+// TreeEntry is an entry of a Git tree object: one path component, Git's
+// octal mode (100644, 100755, 120000, 40000 for a tree or 160000 for a
+// submodule) and the hexadecimal ID of the blob, tree or submodule commit.
+type TreeEntry struct {
+	Name string
+	Mode string
+	ID   string
 }
 
 // Config controls archive loading. FetchArchive must access only the configured
@@ -36,9 +58,17 @@ type Archive struct {
 //
 // Nonpositive limits use defaults of 64 MiB cache, 32 MiB compressed and 64 MiB
 // decompressed per archive, 32,768 entries, and 16 MiB per regular file.
+//
+// Rejected, if set, is called each time an archive could not be used, with
+// the reason: FetchArchive failed, or the archive was malformed, over a
+// limit, or did not match the commit's tree. Reads then use the wrapped
+// provider, which can cost one request per file, so a host should log or
+// count these calls. It is not called for a cancelled search. It runs on the
+// searching goroutine and must not call the wrapper.
 type Config struct {
 	FetchArchive         func(ctx context.Context, repo, commit string) (Archive, error)
 	Authorize            func(ctx context.Context, repo string) error
+	Rejected             func(repo, commit string, reason error)
 	MaxCacheBytes        int64
 	MaxCompressedBytes   int64
 	MaxUncompressedBytes int64
@@ -55,6 +85,21 @@ type tree struct {
 	size  int64
 	dirs  map[string][]scm.Entry
 	files map[string][]byte
+	// absent holds the files and directories that the commit's tree has
+	// and the archive left out. They and the paths below them are read
+	// from the wrapped provider.
+	absent map[string]struct{}
+}
+
+// leftOut reports whether name is, or is below, a path the archive left out.
+func (t *tree) leftOut(name string) bool {
+	for len(t.absent) != 0 && name != "" {
+		if _, ok := t.absent[name]; ok {
+			return true
+		}
+		name = parentDir(name)
+	}
+	return false
 }
 
 type provider struct {
@@ -125,7 +170,8 @@ func (p *provider) Tags(ctx context.Context, repo string) ([]scm.Tag, error) {
 }
 
 // PrepareSearch attempts to warm the cache. Download and verification failures
-// leave the underlying pinned reads available.
+// leave the underlying pinned reads available, and are reported to
+// Config.Rejected.
 func (p *provider) PrepareSearch(ctx context.Context, repo, commit string) error {
 	if err := p.check(ctx, repo); err != nil {
 		return err
@@ -151,12 +197,26 @@ func (p *provider) PrepareSearch(ctx context.Context, repo, commit string) error
 	if archive.Body != nil {
 		defer archive.Body.Close()
 	}
-	if err == nil && archive.Body != nil {
-		if verified, err := parse(ctx, k, archive, p.config); err == nil && ctx.Err() == nil {
-			p.put(verified)
-		}
+	var verified *tree
+	switch {
+	case err != nil:
+		err = fmt.Errorf("fetching the archive: %w", err)
+	case archive.Body == nil:
+		err = errors.New("the provider returned no archive")
+	default:
+		verified, err = parse(ctx, k, archive, p.config)
 	}
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		if p.config.Rejected != nil {
+			p.config.Rejected(repo, commit, err)
+		}
+		return nil
+	}
+	p.put(verified)
+	return nil
 }
 
 func (p *provider) ReadDir(ctx context.Context, repo, commit, name string) ([]scm.Entry, error) {
@@ -167,11 +227,12 @@ func (p *provider) ReadDir(ctx context.Context, repo, commit, name string) ([]sc
 		if name != "" && !validPath(name) {
 			return nil, fs.ErrInvalid
 		}
-		entries, ok := archived.dirs[name]
-		if !ok {
+		if entries, ok := archived.dirs[name]; ok {
+			return slices.Clone(entries), nil
+		}
+		if !archived.leftOut(name) {
 			return nil, fs.ErrNotExist
 		}
-		return slices.Clone(entries), nil
 	}
 	return p.Provider.ReadDir(ctx, repo, commit, name)
 }
@@ -184,11 +245,12 @@ func (p *provider) ReadFile(ctx context.Context, repo, commit, name string) ([]b
 		if name == "" || !validPath(name) {
 			return nil, fs.ErrInvalid
 		}
-		data, ok := archived.files[name]
-		if !ok {
+		if data, ok := archived.files[name]; ok {
+			return bytes.Clone(data), nil
+		}
+		if !archived.leftOut(name) {
 			return nil, fs.ErrNotExist
 		}
-		return bytes.Clone(data), nil
 	}
 	return p.Provider.ReadFile(ctx, repo, commit, name)
 }

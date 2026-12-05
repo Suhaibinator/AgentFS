@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -175,14 +176,19 @@ type gitHubRemote struct {
 }
 
 // newGitHubRemote wires conn the way a host does: an object cache under a
-// snapshot wrapper that loads whole archives for recursive searches.
-func newGitHubRemote(conn *gitHubConn, allowWrites bool) *gitHubRemote {
+// snapshot wrapper that loads whole archives for recursive searches. A
+// search that cannot use an archive says so on notes, since it then reads
+// the repository one file at a time.
+func newGitHubRemote(conn *gitHubConn, allowWrites bool, notes io.Writer) *gitHubRemote {
 	anyone := func(context.Context, string) error { return nil }
 	provider := scm.NewCache(conn.provider, gitHubObjectCacheBytes, anyone)
 	if conn.fetchArchive != nil {
 		provider = snapshot.New(provider, snapshot.Config{
 			FetchArchive: conn.fetchArchive, Authorize: anyone,
 			MaxCacheBytes: gitHubArchiveCacheBytes, MaxUncompressedBytes: gitHubArchiveMaxBytes,
+			Rejected: func(repo, commit string, reason error) {
+				fmt.Fprintf(notes, "agentfs-shell: searching github.com/%s at %.12s one file at a time, which is slow, because its archive could not be used: %v\n", repo, commit, reason)
+			},
 		})
 	}
 	return &gitHubRemote{Provider: provider, allowWrites: allowWrites, enable: conn.enableWrites, enabled: make(map[string]bool)}
@@ -239,7 +245,7 @@ func (w *workspace) gitHub(ctx context.Context) (*gitHubRemote, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connecting to GitHub: %w", err)
 	}
-	w.github = newGitHubRemote(conn, w.allowWrites)
+	w.github = newGitHubRemote(conn, w.allowWrites, w.notes)
 	return w.github, nil
 }
 

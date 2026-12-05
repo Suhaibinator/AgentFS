@@ -104,9 +104,9 @@ Providers can implement `scm.TagLister` to support `git tag`. The GitHub, GitLab
 
 Providers can implement `scm.SearchPreparer` to warm reads for a pinned repository commit. Recursive `grep` and `rg` request preparation as they reach visible directories in a mount, once per provider, repository, and commit per command. Quiet searches and direct file reads continue to fetch on demand. Search reads still account for local edits, unpublished commits, and deletions through the virtual filesystem.
 
-To enable archive-backed preparation, wrap the configured provider with `snapshot.New` from `scm/snapshot` and register the wrapper as the mount provider. Configure `Authorize` to check the caller's current repository-wide read grant and `FetchArchive` to retrieve a gzip-compressed tar for the requested repository and pinned commit. Supply `Archive.TreeID` from authenticated commit metadata independent of the archive. The wrapper verifies the reconstructed tree against that ID before serving it. Failed archive retrieval, verification, and size checks fall back to on-demand reads. Keep each wrapper scoped to one provider and authorization scope.
+To enable archive-backed preparation, wrap the configured provider with `snapshot.New` from `scm/snapshot` and register the wrapper as the mount provider. Configure `Authorize` to check the caller's current repository-wide read grant and `FetchArchive` to retrieve a gzip-compressed tar for the requested repository and pinned commit. Supply `Archive.TreeID` from authenticated commit metadata independent of the archive. The wrapper verifies the reconstructed tree against that ID before serving it. An honest archive can differ from the commit's tree: it holds a submodule as an empty directory, and it leaves out paths that have the `export-ignore` attribute. Supply `Archive.ReadTree` to return a Git tree object by ID. Where the archive alone does not hash to the tree ID, the wrapper reads the tree objects of the directories that differ, checks that each hashes to the ID it was read by, and accepts only those two differences. It then lists a submodule as the adapters do, as an entry that is neither a directory nor a regular file, which searches skip, and reads the left-out paths on demand. Failed archive retrieval, verification, and size checks fall back to on-demand reads for the whole repository, which can cost one request per file. Set `Config.Rejected` to log or count each fallback with its reason. Keep each wrapper scoped to one provider and authorization scope.
 
-The GitHub adapter includes an archive fetcher. For an Enterprise installation with a private CA, provide a download client that trusts the archive server. Use a transport without API credentials for the redirected download. If the installation serves archives on a separate domain, set `ArchiveConfig.RedirectOrigin` to that HTTPS origin.
+The GitHub adapter includes an archive fetcher, which reads tree objects through the Git trees API. The GitLab and Gitea adapters have none. For an Enterprise installation with a private CA, provide a download client that trusts the archive server. Use a transport without API credentials for the redirected download. If the installation serves archives on a separate domain, set `ArchiveConfig.RedirectOrigin` to that HTTPS origin.
 
 ```go
 if err := provider.WithArchiveDownloads(github.ArchiveConfig{DownloadClient: archiveClient}); err != nil {
@@ -115,6 +115,9 @@ if err := provider.WithArchiveDownloads(github.ArchiveConfig{DownloadClient: arc
 workspaceProvider := snapshot.New(provider, snapshot.Config{
     Authorize:    checkRepositoryRead,
     FetchArchive: provider.FetchArchive,
+    Rejected: func(repo, commit string, reason error) {
+        log.Printf("no archive snapshot for %s at %s: %v", repo, commit, reason)
+    },
 })
 ```
 

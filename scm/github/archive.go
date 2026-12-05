@@ -122,7 +122,32 @@ func (p *Provider) FetchArchive(ctx context.Context, repo, commit string) (snaps
 		response.Body.Close()
 		return snapshot.Archive{}, fmt.Errorf("GitHub archive download returned HTTP %d", response.StatusCode)
 	}
-	return snapshot.Archive{Body: response.Body, TreeID: pinned.Tree.SHA, StripTopLevel: true}, nil
+	return snapshot.Archive{
+		Body: response.Body, TreeID: pinned.Tree.SHA, StripTopLevel: true,
+		ReadTree: func(ctx context.Context, id string) ([]snapshot.TreeEntry, error) {
+			return p.archiveTree(ctx, endpoint, id)
+		},
+	}, nil
+}
+
+// archiveTree reads one Git tree object for the snapshot, which needs it
+// where GitHub's tarball differs from the commit's tree: at a submodule,
+// which the tarball holds as an empty directory, and at paths with the
+// export-ignore attribute, which it leaves out. The snapshot checks that
+// the entries hash to id.
+func (p *Provider) archiveTree(ctx context.Context, endpoint, id string) ([]snapshot.TreeEntry, error) {
+	if !archiveOID(id) {
+		return nil, fs.ErrInvalid
+	}
+	entries, err := p.readTree(ctx, endpoint, id)
+	if err != nil {
+		return nil, err
+	}
+	listed := make([]snapshot.TreeEntry, len(entries))
+	for i, entry := range entries {
+		listed[i] = snapshot.TreeEntry{Name: entry.Path, Mode: entry.Mode, ID: entry.SHA}
+	}
+	return listed, nil
 }
 
 func (c *archiveDownloads) allows(source, destination *url.URL) bool {
