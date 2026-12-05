@@ -76,7 +76,7 @@ func TestAdversarialShellGuardsRound2(t *testing.T) {
 		`echo ${1}x "${#}" "${@}" "${*}"`,
 		`cd dir; cd -; echo "$OLDPWD"`,
 		`set -e; { false; } > out; echo no`,
-		`set -e; echo a | false | true; echo yes`,
+		`set -e; echo a | { cat >/dev/null; false; } | true; echo yes`,
 		`set -e; X=1 false; echo no`,
 		`set -e; cat missing 2>/dev/null || echo handled; echo yes`,
 		`export X; X=5; echo $X`,
