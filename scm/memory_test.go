@@ -124,7 +124,7 @@ func TestMemoryReplaysPublishedPrefix(t *testing.T) {
 }
 
 func TestMemoryPublishMerge(t *testing.T) {
-	ctx := context.Background()
+	ctx := WithCommitTime(context.Background(), time.Unix(101, 0))
 	m := NewMemory()
 	base, err := m.Seed("r", "main", map[string][]byte{"a": []byte("base\n")})
 	if err != nil {
@@ -147,10 +147,18 @@ func TestMemoryPublishMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A merge differs from a commit of the same tree with only the first parent.
-	plain, err := m.Publish(ctx, "r", "feature", feature, nil, "merge")
+	// A merge differs from a commit with only its first parent and the same
+	// changes, message and time, so the replay check cannot mistake one for
+	// the other.
+	if err := m.CreateBranch("r", "plain", base); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := m.Publish(ctx, "r", "plain", base, []Change{{Path: "b", Data: []byte("feature\n")}}, "merge")
 	if err != nil || plain == merge {
 		t.Fatalf("plain commit %q, %v shares the merge's ID", plain, err)
+	}
+	if replay, err := m.PublishMerge(ctx, "r", "main", []string{base, feature}, []Change{{Path: "b", Data: []byte("feature\n")}}, "merge"); err != nil || replay != merge {
+		t.Fatalf("merge replay: %q, %v", replay, err)
 	}
 	log, err := m.Log(ctx, "r", merge, 3)
 	if err != nil || len(log) != 2 || !slices.Equal(log[0].Parents, []string{base, feature}) || log[1].ID != base {
