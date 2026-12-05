@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -37,6 +38,8 @@ const (
 	wordEndAssertion
 	wordBoundaryAssertion
 	notWordBoundaryAssertion
+	previousNonWordAssertion
+	nextNonWordAssertion
 )
 
 const (
@@ -44,6 +47,8 @@ const (
 	wordEndMarker         = "agentfsWordEnd"
 	wordBoundaryMarker    = "agentfsWordBoundary"
 	notWordBoundaryMarker = "agentfsNotWordBoundary"
+	previousNonWordMarker = "agentfsPreviousNonWord"
+	nextNonWordMarker     = "agentfsNextNonWord"
 )
 
 // Each marker needs a unique name. The VM recognizes the prefix.
@@ -56,6 +61,10 @@ func wordMarker(kind wordAssertion, index int) string {
 		name = wordBoundaryMarker
 	case notWordBoundaryAssertion:
 		name = notWordBoundaryMarker
+	case previousNonWordAssertion:
+		name = previousNonWordMarker
+	case nextNonWordAssertion:
+		name = nextNonWordMarker
 	}
 	return "(?P<" + name + strconv.Itoa(index) + ">)"
 }
@@ -73,17 +82,17 @@ func posixUnicodeWordRune(r rune) bool {
 }
 
 func compileLineRegexp(pattern string, isWord func(rune) bool) (*lineRegexp, error) {
-	return compileLineRegexpMode(pattern, isWord, false, false)
+	return compileLineRegexpMode(pattern, isWord, false, false, false)
 }
 
 func compilePOSIXLineRegexp(pattern string, utf8Locale bool) (*lineRegexp, error) {
 	if utf8Locale {
-		return compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true)
+		return compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true, false)
 	}
-	return compileLineRegexpMode(pattern, asciiWordRune, true, false)
+	return compileLineRegexpMode(pattern, asciiWordRune, true, false, false)
 }
 
-func compileLineRegexpMode(pattern string, isWord func(rune) bool, byteMode, rejectInvalid bool) (*lineRegexp, error) {
+func compileLineRegexpMode(pattern string, isWord func(rune) bool, byteMode, rejectInvalid, needPositions bool) (*lineRegexp, error) {
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
@@ -107,11 +116,15 @@ func compileLineRegexpMode(pattern string, isWord func(rune) bool, byteMode, rej
 			assertions[i], markers = wordBoundaryAssertion, true
 		case strings.HasPrefix(name, notWordBoundaryMarker):
 			assertions[i], markers = notWordBoundaryAssertion, true
+		case strings.HasPrefix(name, previousNonWordMarker):
+			assertions[i], markers = previousNonWordAssertion, true
+		case strings.HasPrefix(name, nextNonWordMarker):
+			assertions[i], markers = nextNonWordAssertion, true
 		default:
 			groups = append(groups, i)
 		}
 	}
-	if !markers && !rejectInvalid {
+	if !markers && !rejectInvalid && !needPositions {
 		return matcher, nil
 	}
 	matcher.hasAssertions = markers
@@ -182,6 +195,49 @@ func (m *lineRegexp) Match(b []byte) bool {
 		return m.re.Match(b)
 	}
 	return m.MatchString(string(b))
+}
+
+// visitMatches streams non-overlapping matches using offsets in the original
+// input. Keeping the whole line in the VM preserves anchors and word borders
+// while advancing past each match.
+func (m *lineRegexp) visitMatches(ctx context.Context, input string, visit func(int, int) error) error {
+	var offsets []int
+	if m.byteMode {
+		input, offsets = regexpByteInput(input, true)
+	}
+	useVM := m.useVM(input) || slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
+		return inst.Op == syntax.InstEmptyWidth
+	})
+	for pos, previousEnd := 0, -1; pos <= len(input); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var match []int
+		if useVM {
+			match = m.exec(input, pos, true)
+		} else if match = m.re.FindStringIndex(input[pos:]); match != nil {
+			match[0] += pos
+			match[1] += pos
+		}
+		if match == nil {
+			return nil
+		}
+		start, end := match[0], match[1]
+		if start != end || end != previousEnd {
+			if offsets != nil {
+				start, end = offsets[start], offsets[end]
+			}
+			if err := visit(start, end); err != nil {
+				return err
+			}
+		}
+		pos, previousEnd = match[1], match[1]
+		if match[0] == match[1] {
+			_, width := utf8.DecodeRuneInString(input[pos:])
+			pos += max(width, 1)
+		}
+	}
+	return nil
 }
 
 // FindAllSubmatchIndex follows regexp.Regexp.FindAllSubmatchIndex.
@@ -317,6 +373,14 @@ func (m *lineRegexp) add(q *vmQueue, pc uint32, at vmPosition, caps []int) {
 				}
 			case notWordBoundaryAssertion:
 				if before != after {
+					return
+				}
+			case previousNonWordAssertion:
+				if before {
+					return
+				}
+			case nextNonWordAssertion:
+				if after {
 					return
 				}
 			}

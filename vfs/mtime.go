@@ -3,7 +3,9 @@ package vfs
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"math"
+	"path"
 	"time"
 )
 
@@ -18,6 +20,52 @@ func (f *FS) ModTime(ctx context.Context, p string) (time.Time, error) {
 		return time.Unix(0, stamp).UTC(), nil
 	}
 	return time.Time{}, nil
+}
+
+// Touch advances the logical modification time of a file or directory. If
+// create is true, it creates a missing path as an empty regular file.
+func (f *FS) Touch(ctx context.Context, p string, create bool) error {
+	entry, err := f.Stat(ctx, p)
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
+		return err
+	}
+	a := f.Abs(p)
+	if inDeviceDir(a) {
+		if missing && !create {
+			return nil
+		}
+		return pathErr("touch", p, errDeviceReserved)
+	}
+	if missing {
+		// Stat reports a missing descendant even when an ancestor is a
+		// file. Check its ancestors so -c still rejects that path.
+		for parent := path.Dir(a); parent != "/"; parent = path.Dir(parent) {
+			if err := f.requireDir(ctx, parent); !errors.Is(err, fs.ErrNotExist) {
+				if err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if !create {
+			return nil
+		}
+		if directoryOperand(p) {
+			return pathErr("touch", p, fs.ErrNotExist)
+		}
+		return f.WriteFile(ctx, p, nil)
+	}
+	if !entry.Mode.IsRegular() && !entry.Mode.IsDir() {
+		return pathErr("touch", p, errors.New("unsupported file type"))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := f.State.recordModification(a); err != nil {
+		return pathErr("touch", p, err)
+	}
+	return nil
 }
 
 // PreserveModTime gives a copied entry the modification time of its source.

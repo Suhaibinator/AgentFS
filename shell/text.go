@@ -21,7 +21,7 @@ func textCommands() map[string]Command {
 	return map[string]Command{
 		"cat": catCommand, "head": headCommand, "tail": tailCommand,
 		"grep": grepCommand, "rg": rgCommand, "wc": wcCommand,
-		"sort": sortCommand, "uniq": uniqCommand, "echo": echoCommand,
+		"sort": sortCommand, "uniq": uniqCommand, "echo": echoCommand, "seq": seqCommand,
 		"true":  func(context.Context, *Call) error { return nil },
 		"false": func(context.Context, *Call) error { return Exit(1) },
 	}
