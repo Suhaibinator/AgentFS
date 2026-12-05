@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -386,7 +387,7 @@ func TestMountErrors(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{"big": strings.Repeat("x", 100), "small": "y"})
 	never := func(string) bool { return false }
-	if _, _, err := readTree(dir, 50, never); err == nil || !strings.Contains(err.Error(), "mount a smaller directory") {
+	if _, _, err := readTree(dir, 50, never); !errors.Is(err, errTooLarge) {
 		t.Fatalf("readTree over the limit: %v", err)
 	}
 	files, size, err := readTree(dir, 101, never)
@@ -576,7 +577,11 @@ func TestResetUsesOnlyThisRunsMounts(t *testing.T) {
 func TestMaxImport(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{"big": strings.Repeat("x", 3<<19)})
-	wantError(t, shellRun(t, "", "--state", statePath(t), "--max-import", "1", "--mount", "/r="+dir, "-c", "true"), 1, "more than 1 MiB")
+	wantError(t, shellRun(t, "", "--state", statePath(t), "--max-import", "1", "--mount", "/r="+dir, "-c", "true"), 1, "more than the 1 MiB limit; mount a smaller directory or raise --max-import")
 	want(t, shellRun(t, "", "--state", statePath(t), "--max-import", "2", "--mount", "/r="+dir, "-c", "wc -c < /r/big"), "1572864\n", 0)
 	wantError(t, shellRun(t, "", "--state", statePath(t), "--max-import", "0", "-c", "true"), 2, "--max-import")
+	// The limit covers all imports together, and the message names the
+	// whole limit rather than what was left of it.
+	wantError(t, shellRun(t, "", "--state", statePath(t), "--max-import", "2", "--mount", "/a="+dir, "--mount", "/b="+dir, "-c", "true"), 1,
+		"mount /b: the imported directories hold more than the 2 MiB limit")
 }

@@ -278,9 +278,15 @@ func (w *workspace) create(sources map[string]string) error {
 	return nil
 }
 
+// errTooLarge reports that an import would exceed the --max-import limit.
+var errTooLarge = errors.New("import too large")
+
 // mount imports dir into r as a new repository and mounts it at p in state.
 func (w *workspace) mount(r *remote, state *vfs.State, p, dir string, budget *int64) error {
 	files, size, err := readTree(dir, *budget, w.ownFile)
+	if errors.Is(err, errTooLarge) {
+		return fmt.Errorf("mount %s: the imported directories hold more than the %d MiB limit; mount a smaller directory or raise --max-import", p, w.maxImport>>20)
+	}
 	if err != nil {
 		return fmt.Errorf("mount %s: %w", p, err)
 	}
@@ -346,7 +352,7 @@ func readTree(dir string, limit int64, skip func(string) bool) ([]scm.Change, in
 				return err
 			}
 			if total+info.Size() > limit {
-				return fmt.Errorf("%s holds more than %d MiB of files; mount a smaller directory", dir, limit>>20)
+				return errTooLarge
 			}
 			data, err := os.ReadFile(p)
 			if err != nil {
@@ -360,7 +366,7 @@ func readTree(dir string, limit int64, skip func(string) bool) ([]scm.Change, in
 			return nil
 		}
 		if total += int64(len(file.Data)); total > limit {
-			return fmt.Errorf("%s holds more than %d MiB of files; mount a smaller directory", dir, limit>>20)
+			return errTooLarge
 		}
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
