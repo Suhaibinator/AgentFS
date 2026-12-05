@@ -11,6 +11,7 @@ import (
 	"github.com/Suhaibinator/AgentFS/internal/fakegithub"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/github"
+	"github.com/klauspost/compress/zstd"
 )
 
 // fakeGitHub serves octo/hello, whose default branch is trunk. Git content
@@ -248,6 +249,18 @@ func TestGitHubToken(t *testing.T) {
 		data, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if name == state {
+			// The state file is compressed, so search its protobuf message.
+			decoder, err := zstd.NewReader(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err = decoder.DecodeAll(data, nil)
+			decoder.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		if bytes.Contains(data, []byte(fakegithub.Token)) {
 			t.Fatalf("%s holds the token", name)

@@ -8,7 +8,6 @@ package conformance
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -168,20 +167,23 @@ type oracleCase struct {
 	calls []string
 }
 
-// reopenState persists a session to JSON and reopens it, as a worker does
+// reopenState persists a session snapshot and reopens it, as a worker does
 // between exec calls.
+// snapshotLimit is the service's default state limit.
+const snapshotLimit = 32 << 20
+
 func reopenState(t *testing.T, fsys *vfs.FS, providers map[string]scm.Provider) *vfs.FS {
 	t.Helper()
 	fsys.State.Prune()
-	encoded, err := json.Marshal(fsys.State)
+	encoded, err := vfs.EncodeState(fsys.State, snapshotLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored vfs.State
-	if err = json.Unmarshal(encoded, &restored); err != nil {
+	restored, err := vfs.DecodeState(encoded, snapshotLimit)
+	if err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := vfs.Open(&restored, providers)
+	reopened, err := vfs.Open(restored, providers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,15 +406,15 @@ func runOracle(t *testing.T, c oracleCase) {
 			t.Errorf("mounted=%v %q\nUnix:    status=%d stdout=%q stderr=%q cwd=%q\nAgentFS: status=%d stdout=%q stderr=%q cwd=%q", mounted, script, wantStatus, want, wantErr.data.String(), wantCwd, gotStatus, got, gotErr.data.String(), virtual.State.Cwd)
 		}
 		virtual.State.Prune()
-		encoded, err := json.Marshal(virtual.State)
+		encoded, err := vfs.EncodeState(virtual.State, snapshotLimit)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var restored vfs.State
-		if err = json.Unmarshal(encoded, &restored); err != nil {
+		restored, err := vfs.DecodeState(encoded, snapshotLimit)
+		if err != nil {
 			t.Fatal(err)
 		}
-		fsys, err := vfs.Open(&restored, providers)
+		fsys, err := vfs.Open(restored, providers)
 		if err != nil {
 			t.Fatal(err)
 		}

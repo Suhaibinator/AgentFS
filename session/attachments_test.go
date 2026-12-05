@@ -10,14 +10,17 @@ func TestPrivateAttachmentsRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	scope := Scope{OwnerID: 7, SessionID: 11}
 	data := []byte(`{"version":1}`)
-	for kind, filename := range map[string]string{StateKind: "state.json", OutputKind: "output.json"} {
+	for kind, want := range map[string]struct{ filename, contentType string }{
+		StateKind:  {"state.pb.zst", "application/zstd"},
+		OutputKind: {"output.json", "application/json"},
+	} {
 		t.Run(kind, func(t *testing.T) {
 			var stored PrivateAttachmentMetadata
 			var key string
 			adapter, err := NewPrivateAttachments(
 				func(_ context.Context, in PrivateAttachmentInput) (PrivateAttachmentMetadata, error) {
-					if in.UserID != scope.OwnerID || in.ObjectType != kind || in.Filename != filename ||
-						in.ContentType != "application/json" || string(in.Data) != string(data) {
+					if in.UserID != scope.OwnerID || in.ObjectType != kind || in.Filename != want.filename ||
+						in.ContentType != want.contentType || string(in.Data) != string(data) {
 						t.Fatalf("unexpected store input: %+v", in)
 					}
 					if key != "" && in.EntityID != key {
@@ -151,8 +154,8 @@ func privateAttachmentFixture() (Scope, []byte, PrivateAttachmentMetadata) {
 		OwnerUserID:   scope.OwnerID,
 		ObjectType:    StateKind,
 		EntityID:      attachmentEntity(scope, digest),
-		Filename:      "state.json",
-		ContentType:   AttachmentJSONMIME,
+		Filename:      "state.pb.zst",
+		ContentType:   StateContentType,
 		ContentSHA256: digest,
 		SizeBytes:     uint64(len(data)),
 		InternalOnly:  true,

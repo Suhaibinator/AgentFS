@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	agentfs "github.com/Suhaibinator/AgentFS"
 	"github.com/Suhaibinator/AgentFS/shell"
+	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
 type result struct {
@@ -28,7 +30,7 @@ func shellRun(t *testing.T, stdin string, args ...string) result {
 }
 
 func statePath(t *testing.T) string {
-	return filepath.Join(t.TempDir(), "state.json")
+	return filepath.Join(t.TempDir(), "state.pb.zst")
 }
 
 func want(t *testing.T, got result, stdout string, code int) {
@@ -107,6 +109,63 @@ func TestReset(t *testing.T) {
 	want(t, shellRun(t, ":quit\necho unreachable\n", "--state", state), "", 0)
 }
 
+// TestStateFileFormat checks that the state file is the service's snapshot,
+// which vfs.DecodeState reads, and that a damaged one is refused and kept.
+func TestStateFileFormat(t *testing.T) {
+	state := statePath(t)
+	want(t, shellRun(t, "", "--state", state, "-c", "cd /scratch && echo hi > f && GREETING=hello"), "", 0)
+	data, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := vfs.DecodeState(data, agentfs.DefaultMaxStateBytes)
+	if err != nil {
+		t.Fatalf("DecodeState: %v", err)
+	}
+	if decoded.Cwd != "/scratch" || decoded.Env["GREETING"] != "hello" || decoded.Overlay["/scratch/f"].Kind != vfs.File {
+		t.Fatalf("decoded state: cwd %q, env %v, overlay %v", decoded.Cwd, decoded.Env, decoded.Overlay)
+	}
+	if !bytes.HasPrefix(data, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+		t.Fatalf("state file is not a Zstandard frame: % x", data[:min(len(data), 8)])
+	}
+	want(t, shellRun(t, "", "--state", state, "-c", "pwd; cat f; echo $GREETING"), "/scratch\nhi\nhello\n", 0)
+
+	// A truncated snapshot, or a state file from before snapshots, is not
+	// a state file: it is neither run nor replaced.
+	for _, damaged := range [][]byte{data[:len(data)-1], []byte(`{"cwd":"/","overlay":{}}`)} {
+		if err := os.WriteFile(state, damaged, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantError(t, shellRun(t, ":reset\n", "--state", state), 1, state+" is not an AgentFS state file")
+		if after, _ := os.ReadFile(state); !bytes.Equal(after, damaged) {
+			t.Fatalf("damaged state file replaced: %q", after)
+		}
+	}
+}
+
+// TestStateTooLarge checks that a state over the service's limit is not
+// saved, and the previous state file stays.
+func TestStateTooLarge(t *testing.T) {
+	state := statePath(t)
+	want(t, shellRun(t, "", "--state", state, "-c", "true"), "", 0)
+	before, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := openWorkspace(context.Background(), state, nil, defaultMaxImportBytes, false, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := freshState()
+	big.Env["BIG"] = strings.Repeat("x", agentfs.DefaultMaxStateBytes)
+	if err := ws.save(big); !errors.Is(err, vfs.ErrStateTooLarge) || !strings.Contains(err.Error(), "(33554432 bytes)") {
+		t.Fatalf("save over the limit: %v", err)
+	}
+	if after, _ := os.ReadFile(state); !bytes.Equal(after, before) {
+		t.Fatal("an oversized state replaced the state file")
+	}
+}
+
 func TestStateFileChecks(t *testing.T) {
 	dir := t.TempDir()
 	other := filepath.Join(dir, "notes.txt")
@@ -119,13 +178,13 @@ func TestStateFileChecks(t *testing.T) {
 	}
 
 	// :reset refuses to replace a file that stopped being a state file.
-	state := filepath.Join(dir, "state.json")
+	state := filepath.Join(dir, "state.pb.zst")
 	want(t, shellRun(t, "", "--state", state, "-c", "true"), "", 0)
 	ws, err := openWorkspace(context.Background(), state, nil, defaultMaxImportBytes, false, os.Stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(state, []byte("not json"), 0o644); err != nil {
+	if err := os.WriteFile(state, []byte("not a state file"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := ws.reset(context.Background(), io.Discard); err == nil || !strings.Contains(err.Error(), state+" is not an AgentFS state file") {
@@ -134,25 +193,25 @@ func TestStateFileChecks(t *testing.T) {
 	if _, _, err := ws.run(context.Background(), "true", 0, os.Stdout, os.Stderr); err == nil || ws.cwd != "?" {
 		t.Fatalf("run over a foreign file: %v, prompt directory %q", err, ws.cwd)
 	}
-	if data, _ := os.ReadFile(state); string(data) != "not json" {
+	if data, _ := os.ReadFile(state); string(data) != "not a state file" {
 		t.Fatalf("foreign file replaced: %q", data)
 	}
 
 	// An empty file is a new session.
-	empty := filepath.Join(dir, "empty.json")
+	empty := filepath.Join(dir, "empty.pb.zst")
 	if err := os.WriteFile(empty, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	want(t, shellRun(t, "", "--state", empty, "-c", "pwd"), "/\n", 0)
 
-	readOnly := filepath.Join(dir, "ro.json")
+	readOnly := filepath.Join(dir, "ro.pb.zst")
 	want(t, shellRun(t, "", "--state", readOnly, "-c", "true"), "", 0)
 	if err := os.Chmod(readOnly, 0o444); err != nil {
 		t.Fatal(err)
 	}
 	wantError(t, shellRun(t, "", "--state", readOnly, "-c", "true"), 1, readOnly+" is read-only")
 
-	missing := filepath.Join(dir, "missing", "state.json")
+	missing := filepath.Join(dir, "missing", "state.pb.zst")
 	got := shellRun(t, "", "--state", missing, "-c", "true")
 	wantError(t, got, 1, "cannot write the state file "+missing+": ")
 	if strings.Contains(got.stderr, ".tmp") {
@@ -365,7 +424,7 @@ func TestMountGitWorkflow(t *testing.T) {
 func TestStateFileInsideMount(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{"a": "1\n"})
-	state := filepath.Join(dir, "agentfs-state.json")
+	state := filepath.Join(dir, defaultStatePath)
 	if err := os.WriteFile(state+".123.tmp", []byte("partial"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +548,7 @@ func TestUnreadableFiles(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read files without read permission")
 	}
-	state := filepath.Join(dir, "state.json")
+	state := filepath.Join(dir, "state.pb.zst")
 	want(t, shellRun(t, "", "--state", state, "--mount", "/repo="+t.TempDir(), "-c", "cd /tmp"), "", 0)
 	for _, name := range []string{state, state + remoteSuffix} {
 		before, err := os.ReadFile(name)

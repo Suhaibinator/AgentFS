@@ -182,7 +182,7 @@ func TestEditorHistory(t *testing.T) {
 }
 
 func TestHistoryFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json"+historySuffix)
+	path := filepath.Join(t.TempDir(), "state.pb.zst"+historySuffix)
 	h, err := openHistory(path)
 	if err != nil || len(h.entries) != 0 {
 		t.Fatalf("missing file: %v, %q", err, h.entries)

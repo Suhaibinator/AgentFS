@@ -1,7 +1,8 @@
 // Command agentfs-shell is a small interactive shell for trying out an AgentFS
 // workspace from a terminal. Every command loads the workspace state from a
-// JSON file, runs in the virtual workspace, and saves the state back, the way
-// an agent's state round-trips between tool calls.
+// state file (a vfs.EncodeState snapshot), runs in the virtual workspace, and
+// saves the state back, the way an agent's state round-trips between tool
+// calls.
 //
 // Usage:
 //
@@ -66,6 +67,10 @@ commands, a multi-line command as one, and Ctrl-L clears the screen. The
 last 1000 commands are kept in %[1]s` + historySuffix + `.
 `
 
+// defaultStatePath names the state file without --state: a vfs.EncodeState
+// snapshot, which is Zstandard-compressed protobuf.
+const defaultStatePath = "agentfs-state.pb.zst"
+
 func main() {
 	os.Exit(realMain(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr, isTerminal(os.Stdin)))
 }
@@ -74,7 +79,7 @@ func main() {
 func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, interactive bool) int {
 	flags := flag.NewFlagSet("agentfs-shell", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	statePath := flags.String("state", "agentfs-state.json", "workspace state `file`")
+	statePath := flags.String("state", defaultStatePath, "workspace state `file`")
 	script := flags.String("c", "", "run `script` and exit with its status")
 	var mounts []mountSpec
 	flags.Var(mountFlag{specs: &mounts}, "mount", "import host directory DIR as a Git repository at PATH (`PATH=DIR`, repeatable)")

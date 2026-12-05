@@ -2,7 +2,6 @@ package vfs_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"slices"
@@ -131,15 +130,15 @@ func TestRecursiveDeletionSurvivesDirectoryRecreationAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.State.Prune()
-	data, err := json.Marshal(w.State)
+	data, err := vfs.EncodeState(w.State, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored vfs.State
-	if err := json.Unmarshal(data, &restored); err != nil {
+	restored, err := vfs.DecodeState(data, 1<<20)
+	if err != nil {
 		t.Fatal(err)
 	}
-	next, err := vfs.Open(&restored, map[string]scm.Provider{"test": source})
+	next, err := vfs.Open(restored, map[string]scm.Provider{"test": source})
 	if err != nil {
 		t.Fatal(err)
 	}

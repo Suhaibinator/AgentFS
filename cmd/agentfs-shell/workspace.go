@@ -116,9 +116,9 @@ type remoteFile struct {
 	Repositories *scm.Memory       `json:"repositories"`
 }
 
-// workspace runs each script the way agentfs.Service does: it loads the state
-// JSON, opens it, runs the script, then prunes, validates and saves it again.
-// The repositories are saved in a second file when an import or push changes
+// workspace runs each script the way agentfs.Service does: it decodes the
+// state file with vfs.DecodeState, opens it, runs the script, then prunes it
+// and saves it again with vfs.EncodeState. The repositories are saved in a second file when an import or push changes
 // them, so the session no longer depends on the host directories.
 type workspace struct {
 	statePath   string
@@ -482,14 +482,10 @@ func readState(name string) (*vfs.State, error) {
 	if data == nil || err != nil {
 		return nil, err
 	}
-	state := new(vfs.State)
-	if err = json.Unmarshal(data, state); err == nil {
-		err = state.Validate()
-	}
+	state, err := vfs.DecodeState(data, agentfs.DefaultMaxStateBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%s is not an AgentFS state file (%v). Choose another --state file or remove it", name, err)
 	}
-	state.InitMaps()
 	return state, nil
 }
 
@@ -597,7 +593,7 @@ func (w *workspace) run(ctx context.Context, script string, status int, stdout, 
 	case err != nil:
 		return 1, false, err
 	}
-	if err := w.save(state); errors.Is(err, errStateTooLarge) {
+	if err := w.save(state); errors.Is(err, vfs.ErrStateTooLarge) {
 		fmt.Fprintf(stderr, "exec: %v. The previous workspace snapshot is still current.\n", err)
 		return 1, exited, nil
 	} else if err != nil {
@@ -607,21 +603,17 @@ func (w *workspace) run(ctx context.Context, script string, status int, stdout, 
 	return status, exited, nil
 }
 
-var errStateTooLarge = fmt.Errorf("workspace snapshot exceeds state byte limit (%d bytes)", agentfs.DefaultMaxStateBytes)
-
-// save prunes and validates state, as the service does, and writes the
-// remote file if it changed, then the state file.
+// save prunes and encodes state with the service's default limit, as the
+// service does, and writes the remote file if it changed, then the state
+// file. A state over the limit fails with vfs.ErrStateTooLarge before
+// either file is written.
 func (w *workspace) save(state *vfs.State) error {
 	state.Prune()
-	if err := state.Validate(); err != nil {
+	data, err := vfs.EncodeState(state, agentfs.DefaultMaxStateBytes)
+	if errors.Is(err, vfs.ErrStateTooLarge) {
+		return fmt.Errorf("%w (%d bytes)", err, agentfs.DefaultMaxStateBytes)
+	} else if err != nil {
 		return err
-	}
-	data, err := state.MarshalJSON()
-	if err != nil {
-		return err
-	}
-	if len(data) > agentfs.DefaultMaxStateBytes {
-		return errStateTooLarge
 	}
 	if w.remote.changed {
 		saved, err := json.Marshal(remoteFile{Sources: w.sources, Repositories: w.remote.Memory})
