@@ -44,26 +44,35 @@ func (r gitRepo) diff(ctx context.Context, cached bool) error {
 
 func (r gitRepo) show(ctx context.Context, args []string) error {
 	if len(args) > 1 || (len(args) == 1 && strings.HasPrefix(args[0], "-")) {
-		return fmt.Errorf("usage: git show [ref[:path]]")
+		return gitArgumentError("show", args, "git show HEAD or git show HEAD:<file>")
 	}
 	ref := "HEAD"
 	if len(args) == 1 {
 		ref = args[0]
 	}
 	ref, file, hasFile := strings.Cut(ref, ":")
+	if ref == "" {
+		if !hasFile {
+			return fmt.Errorf("empty git show revision. Use git show HEAD")
+		}
+		return fmt.Errorf("unsupported git show index object %q. Use git show HEAD:<path> for a committed file or git diff --cached for staged changes", args[0])
+	}
+	if ref == "@" || strings.ContainsAny(ref, "~^") || strings.Contains(ref, "@{") || strings.Contains(ref, "..") {
+		return fmt.Errorf("unsupported git show revision %q. Use git log -n 5 to find a commit ID, then git show <commit>", ref)
+	}
 	if hasFile {
 		if strings.HasSuffix(file, "/") || strings.HasSuffix(file, "/.") {
-			return fmt.Errorf("invalid Git object path %q", file)
+			return fmt.Errorf("invalid Git object path %q. Use git show HEAD:<file>", file)
 		}
 		if strings.HasPrefix(file, "./") || strings.HasPrefix(file, "../") {
 			absolute := r.call.FS.Abs(file)
 			if !gitWithin(absolute, r.root) {
-				return fmt.Errorf("Git object path outside mount: %q", file)
+				return fmt.Errorf("Git object path outside mount %q. Use git show HEAD:<file> with a mount-relative file", file)
 			}
 			file = r.relative(absolute)
 		}
 		if !fs.ValidPath(file) || file == "." || strings.ContainsRune(file, 0) {
-			return fmt.Errorf("invalid Git object path %q", file)
+			return fmt.Errorf("invalid Git object path %q. Use git show HEAD:<file>", file)
 		}
 	}
 	state := r.call.FS.State

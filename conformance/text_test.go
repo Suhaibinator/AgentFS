@@ -206,7 +206,7 @@ func TestUnixTextSearchSweep(t *testing.T) {
 	}{
 		{"grep", []string{"alpha", "beta$", "[[:alnum:]()]+", "[][:alpha:]()]", "[^][:alpha:]()]", "[a-z]\\{2\\}", "a\\(lph\\)a", "a\\+", "^$", "[[]", ""}},
 		{"grep -E", []string{"alpha|beta", "b(et)+a", "a{0,2}", "[[:alnum:]()]+", "[][:alpha:]()]", "[^][:alpha:]()]", "^$", "[[]", ""}},
-		{"rg", []string{"alpha|beta", "b(et)+a", "a{0,2}", "[[:alnum:]()]+", "[^][:alpha:]()]", "a\\b", "^$", "\\[", ""}},
+		{"rg", []string{"alpha|beta", "b(et)+a", "a{0,2}", "[[:alnum:]()]+", "[^][:alpha:]()]", "a$", "^$", "\\[", ""}},
 	}
 	flags := []string{"", "-n", "-i", "-v", "-F", "-c", "-l", "-q", "-w", "-x", "-H", "-vx", "-inx"}
 	operands := []string{"a.txt", "b.txt", "empty", "a.txt b.txt", "a.txt a.txt", "- b.txt < a.txt", "< b.txt"}
@@ -229,11 +229,31 @@ func TestUnixTextSearchSweep(t *testing.T) {
 	}
 }
 
-func TestUnixGrepFixedStringPrecedence(t *testing.T) {
-	// AgentFS gives fixed strings precedence when both options are present.
-	// GNU grep reports conflicting matchers for this combination.
-	const input = "echo 'alpha.\nalphaX'"
-	compareWith(t, input+" | grep -E -F 'alpha.'", input+" | grep -F 'alpha.'", nil)
+func TestUnixRipgrepUnicodeShorthand(t *testing.T) {
+	const input = "echo 'é\nⅧ\n١\n\u00a0\n!\n\\w'"
+	for _, pattern := range []string{`\w`, `\W`, `\d`, `\D`, `\s`, `\S`, `[\w!]`, `[^\D]`, `[\W\d]`, `[\S]`, `\\w`, `[[:digit:]١]`, `[\[\]\&\~\-]`} {
+		t.Run(pattern, func(t *testing.T) {
+			compare(t, input+" | rg -x -e '"+pattern+"'")
+		})
+	}
+	requireUnchangedFailure(t, `rg -e 'a\b' a.txt`)
+	requireUnchangedFailure(t, `rg -e 'a\B' a.txt`)
+	requireUnchangedFailure(t, `rg -e '[a-z&&[^b]]' a.txt`)
+	requireUnchangedFailure(t, `grep -R alpha .`)
+	compare(t, `grep -e '\141' a.txt; echo $?`)
+	compare(t, `grep -E -e '\141' a.txt; echo $?`)
+}
+
+func TestUnixGrepConflictingMatchers(t *testing.T) {
+	for _, options := range []string{"-E -F", "-F -E", "-EF", "-FE"} {
+		t.Run(options, func(t *testing.T) {
+			script := "grep " + options + " 'alpha.' a.txt"
+			requireShellRejection(t, script, 2, "conflicting matcher options", "grep -F for fixed strings or grep -E")
+			if runtime.GOOS == "linux" {
+				compare(t, script+"; echo $?")
+			}
+		})
+	}
 }
 
 func TestUnixTextSearchStatuses(t *testing.T) {
@@ -245,6 +265,17 @@ func TestUnixTextSearchStatuses(t *testing.T) {
 	for i, probe := range probes {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			compare(t, probe+"; echo $?")
+		})
+	}
+}
+
+func TestUnixSearchBinaryAsText(t *testing.T) {
+	for _, script := range []string{
+		"grep -an alpha .binary", "grep --text alpha < .binary",
+		"rg -an alpha .binary", "rg --text alpha < .binary",
+	} {
+		t.Run(script, func(t *testing.T) {
+			compareFixtures(t, script, script, nil, false, fixtureFile{".binary", "alpha\nalpha\x00beta\n", 0644})
 		})
 	}
 }

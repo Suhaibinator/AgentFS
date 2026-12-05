@@ -14,7 +14,7 @@ import (
 
 const (
 	ToolName        = "exec"
-	ToolDescription = "Run a command in the session's virtual shell, or read another page of a previous command's output. Supply exactly one of command and output_id. When has_more is true, continue with continue_at if present or next_offset otherwise."
+	ToolDescription = "Run a command in the session's virtual shell, or read another page of a previous command's output. Use help to list commands or help NAME for usage. Supply exactly one of command and output_id. When has_more is true, continue with continue_at if present or next_offset otherwise."
 
 	InputSchema = `{
 		"type": "object",

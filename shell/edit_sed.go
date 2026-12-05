@@ -54,12 +54,15 @@ parse:
 		arg := c.Args[i]
 		switch {
 		case arg == "--":
-			paths = c.Args[i+1:]
+			paths = append(paths, c.Args[i+1:]...)
 			break parse
 		case strings.HasPrefix(arg, "-") && len(arg) > 1:
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'i':
+					if j+1 < len(arg) {
+						return usageErrorf("unsupported option %q: -i does not accept an attached backup suffix", arg)
+					}
 					inPlace = true
 				case 'n':
 					quiet = true
@@ -71,23 +74,22 @@ parse:
 					} else {
 						i++
 						if i == len(c.Args) {
-							return errors.New("sed -e requires an expression")
+							return usageErrorf("-e requires an expression")
 						}
 						expressions = append(expressions, c.Args[i])
 					}
 					j = len(arg)
 				default:
-					return fmt.Errorf("unsupported sed option -%c", arg[j])
+					return usageErrorf("unsupported option %q", arg)
 				}
 			}
 		default:
-			paths = c.Args[i:]
-			break parse
+			paths = append(paths, arg)
 		}
 	}
 	if len(expressions) == 0 {
 		if len(paths) == 0 {
-			return errors.New("sed requires an expression")
+			return usageErrorf("missing sed expression")
 		}
 		expressions, paths = paths[:1], paths[1:]
 	}
@@ -95,17 +97,17 @@ parse:
 	for _, expression := range expressions {
 		parsed, err := parseSed(expression, extended)
 		if err != nil {
-			return err
+			return usageErrorf("%v", err)
 		}
 		operations = append(operations, parsed...)
 	}
 	if inPlace {
 		if len(paths) == 0 {
-			return errors.New("sed -i requires at least one file")
+			return usageErrorf("-i requires at least one file")
 		}
 		for _, name := range paths {
 			if name == "-" {
-				return errors.New("sed -i requires a file path")
+				return usageErrorf("-i requires a file path")
 			}
 		}
 		return atomicEdit(c, func() error {
@@ -185,6 +187,8 @@ func parseSed(script string, extended bool) ([]sedOperation, error) {
 					i++
 					if char := operation.replacement[i]; char >= '1' && char <= '9' {
 						operation.maxGroup = max(operation.maxGroup, int(char-'0'))
+					} else if char != delimiter && unsupportedSedReplacementEscape(char, operation.replacement[i+1:]) {
+						return nil, fmt.Errorf("unsupported sed replacement escape \\%c", char)
 					}
 				}
 			}
@@ -208,6 +212,22 @@ func parseSed(script string, extended bool) ([]sedOperation, error) {
 		}
 		operations = append(operations, operation)
 	}
+}
+
+// Case conversion and numeric escapes are dialect-specific. Literal escaped
+// letters without a numeric suffix retain their ordinary replacement meaning.
+func unsupportedSedReplacementEscape(char byte, rest string) bool {
+	switch char {
+	case '0', 'L', 'l', 'U', 'u', 'E':
+		return true
+	case 'x':
+		return rest != "" && strings.ContainsRune("0123456789abcdefABCDEF", rune(rest[0]))
+	case 'o':
+		return rest != "" && rest[0] >= '0' && rest[0] <= '7'
+	case 'd':
+		return rest != "" && rest[0] >= '0' && rest[0] <= '9'
+	}
+	return false
 }
 
 func parseSedAddress(script string, extended bool) (sedAddress, string, error) {

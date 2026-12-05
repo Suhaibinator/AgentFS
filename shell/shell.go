@@ -38,6 +38,7 @@ func New() *Engine {
 	for _, commands := range []map[string]Command{navigationCommands(), textCommands(), editCommands(), gitCommands()} {
 		maps.Copy(engine.Commands, commands)
 	}
+	engine.Commands["help"] = engine.help
 	return engine
 }
 
@@ -163,11 +164,11 @@ func (e *Engine) runCommand(ctx context.Context, command simpleCommand, call *Ca
 	var inputPath string
 	for _, redirect := range command.redirects {
 		if isHereDocument(redirect.operator) {
-			body, err := expansion.hereDocument(redirect)
+			body, err := expansion.fields(redirect.body, false)
 			if err != nil {
 				return report(call.Stderr, "", err)
 			}
-			call.Stdin, call.HasStdin = strings.NewReader(body), true
+			call.Stdin, call.HasStdin = strings.NewReader(body[0].value), true
 			inputPath = ""
 			continue
 		}
@@ -235,7 +236,7 @@ func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 	call.Args = call.Args[1:]
 	handler, ok := e.Commands[name]
 	if !ok {
-		_, err := fmt.Fprintf(call.Stderr, "%s: command not found\n", name)
+		_, err := fmt.Fprintf(call.Stderr, "%s: command not found (%s)\n", name, e.commandHint(name))
 		return 127, err
 	}
 	err := handler(ctx, call)
@@ -245,6 +246,12 @@ func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 	var exit exitError
 	if errors.As(err, &exit) {
 		return int(exit), nil
+	}
+	var usage usageError
+	if errors.As(err, &usage) {
+		if form := commandForms[name]; form != "" {
+			err = fmt.Errorf("%w (supported form: %s)", err, form)
+		}
 	}
 	return report(call.Stderr, name, err)
 }

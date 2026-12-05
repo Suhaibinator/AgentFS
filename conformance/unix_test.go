@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"io/fs"
 	"os"
 	"os/exec"
@@ -30,10 +29,12 @@ import (
 
 const maxFixtureBytes = 128 << 10
 
-var fixtureFiles = []struct {
+type fixtureFile struct {
 	name, data string
 	mode       fs.FileMode
-}{
+}
+
+var fixtureFiles = []fixtureFile{
 	{"a.txt", "alpha\nbeta\nalpha\n", 0644},
 	{"b.txt", "beta\ngamma", 0644},
 	{"empty", "", 0644},
@@ -127,7 +128,7 @@ func compareLinks(t *testing.T, script string) {
 var fixtureDirs = []string{"", "dir", "dir/sub", "bin", "emptydir"}
 var fixtureLinks = map[string]string{"dir/link": "../a.txt", "dir/dangling": "none"}
 
-func compareFixtures(t *testing.T, script, reference string, normalize func(string) string, links bool) {
+func compareFixtures(t *testing.T, script, reference string, normalize func(string) string, links bool, extraFiles ...fixtureFile) {
 	t.Helper()
 	for _, tool := range []string{"rg", "tree"} {
 		for _, token := range strings.Fields(reference) {
@@ -151,7 +152,7 @@ func compareFixtures(t *testing.T, script, reference string, normalize func(stri
 			t.Fatal(err)
 		}
 	}
-	for _, f := range fixtureFiles {
+	for _, f := range append(fixtureFiles, extraFiles...) {
 		p := filepath.Join(root, f.name)
 		if err := os.WriteFile(p, []byte(f.data), f.mode); err != nil {
 			t.Fatal(err)
@@ -257,7 +258,7 @@ func compareFixtures(t *testing.T, script, reference string, normalize func(stri
 	// pinned repository with an overlay. Reopen each resulting JSON snapshot
 	// before walking, so a passing case also checks worker-to-worker recovery.
 	for _, mounted := range []bool{false, true} {
-		virtual, providers := virtualFixture(t, ctx, mounted, links)
+		virtual, providers := virtualFixture(t, ctx, mounted, links, extraFiles...)
 		var gotOut, gotErr capture
 		gotStatus, err := shell.New().Run(ctx, virtual, script, &gotOut, &gotErr)
 		if err != nil || gotOut.overflow || gotErr.overflow {
@@ -287,14 +288,15 @@ func compareFixtures(t *testing.T, script, reference string, normalize func(stri
 	}
 }
 
-func virtualFixture(t *testing.T, ctx context.Context, mounted, links bool) (*vfs.FS, map[string]scm.Provider) {
+func virtualFixture(t *testing.T, ctx context.Context, mounted, links bool, extraFiles ...fixtureFile) (*vfs.FS, map[string]scm.Provider) {
 	t.Helper()
 	state := vfs.NewState()
+	initialFiles := append(fixtureFiles, extraFiles...)
 	var providers map[string]scm.Provider
 	if mounted {
 		repo := scm.NewMemory()
 		files := make(map[string][]byte)
-		for _, f := range fixtureFiles {
+		for _, f := range initialFiles {
 			files[f.name] = []byte(f.data)
 		}
 		id, err := repo.Seed("fixture", "main", files)
@@ -324,7 +326,7 @@ func virtualFixture(t *testing.T, ctx context.Context, mounted, links bool) (*vf
 		}
 	}
 	if !mounted {
-		for _, f := range fixtureFiles {
+		for _, f := range initialFiles {
 			if err := fsys.WriteFileMode(ctx, path.Join("/work", f.name), []byte(f.data), f.mode); err != nil {
 				t.Fatal(err)
 			}

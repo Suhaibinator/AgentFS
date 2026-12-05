@@ -178,6 +178,111 @@ func TestTextSearchPreservesWriteError(t *testing.T) {
 	}
 }
 
+func TestRipgrepPatternLiterals(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want string
+		exit int
+	}{
+		{name: "escaped newline", args: []string{"-e", `\n`}, exit: 2},
+		{name: "hex newline", args: []string{"-e", `\x0A`}, exit: 2},
+		{name: "braced hex newline", args: []string{"-e", `\x{a}`}, exit: 2},
+		{name: "short unicode newline", args: []string{"-e", `\u000A`}, exit: 2},
+		{name: "long unicode newline", args: []string{"-e", `\U0000000a`}, exit: 2},
+		{name: "braced unicode newline", args: []string{"-e", `\u{a}`}, exit: 2},
+		{name: "actual newline", args: []string{"-e", "a\na"}, exit: 2},
+		{name: "fixed actual newline", args: []string{"-F", "-e", "a\na"}, exit: 2},
+		{name: "fixed textual escape", args: []string{"-F", "-e", `\x0A`}, want: "\\x0A\n"},
+		{name: "escaped backslash", args: []string{"-e", `\\x0A`}, want: "\\x0A\n"},
+		{name: "hex literal", args: []string{"-e", `\x61`}, want: "a\n"},
+		{name: "unicode literal", args: []string{"-e", `\u0061`}, want: "a\n"},
+		{name: "singleton newline class", args: []string{"-ie", `[\n]`}, exit: 2},
+		{name: "mixed class", args: []string{"-ex[a\x0A]"}, exit: 1},
+		{name: "whole-line mixed class", args: []string{"-xe", `[a\x0A]`}, want: "a\n"},
+		{name: "negative class", args: []string{"-xe", `[^\n]`}, want: "a\n"},
+		{name: "range contains newline", args: []string{"-e", `[\x09-\x0b]`}, exit: 1},
+		{name: "whitespace shorthand", args: []string{"-e", `\s`}, exit: 1},
+		{name: "alternation", args: []string{"-e", `\x0A|a`}, want: "a\n"},
+		{name: "multiple expressions", args: []string{"-e", `\x0A`, "--regexp=a"}, want: "a\n"},
+		{name: "newline in alternative", args: []string{"-e", `a\n|b`}, exit: 2},
+		{name: "zero repetitions", args: []string{"-x", "-e", `a(?:\n){0}`}, want: "a\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			call := &Call{Args: test.args, Stdin: strings.NewReader("a\n\\x0A\n"), HasStdin: true, Stdout: &stdout, Stderr: &stderr}
+			if err := rgCommand(context.Background(), call); err != Exit(test.exit) || stdout.String() != test.want {
+				t.Fatalf("rg %q stdout = %q, stderr = %q, error = %v, want %q and status %d", test.args, stdout.String(), stderr.String(), err, test.want, test.exit)
+			}
+			if test.exit == 2 && !strings.Contains(stderr.String(), "multiple -e PATTERN") {
+				t.Fatalf("rg %q has no alternative in its diagnostic: %q", test.args, stderr.String())
+			}
+		})
+	}
+}
+
+func TestRipgrepHelpUsesSupportedFlags(t *testing.T) {
+	for _, flag := range []string{"-h", "--help", "-nh"} {
+		var stdout, stderr bytes.Buffer
+		call := &Call{Args: []string{flag}, Stdout: &stdout, Stderr: &stderr}
+		if err := rgCommand(context.Background(), call); err != nil || stderr.Len() != 0 || !strings.Contains(stdout.String(), "-I, --no-filename") {
+			t.Errorf("rg %s stdout = %q, stderr = %q, error = %v", flag, stdout.String(), stderr.String(), err)
+		}
+	}
+}
+
+func TestRipgrepSearchUsageErrors(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		hint string
+	}{
+		{[]string{"--not-an-option", "a"}, "rg --help"},
+		{[]string{"-U", "a"}, "multiple -e PATTERN"},
+		{[]string{"--multiline", "a"}, "multiple -e PATTERN"},
+		{[]string{"-e", `\141`}, "-F"},
+		{[]string{"-e", `\Qa\E`}, "-F"},
+		{[]string{"-e", `a\b`}, "rg -w PATTERN"},
+		{[]string{"-e", `a\B`}, "rg -w PATTERN"},
+		{[]string{"-e", `[a-z&&b-d]`}, "explicit characters or ranges"},
+		{[]string{"-e", `[a-z--b-d]`}, "explicit characters or ranges"},
+		{[]string{"-e", `[a-z~~b-d]`}, "explicit characters or ranges"},
+		{[]string{"-e", `[[a]b]`}, "explicit characters or ranges"},
+		{[]string{"-e", "["}, "-F"},
+	} {
+		var stdout, stderr bytes.Buffer
+		call := &Call{Args: test.args, Stdin: strings.NewReader("a\n"), HasStdin: true, Stdout: &stdout, Stderr: &stderr}
+		if err := rgCommand(context.Background(), call); err != Exit(2) || stdout.Len() != 0 || !strings.Contains(stderr.String(), test.hint) {
+			t.Errorf("rg %q stdout = %q, stderr = %q, error = %v, want status 2 and %q hint", test.args, stdout.String(), stderr.String(), err, test.hint)
+		}
+	}
+}
+
+func TestRipgrepBoundsPatternTranslation(t *testing.T) {
+	if _, err := ripgrepPattern([]string{strings.Repeat(`[\W]`, 10_000)}, false); err != ripgrepPatternTooLarge {
+		t.Fatalf("expanding many Unicode complements returns %v, want the pattern limit error", err)
+	}
+	if _, err := ripgrepPattern([]string{strings.Repeat("[", 100_000)}, false); err == nil || !strings.Contains(err.Error(), "explicit characters or ranges") {
+		t.Fatalf("repeated opening brackets return %v, want a nested class diagnostic", err)
+	}
+}
+
+func TestGrepSearchUsageErrors(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		hint string
+	}{
+		{[]string{"-R", "a"}, "grep -r PATTERN PATH"},
+		{[]string{"-e", `\141`}, "grep -F"},
+		{[]string{"-Ee", `a\1`}, "grep -F"},
+	} {
+		var stdout, stderr bytes.Buffer
+		call := &Call{Args: test.args, Stdin: strings.NewReader("a\n"), HasStdin: true, Stdout: &stdout, Stderr: &stderr}
+		if err := grepCommand(context.Background(), call); err != Exit(2) || stdout.Len() != 0 || !strings.Contains(stderr.String(), test.hint) {
+			t.Errorf("grep %q stdout = %q, stderr = %q, error = %v, want status 2 and %q hint", test.args, stdout.String(), stderr.String(), err, test.hint)
+		}
+	}
+}
+
 type failingTextWriter struct{}
 
 func (failingTextWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }

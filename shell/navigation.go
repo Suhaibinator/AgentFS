@@ -30,7 +30,7 @@ func pwd(_ context.Context, call *Call) error {
 		return err
 	}
 	if len(args) > 0 {
-		return fmt.Errorf("unexpected argument %q", args[0])
+		return usageErrorf("unexpected argument %q", args[0])
 	}
 	_, err = fmt.Fprintln(call.Stdout, call.FS.State.Cwd)
 	return err
@@ -40,15 +40,17 @@ func cd(ctx context.Context, call *Call) error {
 	args := call.Args
 	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && args[0] != "--" {
 		if strings.Trim(args[0][1:], "LP") != "" {
-			return fmt.Errorf("unsupported option %q", args[0])
+			return usageErrorf("unsupported option %q", args[0])
 		}
 		args = args[1:]
 	}
 	if len(args) != 0 && args[0] == "--" {
 		args = args[1:]
+	} else if len(args) > 0 && args[0] == "-" {
+		return usageErrorf("previous-directory operand %q is unsupported", args[0])
 	}
 	if len(args) > 1 {
-		return fmt.Errorf("expected at most one path")
+		return usageErrorf("expected at most one path")
 	}
 	target := "/"
 	if len(args) == 1 {
@@ -209,17 +211,19 @@ func parseListingArgs(args []string, allowed string, allowDepth bool) (listingOp
 		case allowDepth && arg == "-L":
 			i++
 			if i == len(args) {
-				return options, nil, fmt.Errorf("-L requires a depth")
+				return options, nil, usageErrorf("-L requires a depth")
 			}
 			depth, err := parseDepth("-L", args[i])
 			if err != nil {
 				return options, nil, err
 			}
 			options.maxDepth = depth
+		case strings.HasPrefix(arg, "--"):
+			return options, nil, usageErrorf("unsupported option %q", arg)
 		case len(arg) > 1 && strings.HasPrefix(arg, "-"):
 			for _, flag := range arg[1:] {
 				if !strings.ContainsRune(allowed, flag) {
-					return options, nil, fmt.Errorf("unsupported option -%c", flag)
+					return options, nil, usageErrorf("unsupported option -%c", flag)
 				}
 				options.flags[flag] = true
 			}
@@ -239,7 +243,7 @@ func find(ctx context.Context, call *Call) error {
 		args = args[1:]
 	}
 	var roots []string
-	for len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+	for len(args) > 0 && !strings.HasPrefix(args[0], "-") && args[0] != "!" && args[0] != "(" {
 		roots = append(roots, args[0])
 		args = args[1:]
 	}
@@ -264,10 +268,10 @@ func find(ctx context.Context, call *Call) error {
 			continue
 		case "-name", "-type", "-mindepth", "-maxdepth":
 		default:
-			return fmt.Errorf("unsupported expression %q", option)
+			return usageErrorf("unsupported expression %q", option)
 		}
 		if len(args) == 0 {
-			return fmt.Errorf("%s requires an argument", option)
+			return usageErrorf("%s requires an argument", option)
 		}
 		value := args[0]
 		args = args[1:]
@@ -370,14 +374,14 @@ func findType(value string) (fs.FileMode, error) {
 	case "l":
 		return fs.ModeSymlink, nil
 	default:
-		return 0, fmt.Errorf("unsupported file type %q", value)
+		return 0, usageErrorf("unsupported file type %q", value)
 	}
 }
 
 func parseDepth(option, value string) (int, error) {
 	depth, err := strconv.Atoi(value)
 	if err != nil || depth < 0 {
-		return 0, fmt.Errorf("%s requires a non-negative integer, got %q", option, value)
+		return 0, usageErrorf("%s requires a non-negative integer, got %q", option, value)
 	}
 	return depth, nil
 }
@@ -395,6 +399,10 @@ func visibleEntries(ctx context.Context, filesystem *vfs.FS, target string, incl
 // walkPath visits the root and descendants in lexical order without following links.
 // Returning fs.SkipDir prunes the current subtree.
 func walkPath(ctx context.Context, filesystem *vfs.FS, root string, visit func(string, scm.Entry, int) error) error {
+	return walkPathWithReadDir(ctx, filesystem, root, visit, filesystem.ReadDir)
+}
+
+func walkPathWithReadDir(ctx context.Context, filesystem *vfs.FS, root string, visit func(string, scm.Entry, int) error, readDir func(context.Context, string) ([]scm.Entry, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -417,7 +425,7 @@ func walkPath(ctx context.Context, filesystem *vfs.FS, root string, visit func(s
 		if err != nil || !entry.Mode.IsDir() {
 			return err
 		}
-		children, err := filesystem.ReadDir(ctx, target)
+		children, err := readDir(ctx, target)
 		if err != nil {
 			return err
 		}

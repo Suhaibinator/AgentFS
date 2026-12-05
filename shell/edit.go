@@ -43,16 +43,18 @@ func editOptions(args []string, allowed string) (map[rune]bool, []string, error)
 	for _, arg := range args {
 		if parseOptions && arg == "--" {
 			parseOptions = false
+		} else if parseOptions && strings.HasPrefix(arg, "--") {
+			return nil, nil, usageErrorf("unsupported option %q", arg)
 		} else if parseOptions && len(arg) > 1 && arg[0] == '-' {
 			for _, option := range arg[1:] {
 				if !strings.ContainsRune(allowed, option) {
-					return nil, nil, fmt.Errorf("unsupported option -%c", option)
+					return nil, nil, usageErrorf("unsupported option -%c", option)
 				}
 				options[option] = true
 			}
 		} else {
 			if arg == "" {
-				return nil, nil, errors.New("empty path")
+				return nil, nil, usageErrorf("empty path")
 			}
 			operands = append(operands, arg)
 		}
@@ -66,7 +68,7 @@ func mkdir(ctx context.Context, c *Call) error {
 		return err
 	}
 	if len(paths) == 0 {
-		return errors.New("mkdir requires a path")
+		return usageErrorf("a directory path is required")
 	}
 	return atomicEdit(c, func() error {
 		for _, name := range paths {
@@ -84,7 +86,7 @@ func remove(ctx context.Context, c *Call) error {
 		return err
 	}
 	if len(paths) == 0 && !options['f'] {
-		return errors.New("rm requires a path")
+		return usageErrorf("a path is required")
 	}
 	recursive := options['r'] || options['R']
 	return atomicEdit(c, func() error {
@@ -147,7 +149,7 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 		return err
 	}
 	if len(paths) < 2 {
-		return errors.New("a source and destination are required")
+		return usageErrorf("a source and destination are required")
 	}
 	destinationName := paths[len(paths)-1]
 	destination := c.FS.Abs(destinationName)

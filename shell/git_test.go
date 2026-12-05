@@ -282,6 +282,44 @@ func TestGitPathFormsFromSubdirectory(t *testing.T) {
 	}
 }
 
+func TestGitRejectsUnsupportedArgumentsWithUsage(t *testing.T) {
+	ctx := context.Background()
+	filesystem, _, _ := gitFixture(t)
+	if err := filesystem.WriteFile(ctx, "file.txt", []byte("working")); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ctx, filesystem, "add", "file.txt")
+	for _, tc := range []struct {
+		args     []string
+		rejected string
+		want     string
+	}{
+		{[]string{"--no-pager", "status"}, "--no-pager", "git status --short"},
+		{[]string{"reset", "--hard"}, "reset", "git status --short"},
+		{[]string{"status", "--ignored"}, "--ignored", "git status --short"},
+		{[]string{"diff", "--name-only"}, "--name-only", "git diff --cached"},
+		{[]string{"log", "--all"}, "--all", "git log --oneline -n 5"},
+		{[]string{"show", "--stat"}, "--stat", "git show HEAD"},
+		{[]string{"show", ":file.txt"}, ":file.txt", "git diff --cached"},
+		{[]string{"show", "HEAD~1"}, "HEAD~1", "git log -n 5"},
+		{[]string{"branch", "-a"}, "-a", "git branch --list"},
+		{[]string{"checkout", "-b", "new"}, "-b", "git checkout branch"},
+		{[]string{"add", "-u"}, "-u", "git add <path>"},
+		{[]string{"add", "--", ":(glob)file.txt"}, ":(glob)file.txt", "git add <path>"},
+		{[]string{"commit", "--amend"}, "--amend", "git commit -m message"},
+		{[]string{"push", "--force"}, "--force", "git push"},
+	} {
+		var out bytes.Buffer
+		err := runGit(ctx, &Call{FS: filesystem, Args: tc.args, Stdout: &out})
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), tc.rejected) || out.Len() != 0 {
+			t.Errorf("git %v returned output %q and error %v, want error with %q and %q", tc.args, out.String(), err, tc.rejected, tc.want)
+		}
+	}
+	if got := gitRun(t, ctx, filesystem, "status", "--short"); got != "M  file.txt\n" {
+		t.Errorf("status after rejected commands = %q", got)
+	}
+}
+
 func TestGitStagesSymlinkRemovalAsGitObject(t *testing.T) {
 	ctx := context.Background()
 	filesystem, provider, initial := gitFixture(t)

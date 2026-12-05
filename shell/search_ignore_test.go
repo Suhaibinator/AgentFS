@@ -1,0 +1,101 @@
+package shell
+
+import (
+	"bytes"
+	"context"
+	"io/fs"
+	"strings"
+	"testing"
+
+	"github.com/Suhaibinator/AgentFS/scm"
+	"github.com/Suhaibinator/AgentFS/vfs"
+)
+
+func TestRipgrepIgnoreDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	provider := scm.NewMemory()
+	pinned, err := provider.Seed("repo", "main", map[string][]byte{
+		".gitignore":      []byte("example.txt\n"),
+		"dir/example.txt": []byte("needle repo\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := vfs.NewState()
+	state.Mounts["/repo"] = vfs.Mount{Provider: "memory", Repository: "repo", Commit: pinned}
+	workspace, err := vfs.Open(state, map[string]scm.Provider{"memory": provider})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := New()
+	run := func(script string, wantStatus int, wantOutput string, ignoreFile string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		status, err := engine.Run(ctx, workspace, script, &out, &stderr)
+		if err != nil || status != wantStatus || out.String() != wantOutput {
+			t.Fatalf("Run(%q): status %d, output %q, stderr %q, error %v", script, status, out.String(), stderr.String(), err)
+		}
+		if ignoreFile == "" {
+			if stderr.Len() != 0 {
+				t.Errorf("Run(%q): unexpected stderr %q", script, stderr.String())
+			}
+		} else if diagnostic := stderr.String(); !strings.Contains(diagnostic, ignoreFile) || !strings.Contains(diagnostic, "rg --no-ignore") {
+			t.Errorf("Run(%q): expected ignore file %q and alternative, got %q", script, ignoreFile, diagnostic)
+		}
+	}
+	run("mkdir -p /scratch/a /scratch/z /scratch/.hidden; echo needle > /scratch/a/visible; echo needle > /scratch/z/excluded; echo needle > /scratch/.hidden/example", 0, "", "")
+	run("echo excluded > /scratch/z/.ignore; echo example > /scratch/.hidden/.ignore; echo ignored > /scratch/.gitignore; > /scratch/a/.rgignore", 0, "", "")
+	run("rg needle /scratch/a", 0, "/scratch/a/visible:needle\n", "")
+	run("rg needle /scratch/a/visible /scratch", 2, "/scratch/a/visible:needle\n/scratch/a/visible:needle\n", "/scratch/z/.ignore")
+	run("rg needle /scratch/z /scratch/a", 2, "", "/scratch/z/.ignore")
+	run("rg -q needle /scratch/z", 2, "", "/scratch/z/.ignore")
+	run("rg -q needle /scratch", 0, "", "")
+	run("rg needle /scratch/z/excluded", 0, "needle\n", "")
+	run("rg --no-ignore needle /scratch", 0, "/scratch/a/visible:needle\n/scratch/z/excluded:needle\n", "")
+	run("rg --hidden needle /scratch/.hidden", 2, "", "/scratch/.hidden/.ignore")
+	run("mkdir /scratch/.git; rg needle /scratch/a", 2, "", "/scratch/.gitignore")
+	run("rm -r /scratch/.git", 0, "", "")
+	run("echo a > /scratch/.rgignore; rg needle /scratch/a", 2, "", "/scratch/.rgignore")
+	run("rg needle /repo/dir", 2, "", "/repo/.gitignore")
+	run("rg --no-ignore needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
+	run("rm /repo/.gitignore; rg needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
+	if err := workspace.WriteLink(ctx, "/repo/dir/.ignore", []byte("example.txt"), fs.ModeSymlink|0777); err != nil {
+		t.Fatal(err)
+	}
+	run("rg needle /repo/dir", 2, "", "/repo/dir/.ignore")
+	run("rg --no-ignore needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
+}
+
+type ripgrepDirectoryCounter struct {
+	scm.Provider
+	reads map[string]int
+}
+
+func (p *ripgrepDirectoryCounter) ReadDir(ctx context.Context, repo, commit, dir string) ([]scm.Entry, error) {
+	p.reads[dir]++
+	return p.Provider.ReadDir(ctx, repo, commit, dir)
+}
+
+func TestRipgrepChecksIgnoreFilesInOneWalk(t *testing.T) {
+	ctx := context.Background()
+	memory := scm.NewMemory()
+	pinned, err := memory.Seed("repo", "main", map[string][]byte{"sub/.hidden": []byte("needle\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &ripgrepDirectoryCounter{Provider: memory, reads: make(map[string]int)}
+	state := vfs.NewState()
+	state.Mounts["/repo"] = vfs.Mount{Provider: "test", Repository: "repo", Commit: pinned}
+	workspace, err := vfs.Open(state, map[string]scm.Provider{"test": provider})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	status, err := New().Run(ctx, workspace, "rg needle /repo", &stdout, &stderr)
+	if err != nil || status != 1 || stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("status %d, stdout %q, stderr %q, error %v", status, stdout.String(), stderr.String(), err)
+	}
+	if reads := provider.reads["sub"]; reads != 1 {
+		t.Errorf("sub was listed %d times, want 1", reads)
+	}
+}

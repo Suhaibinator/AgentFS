@@ -12,11 +12,16 @@ import (
 )
 
 func applyPatch(ctx context.Context, c *Call) error {
+	for _, arg := range c.Args {
+		if len(arg) > 1 && strings.HasPrefix(arg, "-") {
+			return usageErrorf("unsupported option %q", arg)
+		}
+	}
 	var input string
 	switch len(c.Args) {
 	case 0:
 		if c.Stdin == nil {
-			return errors.New("apply_patch expects a patch argument or standard input")
+			return usageErrorf("a patch argument or standard input is required")
 		}
 		data, err := io.ReadAll(c.Stdin)
 		if err != nil {
@@ -26,7 +31,10 @@ func applyPatch(ctx context.Context, c *Call) error {
 	case 1:
 		input = c.Args[0]
 	default:
-		return errors.New("apply_patch expects a patch argument or standard input")
+		return usageErrorf("expected at most one patch argument")
+	}
+	if input == "" {
+		return usageErrorf("a patch argument or standard input is required")
 	}
 	lines := strings.Split(strings.TrimSuffix(input, "\n"), "\n")
 	if lines[0] == "*** Begin Patch\r" {

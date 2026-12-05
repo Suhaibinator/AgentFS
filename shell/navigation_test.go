@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"strings"
 	"testing"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -87,6 +88,60 @@ func TestNavigationContinuesAfterFailedOperand(t *testing.T) {
 		if stdout.String() != test.want {
 			t.Errorf("%s: got %q, want %q", test.script, stdout.String(), test.want)
 		}
+	}
+}
+
+func TestFilesystemUsageDiagnostics(t *testing.T) {
+	filesystem := navigationFixture(t)
+	for _, tc := range []struct {
+		script     string
+		diagnostic string
+	}{
+		{"pwd -- -P", `unexpected argument "-P"`},
+		{"cd -", `previous-directory operand "-"`},
+		{"cd / /project", "expected at most one path"},
+		{"ls /project --sort=size", `unsupported option "--sort=size"`},
+		{"tree -L nope", "-L requires a non-negative integer"},
+		{"find . '!' -name '*.go'", `unsupported expression "!"`},
+		{"find . '(' -name '*.go'", `unsupported expression "("`},
+		{"find . -type p", `unsupported file type "p"`},
+		{"mkdir --mode=700 directory", `unsupported option "--mode=700"`},
+		{"rm /project/a.txt -i", "unsupported option -i"},
+		{"cp /project/a.txt", "a source and destination are required"},
+		{"mv --interactive /project/a.txt /renamed", `unsupported option "--interactive"`},
+		{"apply_patch --check", `unsupported option "--check"`},
+		{"apply_patch --check patch", `unsupported option "--check"`},
+		{"apply_patch one two", "expected at most one patch argument"},
+		{"apply_patch", "a patch argument or standard input is required"},
+	} {
+		t.Run(tc.script, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			status, err := New().Run(context.Background(), filesystem, tc.script, &stdout, &stderr)
+			command, _, _ := strings.Cut(tc.script, " ")
+			if err != nil || status != 1 || stdout.Len() != 0 ||
+				!strings.Contains(stderr.String(), tc.diagnostic) ||
+				!strings.Contains(stderr.String(), "supported form: "+command) {
+				t.Fatalf("status = %d, error = %v, stdout = %q, stderr = %q", status, err, stdout.String(), stderr.String())
+			}
+		})
+	}
+	if _, err := filesystem.Stat(context.Background(), "/project/a.txt"); err != nil {
+		t.Fatalf("source after rejected commands = %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	status, err := New().Run(context.Background(), filesystem, "ls /project/missing", &stdout, &stderr)
+	if err != nil || status != 1 || stderr.Len() == 0 || strings.Contains(stderr.String(), "supported form:") {
+		t.Fatalf("lookup failure: status = %d, error = %v, stderr = %q", status, err, stderr.String())
+	}
+}
+
+func TestFilesystemLiteralOperandsAfterDoubleDash(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	filesystem := navigationFixture(t)
+	script := "mkdir -- - && cd -- - && mkdir -- --literal && ls -d -- --literal"
+	status, err := New().Run(context.Background(), filesystem, script, &stdout, &stderr)
+	if err != nil || status != 0 || stdout.String() != "--literal\n" || stderr.Len() != 0 {
+		t.Fatalf("status = %d, error = %v, stdout = %q, stderr = %q", status, err, stdout.String(), stderr.String())
 	}
 }
 

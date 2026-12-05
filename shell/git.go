@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,13 @@ import (
 
 func gitCommands() map[string]Command { return map[string]Command{"git": runGit} }
 
+var gitSubcommands = []string{"status", "diff", "log", "show", "branch", "checkout", "add", "commit", "push"}
+
+const (
+	gitAddUsage = "Use git add <path> or git add -A"
+	gitLogUsage = "Use git log --oneline -n 5 or git log -n 5"
+)
+
 type gitRepo struct {
 	call     *Call
 	root     string
@@ -29,7 +37,14 @@ type gitRepo struct {
 
 func runGit(ctx context.Context, call *Call) error {
 	if len(call.Args) == 0 {
-		return fmt.Errorf("git requires a subcommand")
+		return fmt.Errorf("git requires a subcommand. Try git status --short")
+	}
+	subcommand := call.Args[0]
+	if strings.HasPrefix(subcommand, "-") {
+		return fmt.Errorf("unsupported git global option %q. Try git status --short from inside a Git mount", subcommand)
+	}
+	if !slices.Contains(gitSubcommands, subcommand) {
+		return fmt.Errorf("unsupported git subcommand %q. Available commands are %s. Try git status --short", subcommand, strings.Join(gitSubcommands, ", "))
 	}
 	root, mount, ok := call.FS.MountFor(call.FS.Abs("."))
 	if !ok {
@@ -40,15 +55,15 @@ func runGit(ctx context.Context, call *Call) error {
 		return fmt.Errorf("Git provider %q unavailable", mount.Provider)
 	}
 	args := call.Args[1:]
-	switch call.Args[0] {
+	switch subcommand {
 	case "status":
 		if len(args) > 1 || (len(args) == 1 && args[0] != "--short" && args[0] != "-s" && args[0] != "--porcelain") {
-			return fmt.Errorf("usage: git status [--short]")
+			return gitArgumentError(subcommand, args, "git status or git status --short")
 		}
 		return r.status(ctx, len(args) > 0)
 	case "diff":
 		if len(args) > 1 || (len(args) == 1 && args[0] != "--cached" && args[0] != "--staged") {
-			return fmt.Errorf("usage: git diff [--cached]")
+			return gitArgumentError(subcommand, args, "git diff or git diff --cached")
 		}
 		return r.diff(ctx, len(args) > 0)
 	case "log":
@@ -57,29 +72,35 @@ func runGit(ctx context.Context, call *Call) error {
 		return r.show(ctx, args)
 	case "branch":
 		if len(args) != 0 && !(len(args) == 1 && args[0] == "--list") {
-			return fmt.Errorf("usage: git branch [--list]")
+			return gitArgumentError(subcommand, args, "git branch --list")
 		}
 		return r.branch(ctx)
 	case "checkout":
 		if len(args) != 1 || strings.HasPrefix(args[0], "-") {
-			return fmt.Errorf("usage: git checkout branch")
+			return gitArgumentError(subcommand, args, "git checkout branch")
 		}
 		return r.checkout(ctx, args[0])
 	case "add":
 		return r.add(ctx, args)
 	case "commit":
 		if len(args) != 2 || args[0] != "-m" || strings.TrimSpace(args[1]) == "" {
-			return fmt.Errorf("usage: git commit -m message")
+			return gitArgumentError(subcommand, args, "git commit -m message")
 		}
 		return r.commit(ctx, args[1])
 	case "push":
 		if len(args) != 0 {
-			return fmt.Errorf("usage: git push")
+			return gitArgumentError(subcommand, args, "git push")
 		}
 		return r.push(ctx)
-	default:
-		return fmt.Errorf("unsupported git subcommand %q", call.Args[0])
 	}
+	return fmt.Errorf("unsupported git subcommand %q", subcommand)
+}
+
+func gitArgumentError(subcommand string, args []string, alternative string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("missing git %s arguments. Use %s", subcommand, alternative)
+	}
+	return fmt.Errorf("unsupported git %s arguments %q. Use %s", subcommand, args, alternative)
 }
 
 func gitWithin(p, scope string) bool {
@@ -270,7 +291,7 @@ func (r gitRepo) status(ctx context.Context, short bool) error {
 
 func (r gitRepo) add(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: git add [-A | path ...]")
+		return fmt.Errorf("missing git add path. %s", gitAddUsage)
 	}
 	scopes := make([]string, 0, len(args))
 	directoryOnly := make(map[string]bool)
@@ -285,10 +306,13 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 			continue
 		}
 		if arg == "" {
-			return fmt.Errorf("empty Git pathspec")
+			return fmt.Errorf("empty Git pathspec. %s", gitAddUsage)
 		}
 		if !literal && strings.HasPrefix(arg, "-") {
-			return fmt.Errorf("unsupported git add option %q", arg)
+			return fmt.Errorf("unsupported git add option %q. %s", arg, gitAddUsage)
+		}
+		if strings.HasPrefix(arg, ":") {
+			return fmt.Errorf("unsupported git add pathspec %q. %s (prefix a literal relative path with ./)", arg, gitAddUsage)
 		}
 		p := r.call.FS.Abs(arg)
 		if !r.owns(p) {
@@ -304,7 +328,7 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 	}
 	if len(scopes) == 0 {
 		if !all {
-			return fmt.Errorf("git add requires a path")
+			return fmt.Errorf("missing git add path. %s", gitAddUsage)
 		}
 		scopes = append(scopes, r.root)
 	}
@@ -535,7 +559,7 @@ func (r gitRepo) checkout(ctx context.Context, branch string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("unknown branch %q", branch)
+	return fmt.Errorf("unknown branch %q. Use git branch --list to find an existing branch", branch)
 }
 
 func gitSubject(message string) string {
@@ -578,15 +602,15 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 			arg, args = args[0], args[1:]
 		case strings.HasPrefix(arg, "--max-count="):
 			arg = strings.TrimPrefix(arg, "--max-count=")
-		case strings.HasPrefix(arg, "-"):
-			arg = strings.TrimPrefix(arg, "-")
+		case len(arg) > 1 && arg[0] == '-' && arg[1] >= '0' && arg[1] <= '9':
+			arg = arg[1:]
 		default:
-			return fmt.Errorf("usage: git log [--oneline] [-n count]")
+			return fmt.Errorf("unsupported git log argument %q. %s", arg, gitLogUsage)
 		}
 		var err error
 		limit, err = strconv.Atoi(arg)
 		if err != nil || limit < 0 {
-			return fmt.Errorf("invalid git log count %q", arg)
+			return fmt.Errorf("invalid git log count %q. %s", arg, gitLogUsage)
 		}
 	}
 	pending := r.call.FS.State.Pending[r.root]
