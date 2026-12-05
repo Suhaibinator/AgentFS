@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,12 +23,15 @@ import (
 )
 
 const (
-	// providerName names the in-memory provider that holds --mount imports.
+	// providerName names the in-memory provider that holds the repositories.
 	providerName = "local"
 	// mountBranch is the branch each import is committed to.
 	mountBranch = "main"
-	// defaultMaxImportBytes caps the total size of the files of all mounts.
+	// defaultMaxImportBytes caps the total size of the files imported at once.
 	defaultMaxImportBytes = 256 << 20
+	// remoteSuffix names the file beside the state file that holds the
+	// session's repositories.
+	remoteSuffix = ".remote.json"
 )
 
 // mountSpec is one --mount PATH=DIR flag.
@@ -55,53 +61,195 @@ func (m *mountFlags) Set(value string) error {
 			return fmt.Errorf("%s is mounted twice", p)
 		}
 	}
-	*m = append(*m, mountSpec{path: p, dir: dir})
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	*m = append(*m, mountSpec{path: p, dir: abs})
 	return nil
+}
+
+// remote is the session's in-memory Git provider. changed records an import
+// or push that is not saved yet.
+type remote struct {
+	*scm.Memory
+	changed bool
+}
+
+func (r *remote) Publish(ctx context.Context, repo, branch, parent string, changes []scm.Change, message string) (string, error) {
+	id, err := r.Memory.Publish(ctx, repo, branch, parent, changes, message)
+	if err == nil {
+		r.changed = true
+	}
+	return id, err
+}
+
+// remoteFile is the saved form of the session's repositories.
+type remoteFile struct {
+	// Sources maps each mount path to the host directory it was imported
+	// from, for the banner and :reset.
+	Sources      map[string]string `json:"sources"`
+	Repositories *scm.Memory       `json:"repositories"`
 }
 
 // workspace runs each script the way agentfs.Service does: it loads the state
 // JSON, opens it, runs the script, then prunes, validates and saves it again.
+// The repositories are saved in a second file when an import or push changes
+// them, so the session no longer depends on the host directories.
 type workspace struct {
 	statePath string
-	mounts    []mountSpec
+	stateDir  string            // the state file's directory, symlinks resolved
+	sources   map[string]string // mount path -> host directory
+	flags     []mountSpec       // this run's --mount flags, for :reset
 	maxImport int64
 	engine    *shell.Engine
-	provider  *scm.Memory
-	pins      map[string]string // mount path -> imported commit
-	cwd       string            // working directory after the last load or run
+	remote    *remote
+	cwd       string // working directory for the prompt
+	startOver string // how to start over, for error messages
 }
 
-func newWorkspace(statePath string, mounts []mountSpec) (*workspace, error) {
-	w := &workspace{statePath: statePath, mounts: mounts, maxImport: defaultMaxImportBytes, engine: shell.New(), cwd: "/"}
-	return w, w.importMounts()
+func (w *workspace) remotePath() string { return w.statePath + remoteSuffix }
+
+func (w *workspace) providers() map[string]scm.Provider {
+	return map[string]scm.Provider{providerName: w.remote}
 }
 
-// importMounts seeds a fresh provider with one commit per mount. The commit
-// ID depends only on the imported files, so a later run that imports the same
-// files can reopen a state file that pins it.
-func (w *workspace) importMounts() error {
-	w.provider = scm.NewMemory()
-	w.pins = make(map[string]string, len(w.mounts))
-	budget := w.maxImport
-	for _, m := range w.mounts {
-		files, size, err := readTree(m.dir, budget)
-		if err != nil {
-			return fmt.Errorf("mount %s: %w", m.path, err)
-		}
-		budget -= size
-		id, err := w.provider.SeedFiles(m.path, mountBranch, files)
-		if err != nil {
-			return fmt.Errorf("mount %s: %w", m.path, err)
-		}
-		w.pins[m.path] = id
+// openWorkspace checks that the state file can be written, then opens the
+// session it holds, or creates one from the --mount flags. A flag for a path
+// the session already mounts is ignored with a note.
+func openWorkspace(statePath string, mounts []mountSpec, notes io.Writer) (*workspace, error) {
+	w := &workspace{statePath: statePath, flags: mounts, maxImport: defaultMaxImportBytes, engine: shell.New(), cwd: "/",
+		startOver: "run :reset to start over"}
+	if err := checkWritable(statePath); err != nil {
+		return nil, err
 	}
+	dir, err := filepath.Abs(filepath.Dir(statePath))
+	if err == nil {
+		w.stateDir, err = filepath.EvalSymlinks(dir)
+	}
+	if err != nil {
+		return nil, err
+	}
+	state, err := readState(statePath)
+	if err != nil {
+		return nil, err
+	}
+	if state == nil {
+		sources := make(map[string]string)
+		for _, m := range mounts {
+			sources[m.path] = m.dir
+		}
+		return w, w.create(sources)
+	}
+	saved, err := readRemote(w.remotePath())
+	if err != nil {
+		return nil, err
+	}
+	if saved == nil && len(state.Mounts) > 0 {
+		return nil, fmt.Errorf("%s is missing. It holds the repositories that %s mounts. Remove %s to start over", w.remotePath(), statePath, statePath)
+	}
+	if saved == nil {
+		saved = &remoteFile{Repositories: scm.NewMemory()}
+	}
+	w.remote, w.sources = &remote{Memory: saved.Repositories}, saved.Sources
+	if w.sources == nil {
+		w.sources = make(map[string]string)
+	}
+	budget := w.maxImport
+	for _, m := range mounts {
+		if _, ok := state.Mounts[m.path]; ok {
+			fmt.Fprintf(notes, "agentfs-shell: ignoring --mount %s: the session already mounts it, and :reset imports it again\n", m.path)
+			continue
+		}
+		if err := w.mount(w.remote, state, m.path, m.dir, &budget); err != nil {
+			return nil, err
+		}
+		w.sources[m.path] = m.dir
+	}
+	if _, err := vfs.Open(state, w.providers()); err != nil {
+		return nil, fmt.Errorf("%s: %w", statePath, err)
+	}
+	w.cwd = state.Cwd
+	if w.remote.changed {
+		return w, w.save(state)
+	}
+	return w, nil
+}
+
+// reset starts a fresh session from the session's mounts, with this run's
+// --mount flags taking precedence.
+func (w *workspace) reset() error {
+	sources := maps.Clone(w.sources)
+	if sources == nil {
+		sources = make(map[string]string)
+	}
+	for _, m := range w.flags {
+		sources[m.path] = m.dir
+	}
+	return w.create(sources)
+}
+
+// create imports sources into a fresh session and saves it. It changes
+// nothing unless the import and the new workspace succeed, and it never
+// replaces a file that is not a state or remote file.
+func (w *workspace) create(sources map[string]string) error {
+	if _, err := readState(w.statePath); err != nil {
+		return err
+	}
+	if _, err := readRemote(w.remotePath()); err != nil {
+		return err
+	}
+	fresh := &remote{Memory: scm.NewMemory(), changed: true}
+	state := freshState()
+	budget := w.maxImport
+	for _, p := range slices.Sorted(maps.Keys(sources)) {
+		if err := w.mount(fresh, state, p, sources[p], &budget); err != nil {
+			return err
+		}
+	}
+	if _, err := vfs.Open(state, map[string]scm.Provider{providerName: fresh}); err != nil {
+		return err
+	}
+	previousRemote, previousSources := w.remote, w.sources
+	w.remote, w.sources = fresh, sources
+	if err := w.save(state); err != nil {
+		w.remote, w.sources = previousRemote, previousSources
+		return err
+	}
+	w.cwd = state.Cwd
 	return nil
 }
 
-// readTree reads the regular files under dir, skipping .git, as repository
-// changes. Executable files get mode 0755. Symbolic links and other special
-// files are skipped. It fails once the files exceed limit bytes.
-func readTree(dir string, limit int64) ([]scm.Change, int64, error) {
+// mount imports dir into r as a new repository and mounts it at p in state.
+func (w *workspace) mount(r *remote, state *vfs.State, p, dir string, budget *int64) error {
+	files, size, err := readTree(dir, *budget, w.ownFile)
+	if err != nil {
+		return fmt.Errorf("mount %s: %w", p, err)
+	}
+	*budget -= size
+	id, err := r.SeedFiles(p, mountBranch, files)
+	if err != nil {
+		return fmt.Errorf("mount %s: %w", p, err)
+	}
+	r.changed = true
+	state.Mounts[p] = vfs.Mount{Provider: providerName, Repository: p, Commit: id, Branch: mountBranch}
+	return nil
+}
+
+// ownFile reports whether p, a path with symlinks resolved, is the state
+// file, the remote file, or one of their temporary files.
+func (w *workspace) ownFile(p string) bool {
+	if filepath.Dir(p) != w.stateDir {
+		return false
+	}
+	name, base := filepath.Base(p), filepath.Base(w.statePath)
+	return name == base || name == base+remoteSuffix || strings.HasPrefix(name, base+".") && strings.HasSuffix(name, ".tmp")
+}
+
+// readTree reads the files under dir, skipping .git and the paths that skip
+// reports. Regular files keep their executable bit and symbolic links are
+// imported as links. It fails once the files exceed limit bytes.
+func readTree(dir string, limit int64, skip func(string) bool) ([]scm.Change, int64, error) {
 	root, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return nil, 0, err
@@ -123,35 +271,52 @@ func readTree(dir string, limit int64) ([]scm.Change, int64, error) {
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if d.IsDir() || skip(p) {
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil {
-			return err
+		var file scm.Change
+		switch {
+		case d.Type()&fs.ModeSymlink != 0:
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			file = scm.Change{Data: []byte(target), Mode: fs.ModeSymlink | 0o777}
+		case d.Type().IsRegular():
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if total+info.Size() > limit {
+				return fmt.Errorf("%s holds more than %d MiB of files; mount a smaller directory", dir, limit>>20)
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			file = scm.Change{Data: data}
+			if info.Mode()&0o111 != 0 {
+				file.Mode = 0o755
+			}
+		default:
+			return nil
 		}
-		if total += info.Size(); total > limit {
+		if total += int64(len(file.Data)); total > limit {
 			return fmt.Errorf("%s holds more than %d MiB of files; mount a smaller directory", dir, limit>>20)
-		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
 		}
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			return err
 		}
-		file := scm.Change{Path: filepath.ToSlash(rel), Data: data}
-		if info.Mode()&0o111 != 0 {
-			file.Mode = 0o755
-		}
+		file.Path = filepath.ToSlash(rel)
 		files = append(files, file)
 		return nil
 	})
 	return files, total, err
 }
 
-// freshState is the service's default workspace plus the imported mounts.
+// freshState is the service's default workspace: / with writable /scratch
+// and /tmp directories.
 func freshState() *vfs.State {
 	state := vfs.NewState()
 	for _, p := range []string{"/scratch", "/tmp"} {
@@ -160,57 +325,99 @@ func freshState() *vfs.State {
 	return state
 }
 
-// load reads the state file, or starts a fresh workspace when there is none.
-// It adds --mount repositories that the state lacks and checks that every
-// mount's commit exists in this run's imports.
-func (w *workspace) load(ctx context.Context) (*vfs.State, error) {
-	state := freshState()
-	data, err := os.ReadFile(w.statePath)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-	case err != nil:
+// readState reads a state file. It returns nil without an error when the
+// file is missing or empty.
+func readState(name string) (*vfs.State, error) {
+	data, err := readIfPresent(name)
+	if data == nil || err != nil {
 		return nil, err
-	default:
-		state = new(vfs.State)
-		if err := json.Unmarshal(data, state); err != nil {
-			return nil, fmt.Errorf("state file %s: %w; run :reset to start over", w.statePath, err)
-		}
-		state.InitMaps()
 	}
-	for _, m := range w.mounts {
-		if _, ok := state.Mounts[m.path]; !ok {
-			state.Mounts[m.path] = vfs.Mount{Provider: providerName, Repository: m.path, Commit: w.pins[m.path], Branch: mountBranch}
-		}
+	state := new(vfs.State)
+	if err = json.Unmarshal(data, state); err == nil {
+		err = state.Validate()
 	}
-	for root, m := range state.Mounts {
-		if _, ok := w.pins[root]; !ok || m.Provider != providerName {
-			return nil, fmt.Errorf("the state file mounts %s, but no --mount %s=DIR was given; pass it, or run :reset (or delete %s) to start over", root, root, w.statePath)
-		}
-		if _, err := w.provider.Resolve(ctx, m.Repository, m.Commit); err != nil {
-			return nil, fmt.Errorf("%s is at commit %.12s, which this run's import does not contain: "+
-				"the directory changed, or the commit was pushed in an earlier run. Run :reset (or delete %s) to start over", root, m.Commit, w.statePath)
-		}
+	if err != nil {
+		return nil, fmt.Errorf("%s is not an AgentFS state file (%v). Choose another --state file or remove it", name, err)
 	}
-	w.cwd = state.Cwd
+	state.InitMaps()
 	return state, nil
 }
 
-// run executes one script. A nonzero status without an error is the
-// script's own result. An error means the state could not be loaded, run or
-// saved; it is never saved after an error, including cancellation.
-func (w *workspace) run(ctx context.Context, script string, stdout, stderr io.Writer) (int, error) {
-	state, err := w.load(ctx)
-	if err != nil {
-		return 1, err
+// readRemote reads a remote file. It returns nil without an error when the
+// file is missing or empty.
+func readRemote(name string) (*remoteFile, error) {
+	data, err := readIfPresent(name)
+	if data == nil || err != nil {
+		return nil, err
 	}
-	fsys, err := vfs.Open(state, map[string]scm.Provider{providerName: w.provider})
-	if err != nil {
-		return 1, err
+	var saved remoteFile
+	err = json.Unmarshal(data, &saved)
+	if err == nil && saved.Repositories == nil {
+		err = errors.New("no repositories")
 	}
-	// As in the service, commits made by this script share one timestamp.
-	status, err := w.engine.Run(scm.WithCommitTime(ctx, time.Now().UTC()), fsys, script, stdout, stderr)
+	if err != nil {
+		return nil, fmt.Errorf("%s is not an AgentFS remote file (%v). Choose another --state file or remove it", name, err)
+	}
+	return &saved, nil
+}
+
+// readIfPresent returns nil data for a missing or blank file.
+func readIfPresent(name string) ([]byte, error) {
+	data, err := os.ReadFile(name)
+	if errors.Is(err, fs.ErrNotExist) || len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil
+	}
+	return data, err
+}
+
+// checkWritable fails unless the state file's directory accepts new files
+// and neither the state nor the remote file is read-only.
+func checkWritable(statePath string) error {
+	dir := filepath.Dir(statePath)
+	tmp, err := os.CreateTemp(dir, filepath.Base(statePath)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("cannot write the state file %s: %w", statePath, cause(err))
+	}
+	tmp.Close()
+	os.Remove(tmp.Name())
+	for _, name := range []string{statePath, statePath + remoteSuffix} {
+		if info, err := os.Stat(name); err == nil && info.Mode().Perm()&0o200 == 0 {
+			return fmt.Errorf("%s is read-only", name)
+		}
+	}
+	return nil
+}
+
+// cause strips the path from a path error, such as a temporary file's name.
+func cause(err error) error {
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+		return pathErr.Err
+	}
+	return err
+}
+
+// run executes one script after a script that ended with status. A nonzero
+// status without an error is the script's own result, and exited reports
+// that it ran exit. An error means the state could not be loaded, run or
+// saved. The state is never saved after an error, including cancellation.
+func (w *workspace) run(ctx context.Context, script string, status int, stdout, stderr io.Writer) (_ int, exited bool, _ error) {
+	state, err := readState(w.statePath)
+	if err == nil && state == nil {
+		err = fmt.Errorf("the state file %s is missing; %s", w.statePath, w.startOver)
+	}
+	var fsys *vfs.FS
+	if err == nil {
+		fsys, err = vfs.Open(state, w.providers())
+	}
+	if err != nil {
+		w.cwd = "?"
+		return 1, false, err
+	}
+	w.cwd = state.Cwd
+	// As in the service, commits made by one script share a timestamp.
+	status, exited, err = w.engine.RunNext(scm.WithCommitTime(ctx, time.Now().UTC()), fsys, script, status, stdout, stderr)
 	if ctx.Err() != nil {
-		return 130, ctx.Err()
+		return 130, false, ctx.Err()
 	}
 	switch {
 	case errors.Is(err, shell.ErrExecutionLimit):
@@ -220,53 +427,72 @@ func (w *workspace) run(ctx context.Context, script string, stdout, stderr io.Wr
 		status = 1
 		fmt.Fprintln(stderr, "exec: pipeline, substitution, or redirected output exceeded its buffer limit. Narrow the command or page its direct output.")
 	case err != nil:
-		return 1, err
+		return 1, false, err
 	}
+	if err := w.save(state); errors.Is(err, errStateTooLarge) {
+		fmt.Fprintf(stderr, "exec: %v. The previous workspace snapshot is still current.\n", err)
+		return 1, exited, nil
+	} else if err != nil {
+		return 1, false, err
+	}
+	w.cwd = state.Cwd
+	return status, exited, nil
+}
+
+var errStateTooLarge = fmt.Errorf("workspace snapshot exceeds state byte limit (%d bytes)", agentfs.DefaultMaxStateBytes)
+
+// save prunes and validates state, as the service does, and writes the
+// remote file if it changed, then the state file.
+func (w *workspace) save(state *vfs.State) error {
 	state.Prune()
 	if err := state.Validate(); err != nil {
-		return 1, err
+		return err
 	}
 	data, err := state.MarshalJSON()
 	if err != nil {
-		return 1, err
-	}
-	if len(data) > agentfs.DefaultMaxStateBytes {
-		fmt.Fprintf(stderr, "exec: workspace snapshot exceeds state byte limit (%d bytes). The previous workspace snapshot is still current.\n", agentfs.DefaultMaxStateBytes)
-		return 1, nil
-	}
-	if err := writeFileAtomic(w.statePath, data); err != nil {
-		return 1, err
-	}
-	w.cwd = state.Cwd
-	return status, nil
-}
-
-// reset deletes the state file and imports the mounts again, as a new run of
-// the program would.
-func (w *workspace) reset() error {
-	if err := os.Remove(w.statePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	w.cwd = "/"
-	return w.importMounts()
+	if len(data) > agentfs.DefaultMaxStateBytes {
+		return errStateTooLarge
+	}
+	if w.remote.changed {
+		saved, err := json.Marshal(remoteFile{Sources: w.sources, Repositories: w.remote.Memory})
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(w.remotePath(), saved); err != nil {
+			return err
+		}
+		w.remote.changed = false
+	}
+	return writeFileAtomic(w.statePath, data)
 }
 
 // writeFileAtomic replaces name with data through a temporary file and a
-// rename, so an interrupted write never leaves a partial state file.
+// rename, so an interrupted write never leaves a partial file. A replaced
+// file keeps its permissions; a new one is private to the user.
 func writeFileAtomic(name string, data []byte) error {
+	mode := fs.FileMode(0o600)
+	if info, err := os.Stat(name); err == nil {
+		mode = info.Mode().Perm()
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(name), filepath.Base(name)+".*.tmp")
 	if err != nil {
-		return err
+		return fmt.Errorf("cannot save %s: %w", name, cause(err))
 	}
 	_, err = tmp.Write(data)
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
 	if err == nil {
+		err = os.Chmod(tmp.Name(), mode)
+	}
+	if err == nil {
 		err = os.Rename(tmp.Name(), name)
 	}
 	if err != nil {
 		_ = os.Remove(tmp.Name())
+		return fmt.Errorf("cannot save %s: %w", name, cause(err))
 	}
-	return err
+	return nil
 }

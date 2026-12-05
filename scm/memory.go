@@ -44,6 +44,7 @@ type memoryRepo struct {
 
 type snapshot struct {
 	commit Commit
+	stamp  time.Time // the timestamp given to identify
 	files  map[string]memoryFile
 }
 
@@ -106,6 +107,7 @@ func (m *Memory) SeedFiles(repo, branch string, files []Change) (string, error) 
 }
 
 func (s *snapshot) identify(parent, message string, timestamp time.Time) {
+	s.stamp = timestamp
 	h := sha256.New()
 	// String-keyed maps have deterministic order in JSON.
 	enc := json.NewEncoder(h)

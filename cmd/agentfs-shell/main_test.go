@@ -5,10 +5,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/Suhaibinator/AgentFS/shell"
 )
 
 type result struct {
@@ -32,6 +32,13 @@ func want(t *testing.T, got result, stdout string, code int) {
 	t.Helper()
 	if got.stdout != stdout || got.code != code {
 		t.Fatalf("got stdout %q, exit %d (stderr %q); want %q, exit %d", got.stdout, got.code, got.stderr, stdout, code)
+	}
+}
+
+func wantError(t *testing.T, got result, code int, stderr string) {
+	t.Helper()
+	if got.code != code || !strings.Contains(got.stderr, stderr) {
+		t.Fatalf("got exit %d, stderr %q (stdout %q); want exit %d, stderr containing %q", got.code, got.stderr, got.stdout, code, stderr)
 	}
 }
 
@@ -63,19 +70,26 @@ func TestPipedScript(t *testing.T) {
 		"EOF\n" +
 		"echo 'multi\n" +
 		"line' && echo \\\n" +
-		"  continued\n"
-	want(t, shellRun(t, input, "--state", state), "1\nn=3\nliteral $HOME\nmulti\nline\ncontinued\n", 0)
+		"  continued\n" +
+		"false\n" +
+		"echo $?\n" +
+		"echo $?\n"
+	want(t, shellRun(t, input, "--state", state), "1\nn=3\nliteral $HOME\nmulti\nline\ncontinued\n1\n0\n", 0)
 }
 
 func TestStatePersistsAcrossRuns(t *testing.T) {
 	state := statePath(t)
 	want(t, shellRun(t, "", "--state", state, "-c", `cd /tmp && echo kept > f && export GREETING=hi && greet() { echo "$GREETING $1"; }`), "", 0)
 	want(t, shellRun(t, "pwd\ncat f\ngreet you\n", "--state", state), "/tmp\nkept\nhi you\n", 0)
-	if _, err := os.Stat(state); err != nil {
+	if matches, _ := filepath.Glob(state + "*.tmp"); len(matches) != 0 {
+		t.Fatalf("temporary files left behind: %v", matches)
+	}
+	if err := os.Chmod(state, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if matches, _ := filepath.Glob(state + ".*"); len(matches) != 0 {
-		t.Fatalf("temporary state files left behind: %v", matches)
+	want(t, shellRun(t, "", "--state", state, "-c", "echo again > f"), "", 0)
+	if info, err := os.Stat(state); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("state file mode changed: %v, %v", info.Mode(), err)
 	}
 }
 
@@ -86,8 +100,76 @@ func TestReset(t *testing.T) {
 	if !strings.Contains(got.stderr, "fresh workspace") {
 		t.Fatalf("stderr %q does not confirm the reset", got.stderr)
 	}
-	want(t, shellRun(t, ":help\n", "--state", state), strings.ReplaceAll(helpText, "%s", state), 0)
+	want(t, shellRun(t, ":help\n", "--state", state), strings.ReplaceAll(helpText, "%[1]s", state), 0)
 	want(t, shellRun(t, ":quit\necho unreachable\n", "--state", state), "", 0)
+}
+
+func TestStateFileChecks(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(other, []byte("my notes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantError(t, shellRun(t, "", "--state", other, "-c", "true"), 1, other+" is not an AgentFS state file")
+	if data, _ := os.ReadFile(other); string(data) != "my notes\n" {
+		t.Fatalf("notes changed: %q", data)
+	}
+
+	// :reset refuses to replace a file that stopped being a state file.
+	state := filepath.Join(dir, "state.json")
+	want(t, shellRun(t, "", "--state", state, "-c", "true"), "", 0)
+	ws, err := openWorkspace(state, nil, os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, []byte("not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.reset(); err == nil || !strings.Contains(err.Error(), state+" is not an AgentFS state file") {
+		t.Fatalf("reset over a foreign file: %v", err)
+	}
+	if _, _, err := ws.run(context.Background(), "true", 0, os.Stdout, os.Stderr); err == nil || ws.cwd != "?" {
+		t.Fatalf("run over a foreign file: %v, prompt directory %q", err, ws.cwd)
+	}
+	if data, _ := os.ReadFile(state); string(data) != "not json" {
+		t.Fatalf("foreign file replaced: %q", data)
+	}
+
+	// An empty file is a new session.
+	empty := filepath.Join(dir, "empty.json")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want(t, shellRun(t, "", "--state", empty, "-c", "pwd"), "/\n", 0)
+
+	readOnly := filepath.Join(dir, "ro.json")
+	want(t, shellRun(t, "", "--state", readOnly, "-c", "true"), "", 0)
+	if err := os.Chmod(readOnly, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	wantError(t, shellRun(t, "", "--state", readOnly, "-c", "true"), 1, readOnly+" is read-only")
+
+	missing := filepath.Join(dir, "missing", "state.json")
+	got := shellRun(t, "", "--state", missing, "-c", "true")
+	wantError(t, got, 1, "cannot write the state file "+missing+": ")
+	if strings.Contains(got.stderr, ".tmp") {
+		t.Fatalf("error names a temporary file: %q", got.stderr)
+	}
+
+	// The -c mode cannot use :reset, so its advice differs.
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	want(t, shellRun(t, "", "--state", state, "-c", "true"), "", 0)
+	ws, err = openWorkspace(state, nil, os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(state)
+	if _, _, err := ws.run(context.Background(), "true", 0, os.Stdout, os.Stderr); err == nil || !strings.Contains(err.Error(), ":reset") {
+		t.Fatalf("missing state in a session: %v", err)
+	}
+	want(t, shellRun(t, "", "--state", state, "-c", "true"), "", 0)
 }
 
 func TestExitCodes(t *testing.T) {
@@ -106,7 +188,11 @@ func TestExitCodes(t *testing.T) {
 		{"last command fails", "true\nfalse\n", nil, "", 1},
 		{"exit stops input", "echo a\nexit 4\necho b\n", nil, "a\n", 4},
 		{"bare exit keeps status", "false\nexit\n", nil, "", 1},
-		{"exit inside a script", "echo a; exit 5\necho b\n", nil, "a\nb\n", 0},
+		{"exit in a list", "echo a; exit 5\necho b\n", nil, "a\n", 5},
+		{"exit in a compound command", "if true; then\nexit 6\nfi\necho b\n", nil, "", 6},
+		{"exit after a failure", "cd /missing || exit 7\necho b\n", nil, "", 7},
+		{"exit in a pipeline stage", "echo | exit 8\necho b\n", nil, "b\n", 0},
+		{"set -e ends only its line", "set -e; false; echo no\necho b\n", nil, "b\n", 0},
 		{"unterminated input", "echo 'open\n", nil, "", 2},
 		{"bad flag", "", []string{"--nope"}, "", 2},
 		{"extra argument", "", []string{"script.sh"}, "", 2},
@@ -160,7 +246,7 @@ func TestIncomplete(t *testing.T) {
 func TestInteractivePrompt(t *testing.T) {
 	state := statePath(t)
 	var stdout, stderr bytes.Buffer
-	input := "cd /tmp\nfalse\nfor i in 1 2\ndo echo $i\ndone\n"
+	input := "cd /tmp\nfalse\nfor i in 1 2\ndo echo $i\ndone\nfor i in 1\n"
 	code := realMain(context.Background(), []string{"--state", state}, strings.NewReader(input), &stdout, &stderr, true)
 	if code != 0 || stdout.String() != "1\n2\n" {
 		t.Fatalf("got exit %d, stdout %q", code, stdout.String())
@@ -168,30 +254,32 @@ func TestInteractivePrompt(t *testing.T) {
 	if !strings.HasPrefix(stderr.String(), "AgentFS shell: no repositories mounted; state in "+state+". Type :help for help.\n") {
 		t.Fatalf("missing banner: %q", stderr.String())
 	}
-	prompts := "agentfs:/$ agentfs:/tmp$ agentfs:/tmp [1]$ > > agentfs:/tmp$ \n"
+	// End of input at the continuation prompt drops the unfinished loop
+	// and returns to the prompt.
+	prompts := "agentfs:/$ agentfs:/tmp$ agentfs:/tmp [1]$ > > agentfs:/tmp$ > \nagentfs:/tmp$ \n"
 	if !strings.HasSuffix(stderr.String(), prompts) {
 		t.Fatalf("stderr %q does not end with prompts %q", stderr.String(), prompts)
 	}
 }
 
-func TestInterruptDiscardsChanges(t *testing.T) {
-	ws, err := newWorkspace(statePath(t), nil)
+func TestInterruptDiscardsChangesAndTypeahead(t *testing.T) {
+	ws, err := openWorkspace(statePath(t), nil, os.Stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	interrupts := make(chan os.Signal, 1)
-	interrupts <- os.Interrupt
+	// A command that is interrupted while it runs, as by Ctrl-C.
+	ws.engine.Commands["interrupt-me"] = func(ctx context.Context, _ *shell.Call) error {
+		interrupts <- os.Interrupt
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	var stdout, stderr bytes.Buffer
 	s := &session{ws: ws, stdout: &stdout, stderr: &stderr, interactive: true, interrupts: interrupts}
-	start := time.Now()
-	s.execute(context.Background(), "echo x > /tmp/f; while true; do :; done")
-	if s.status != 130 || !strings.Contains(stderr.String(), "interrupted") {
-		t.Fatalf("status %d, stderr %q", s.status, stderr.String())
+	code := s.loop(context.Background(), strings.NewReader("echo x > /tmp/f; interrupt-me\necho typed-ahead\n"))
+	if code != 130 || stdout.String() != "" || !strings.Contains(stderr.String(), "interrupted") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
 	}
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Fatalf("interrupt took %v", elapsed)
-	}
-	stdout.Reset()
 	s.execute(context.Background(), "ls /tmp")
 	if s.status != 0 || stdout.String() != "" {
 		t.Fatalf("interrupted command changed the workspace: status %d, ls %q", s.status, stdout.String())
@@ -216,6 +304,8 @@ func writeTree(t *testing.T, dir string, files map[string]string) {
 	}
 }
 
+const subjects = "git log --oneline | sed 's/^[0-9a-f]* //'"
+
 func TestMountGitWorkflow(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{
@@ -226,70 +316,69 @@ func TestMountGitWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := statePath(t)
-	mount := []string{"--state", state, "--mount", "/repo=" + dir}
-	run := func(stdin string) result { return shellRun(t, stdin, mount...) }
+	run := func(stdin string) result { return shellRun(t, stdin, "--state", state) }
 
-	want(t, run("cd /repo\nls -a\nls -l run.sh\ngit status --short | wc -l\n"),
-		".\n..\nREADME.md\nrun.sh\nsrc\n-rwxr-xr-x run.sh\n0\n", 0)
+	want(t, shellRun(t, "cd /repo\nls -a\nls -l run.sh link\ngit status --short | wc -l\n", "--state", state, "--mount", "/repo="+dir),
+		".\n..\nREADME.md\nlink\nrun.sh\nsrc\nlrwxrwxrwx link -> README.md\n-rwxr-xr-x run.sh\n0\n", 0)
 	got := run("cd /repo && echo world >> README.md && git status --short && git diff\n")
 	want(t, got, " M README.md\n"+
 		"diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n hello\n+world\n", 0)
-	got = run("cd /repo && git add README.md && git commit -m 'Add world' >/dev/null && git status --short && git log --oneline | sed 's/^[0-9a-f]* //'\n")
+	got = run("cd /repo && git add README.md && git commit -m 'Add world' >/dev/null && git status --short && " + subjects + "\n")
 	want(t, got, "Add world\nInitial commit\n", 0)
 
-	// A new run imports the same files again, reproducing the commit
-	// that the state file pins, so the local commit is still there.
-	want(t, run("cd /repo && git log --oneline | sed 's/^[0-9a-f]* //' && cat README.md\n"), "Add world\nInitial commit\nhello\nworld\n", 0)
-
-	got = run("cd /repo && git push && git log --oneline -n 1 | sed 's/^[0-9a-f]* //' && git status | head -n 2\n")
-	if got.code != 0 || !strings.Contains(got.stdout, "Pushed ") || !strings.HasSuffix(got.stdout, "Add world\nOn branch main\nYour branch is up to date with 'origin/main'.\n") {
+	got = run("cd /repo && git push && git status | head -n 2\n")
+	if got.code != 0 || !strings.Contains(got.stdout, "Pushed ") || !strings.HasSuffix(got.stdout, "On branch main\nYour branch is up to date with 'origin/main'.\n") {
 		t.Fatalf("push: %+v", got)
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "README.md")); err != nil || string(data) != "hello\n" {
+
+	// The session no longer needs the host directory: the push persists
+	// in the remote file, and edits there do not reach the session.
+	writeTree(t, dir, map[string]string{"README.md": "changed on the host\n"})
+	want(t, run("cd /repo && "+subjects+" && git status --short && cat README.md\n"), "Add world\nInitial commit\nhello\nworld\n", 0)
+	got = shellRun(t, "cat /repo/README.md\n", "--state", state, "--mount", "/repo="+dir)
+	want(t, got, "hello\nworld\n", 0)
+	if !strings.Contains(got.stderr, "ignoring --mount /repo") {
+		t.Fatalf("no note about the ignored mount: %q", got.stderr)
+	}
+
+	// :reset imports the recorded directory again.
+	want(t, run(":reset\ncd /repo && "+subjects+" && cat README.md\n"), "Initial commit\nchanged on the host\n", 0)
+
+	if data, err := os.ReadFile(filepath.Join(dir, "README.md")); err != nil || string(data) != "changed on the host\n" {
 		t.Fatalf("host file changed: %q, %v", data, err)
 	}
-
-	// The pushed commit lived only in the previous run's memory.
-	got = run("cd /repo\n")
-	if got.code != 1 || !strings.Contains(got.stderr, "which this run's import does not contain") || !strings.Contains(got.stderr, ":reset") {
-		t.Fatalf("stale mount: %+v", got)
-	}
-	want(t, run(":reset\ncd /repo && git log --oneline | sed 's/^[0-9a-f]* //' && cat README.md\n"), "Initial commit\nhello\n", 0)
-
-	// Without the mount the state cannot be opened.
-	got = shellRun(t, "pwd\n", "--state", state)
-	if got.code != 1 || !strings.Contains(got.stderr, "no --mount /repo=DIR was given") {
-		t.Fatalf("missing mount: %+v", got)
-	}
 }
 
-func TestMountChangedDirectory(t *testing.T) {
+func TestStateFileInsideMount(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{"a": "1\n"})
-	state := statePath(t)
-	want(t, shellRun(t, "", "--state", state, "--mount", "/r="+dir, "-c", "cat /r/a"), "1\n", 0)
-	writeTree(t, dir, map[string]string{"a": "2\n"})
-	got := shellRun(t, "", "--state", state, "--mount", "/r="+dir, "-c", "cat /r/a")
-	if got.code != 1 || !strings.Contains(got.stderr, "Run :reset") {
-		t.Fatalf("changed directory: %+v", got)
+	state := filepath.Join(dir, "agentfs-state.json")
+	if err := os.WriteFile(state+".123.tmp", []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	for range 2 {
+		want(t, shellRun(t, "", "--state", state, "--mount", "/repo="+dir, "-c", "cd /repo && ls && git status --short"), "a\n", 0)
+	}
+	want(t, shellRun(t, ":reset\nls /repo\n", "--state", state), "a\n", 0)
 }
 
-func TestMountAddedToExistingState(t *testing.T) {
+func TestMountAddedToExistingSession(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{"a": "1\n"})
 	state := statePath(t)
 	want(t, shellRun(t, "", "--state", state, "-c", "cd /tmp"), "", 0)
 	want(t, shellRun(t, "", "--state", state, "--mount", "/r="+dir, "-c", "pwd; cat /r/a"), "/tmp\n1\n", 0)
+	want(t, shellRun(t, "", "--state", state, "-c", "cat /r/a"), "1\n", 0)
 }
 
 func TestMountErrors(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{"big": strings.Repeat("x", 100), "small": "y"})
-	if _, _, err := readTree(dir, 50); err == nil || !strings.Contains(err.Error(), "mount a smaller directory") {
+	never := func(string) bool { return false }
+	if _, _, err := readTree(dir, 50, never); err == nil || !strings.Contains(err.Error(), "mount a smaller directory") {
 		t.Fatalf("readTree over the limit: %v", err)
 	}
-	files, size, err := readTree(dir, 101)
+	files, size, err := readTree(dir, 101, never)
 	if err != nil || len(files) != 2 || size != 101 {
 		t.Fatalf("readTree: %d files, %d bytes, %v", len(files), size, err)
 	}
@@ -306,8 +395,43 @@ func TestMountErrors(t *testing.T) {
 			t.Errorf("--mount %s: %+v, want stderr containing %q", c.flag, got, c.stderr)
 		}
 	}
-	got := shellRun(t, "", "--state", statePath(t), "--mount", "/a="+dir, "--mount", "/a="+dir, "-c", "true")
-	if got.code != 2 || !regexp.MustCompile(`/a is mounted twice`).MatchString(got.stderr) {
-		t.Errorf("duplicate mount: %+v", got)
+	wantError(t, shellRun(t, "", "--state", statePath(t), "--mount", "/a="+dir, "--mount", "/a="+dir, "-c", "true"), 2, "/a is mounted twice")
+
+	// Overlapping mounts fail before anything runs or is saved.
+	state := statePath(t)
+	wantError(t, shellRun(t, "", "--state", state, "--mount", "/a="+dir, "--mount", "/a/b="+dir, "-c", "echo ran"), 1, "overlaps")
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Fatalf("state file created: %v", err)
 	}
+}
+
+func TestIsTerminal(t *testing.T) {
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	if isTerminal(null) {
+		t.Fatal("isTerminal(/dev/null) = true")
+	}
+}
+
+func TestFailedResetKeepsSession(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "src")
+	writeTree(t, dir, map[string]string{"a": "1\n"})
+	state := statePath(t)
+	want(t, shellRun(t, "", "--state", state, "--mount", "/repo="+dir, "-c", "echo 2 > /repo/a"), "", 0)
+	before, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	got := shellRun(t, ":reset\n", "--state", state)
+	wantError(t, got, 1, "mount /repo: ")
+	if after, _ := os.ReadFile(state); !bytes.Equal(after, before) {
+		t.Fatal("a failed reset changed the state file")
+	}
+	want(t, shellRun(t, ":reset\ncat /repo/a\n", "--state", state), "2\n", 0)
 }

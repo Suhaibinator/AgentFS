@@ -75,8 +75,11 @@ func Exit(code int) error {
 
 // exitRequest stops the current shell: the script, or the pipeline element
 // that runs as a subshell. It comes from exit, errexit, or a fatal error in a
-// special builtin or expansion.
-type exitRequest struct{ status int }
+// special builtin or expansion. builtin marks a request from exit itself.
+type exitRequest struct {
+	status  int
+	builtin bool
+}
 
 func (e exitRequest) Error() string { return fmt.Sprintf("shell exit %d", e.status) }
 
@@ -108,8 +111,18 @@ type streams struct {
 // Run parses the complete input before executing any commands. It returns a
 // shell status, together with an error when execution cannot safely continue.
 func (e *Engine) Run(ctx context.Context, fsys *vfs.FS, script string, stdout, stderr io.Writer) (int, error) {
+	status, _, err := e.RunNext(ctx, fsys, script, 0, stdout, stderr)
+	return status, err
+}
+
+// RunNext is Run for a session that runs scripts one after another, as an
+// interactive shell runs each line. $? starts at status, the previous
+// script's result. exited reports whether the script ran the exit builtin,
+// which ends such a session. Shell options such as set -e last only until
+// the script ends.
+func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, status int, stdout, stderr io.Writer) (_ int, exited bool, _ error) {
 	if err := ctx.Err(); err != nil {
-		return 1, err
+		return 1, false, err
 	}
 	duration := e.MaxDuration
 	if duration <= 0 {
@@ -121,11 +134,11 @@ func (e *Engine) Run(ctx context.Context, fsys *vfs.FS, script string, stdout, s
 	out, diagnostics := &checkedWriter{writer: stdout}, &checkedWriter{writer: stderr}
 	pipelines, err := parse(script)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
-		return 1, ctxErr
+		return 1, false, ctxErr
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(diagnostics, err)
-		return 2, diagnostics.err
+		return 2, false, diagnostics.err
 	}
 	limit := e.MaxIntermediateBytes
 	if limit <= 0 {
@@ -136,17 +149,17 @@ func (e *Engine) Run(ctx context.Context, fsys *vfs.FS, script string, stdout, s
 		steps = defaultMaxSteps
 	}
 	r := &runner{engine: e, fsys: fsys, limit: limit, budget: &stepBudget{limit: steps}, parsed: make(map[string]*functionDefinition)}
-	status, err := r.list(runCtx, pipelines, streams{stdout: out, stderr: diagnostics}, 0, false)
+	status, err = r.list(runCtx, pipelines, streams{stdout: out, stderr: diagnostics}, status, false)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
-		return 1, ctxErr
+		return 1, false, ctxErr
 	}
 	if isLimitError(err) {
-		return 1, err
+		return 1, false, err
 	}
 	if exit, ok := errors.AsType[exitRequest](err); ok {
-		return exit.status, errors.Join(out.err, diagnostics.err)
+		return exit.status, exit.builtin, errors.Join(out.err, diagnostics.err)
 	}
-	return status, err
+	return status, false, err
 }
 
 // list runs and-or lists in sequence. Errexit applies to the last pipeline of
@@ -202,7 +215,7 @@ func (r *runner) pipeline(ctx context.Context, p pipeline, io streams, status in
 		status = failed
 	}
 	if status != 0 && r.errexit && !ignoreErrexit && (isolated || !call.compoundStatus) {
-		return status, exitRequest{status}
+		return status, exitRequest{status: status}
 	}
 	return status, nil
 }

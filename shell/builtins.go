@@ -40,16 +40,16 @@ func exitBuiltin(_ context.Context, c *Call) error {
 			if err := writeText(c.Stderr, fmt.Sprintf("exit: numeric argument required: %q\n", c.Args[0])); err != nil {
 				return err
 			}
-			return exitRequest{2}
+			return exitRequest{status: 2, builtin: true}
 		}
 		status = int(uint8(n))
 	default:
 		if err := writeText(c.Stderr, "exit: too many arguments\n"); err != nil {
 			return err
 		}
-		return exitRequest{1}
+		return exitRequest{status: 1, builtin: true}
 	}
-	return exitRequest{status}
+	return exitRequest{status: status, builtin: true}
 }
 
 var shellOptions = map[string]byte{"errexit": 'e', "nounset": 'u', "pipefail": 'p'}
@@ -103,7 +103,7 @@ func setBuiltin(_ context.Context, c *Call) error {
 		if err := writeText(c.Stderr, message); err != nil {
 			return err
 		}
-		return exitRequest{2}
+		return exitRequest{status: 2}
 	}
 	for option, enable := range changes {
 		switch option {

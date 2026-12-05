@@ -131,10 +131,10 @@ func expansionFailure(call *Call, err error) (int, error) {
 	_, failed := errors.AsType[parameterFailure](err)
 	code, err := report(call.Stderr, "", err)
 	if err == nil && fatal {
-		return 127, exitRequest{127}
+		return 127, exitRequest{status: 127}
 	}
 	if err == nil && failed {
-		return 1, exitRequest{1}
+		return 1, exitRequest{status: 1}
 	}
 	return code, err
 }

@@ -14,10 +14,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
-	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -26,30 +26,27 @@ import (
 const helpText = `AgentFS shell: commands run in a virtual workspace and never touch host files.
 
   :help    show this help
-  :reset   delete the state file and start a fresh workspace,
-           importing the --mount directories again
+  :reset   start a fresh workspace, importing the mounted directories again
   :quit    exit (or Ctrl-D, or exit [N])
 
 Type help for the supported commands and help syntax for the shell syntax.
+Each line runs as one script. The directory, variables, functions and $?
+carry over to the next line; set -e and other shell options do not.
 Ctrl-C stops a running command and discards its changes.
 
-The workspace is saved to the state file (%s) after every command, so the
-next run continues where you left off. Each --mount PATH=DIR imports DIR's
-files read-only as one commit on branch main of an in-memory repository.
-git add and git commit are saved in the state file. git push publishes to
-the in-memory repository, which is lost when the program exits: after a push,
-the next run asks you to run :reset.
+The session is saved in the state file (%[1]s) after every command, and its
+repositories in %[1]s` + remoteSuffix + `. The next run continues where you
+left off, with or without --mount flags. --mount PATH=DIR imports DIR's files
+as one commit on branch main of a repository mounted at PATH, when a session
+is created or reset. git commit and git push persist between runs.
 
 There is no history or arrow-key editing. For both, run: rlwrap agentfs-shell
+A macOS terminal accepts at most 1024 bytes in a typed or pasted line; use
+rlwrap, pipe commands to agentfs-shell, or put them in a script file instead.
 `
 
 func main() {
 	os.Exit(realMain(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr, isTerminal(os.Stdin)))
-}
-
-func isTerminal(f *os.File) bool {
-	info, err := f.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
 // realMain runs the program and returns its exit status.
@@ -59,7 +56,7 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	statePath := flags.String("state", "agentfs-state.json", "workspace state `file`")
 	script := flags.String("c", "", "run `script` and exit with its status")
 	var mounts mountFlags
-	flags.Var(&mounts, "mount", "import host directory DIR read-only as a Git repository at `PATH=DIR` (repeatable)")
+	flags.Var(&mounts, "mount", "import host directory DIR as a Git repository at PATH, when creating a session (`PATH=DIR`, repeatable)")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -67,13 +64,14 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		fmt.Fprintf(stderr, "agentfs-shell: unexpected argument %q\n", flags.Arg(0))
 		return 2
 	}
-	ws, err := newWorkspace(*statePath, mounts)
+	ws, err := openWorkspace(*statePath, mounts, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "agentfs-shell: %v\n", err)
 		return 1
 	}
 	s := &session{ws: ws, stdout: stdout, stderr: stderr}
 	if isSet(flags, "c") {
+		ws.startOver = "remove " + ws.statePath + " to start over"
 		s.execute(ctx, *script)
 		return s.status
 	}
@@ -83,9 +81,6 @@ func realMain(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		defer signal.Stop(interrupts)
 		s.interactive, s.interrupts = true, interrupts
 		fmt.Fprintln(stderr, banner(ws))
-		if _, err := ws.load(ctx); err != nil {
-			fmt.Fprintf(stderr, "agentfs-shell: %v\n", err)
-		}
 	}
 	return s.loop(ctx, stdin)
 }
@@ -98,8 +93,8 @@ func isSet(flags *flag.FlagSet, name string) bool {
 
 func banner(ws *workspace) string {
 	var mounted []string
-	for _, m := range ws.mounts {
-		mounted = append(mounted, fmt.Sprintf("%s (from %s)", m.path, m.dir))
+	for _, p := range slices.Sorted(maps.Keys(ws.sources)) {
+		mounted = append(mounted, fmt.Sprintf("%s (from %s)", p, ws.sources[p]))
 	}
 	what := "no repositories mounted"
 	if len(mounted) > 0 {
@@ -115,37 +110,31 @@ type session struct {
 	interactive    bool
 	interrupts     <-chan os.Signal // nil when not interactive
 	status         int              // status of the last command
+	exited         bool             // the last command ran exit
+	interrupted    bool             // the last command was interrupted
 }
 
-var exitCommand = regexp.MustCompile(`^\s*exit(?:\s+(\d+))?\s*;?\s*$`)
+type readResult struct {
+	line string
+	err  error
+}
 
 // loop reads commands until end of input, :quit or exit, and returns the
 // last command's status. A line that leaves a shell construct incomplete is
 // joined with the following lines.
 func (s *session) loop(ctx context.Context, in io.Reader) int {
-	done := make(chan struct{})
-	defer close(done)
-	lines := make(chan string)
+	// Lines are read on demand, so a line typed while a command runs stays
+	// in the terminal, which discards it on Ctrl-C.
+	reader := bufio.NewReader(in)
+	requests, results := make(chan struct{}), make(chan readResult)
+	defer close(requests)
 	go func() {
-		defer close(lines)
-		r := bufio.NewReader(in)
-		for {
-			line, err := r.ReadString('\n')
-			if line != "" {
-				if !strings.HasSuffix(line, "\n") {
-					line += "\n"
-				}
-				select {
-				case lines <- line:
-				case <-done:
-					return
-				}
-			}
-			if err != nil {
-				return
-			}
+		for range requests {
+			line, err := reader.ReadString('\n')
+			results <- readResult{line, err}
 		}
 	}()
+	reading := false
 	var pending strings.Builder
 	for {
 		if s.interactive {
@@ -155,16 +144,27 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 				fmt.Fprint(s.stderr, s.prompt())
 			}
 		}
-		var line string
-		var ok bool
+		if !reading {
+			requests <- struct{}{}
+			reading = true
+		}
+		var read readResult
 		select {
 		case <-s.interrupts:
 			fmt.Fprintln(s.stderr)
 			pending.Reset()
 			continue
-		case line, ok = <-lines:
+		case read = <-results:
+			reading = false
 		}
-		if !ok {
+		if read.line == "" {
+			// End of input. Ctrl-D at a continuation prompt drops the
+			// unfinished command; elsewhere it ends the session.
+			if s.interactive && pending.Len() > 0 {
+				fmt.Fprintln(s.stderr)
+				pending.Reset()
+				continue
+			}
 			if pending.Len() > 0 {
 				// Let the shell report the unterminated construct.
 				s.execute(ctx, pending.String())
@@ -173,6 +173,10 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 				fmt.Fprintln(s.stderr)
 			}
 			return s.status
+		}
+		line := read.line
+		if !strings.HasSuffix(line, "\n") {
+			line += "\n"
 		}
 		if pending.Len() == 0 {
 			switch strings.TrimSpace(line) {
@@ -193,13 +197,6 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 				}
 				continue
 			}
-			if m := exitCommand.FindStringSubmatch(line); m != nil {
-				if m[1] == "" {
-					return s.status
-				}
-				code, _ := strconv.Atoi(m[1])
-				return code & 0xff
-			}
 		}
 		pending.WriteString(line)
 		if incomplete(pending.String()) {
@@ -208,6 +205,13 @@ func (s *session) loop(ctx context.Context, in io.Reader) int {
 		script := pending.String()
 		pending.Reset()
 		s.execute(ctx, script)
+		if s.exited {
+			return s.status
+		}
+		if s.interrupted {
+			// Drop input that was already read past the interrupted line.
+			_, _ = reader.Discard(reader.Buffered())
+		}
 	}
 }
 
@@ -231,14 +235,15 @@ func (s *session) execute(ctx context.Context, script string) {
 		case <-finished:
 		}
 	}()
-	status, err := s.ws.run(runCtx, script, s.stdout, s.stderr)
+	status, exited, err := s.ws.run(runCtx, script, s.status, s.stdout, s.stderr)
+	s.interrupted = runCtx.Err() != nil && ctx.Err() == nil
 	switch {
-	case runCtx.Err() != nil && ctx.Err() == nil:
+	case s.interrupted:
 		fmt.Fprintln(s.stderr, "\ninterrupted; the workspace is unchanged")
 	case err != nil:
 		fmt.Fprintf(s.stderr, "agentfs-shell: %v\n", err)
 	}
-	s.status = status
+	s.status, s.exited = status, exited
 }
 
 // incomplete reports whether src ends inside an unfinished shell construct,
