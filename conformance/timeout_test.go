@@ -26,11 +26,23 @@ func TestTimeoutConformance(t *testing.T) {
 		// The oracle reserves status 125 for its own setup failures.
 		`timeout bad cat; echo $?`,
 		`timeout .02 seq 1 1000000000 >/dev/null`,
+		`timeout 1e1 printf ok; echo $?`,
+		`timeout ' 0x1p-2' printf ok; echo $?`,
+		`timeout 1e printf ok; echo $?`,
 	} {
 		t.Run(script, func(t *testing.T) { compareStatus(t, script) })
 	}
 	if runtime.GOOS == "linux" {
 		// BSD uses a different status for a missing operand.
-		compareStatus(t, `timeout 1; echo $?`)
+		for _, script := range []string{
+			`timeout 1; echo $?`,
+			// BSD rejects infinity and -0, and accepts NaN.
+			`timeout inf printf ok; echo $?`,
+			`timeout -- -0 printf ok; echo $?`,
+			`timeout -0 printf ok; echo $?`,
+			`timeout nan printf ok; echo $?`,
+		} {
+			t.Run(script, func(t *testing.T) { compareStatus(t, script) })
+		}
 	}
 }

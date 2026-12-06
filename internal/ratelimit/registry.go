@@ -157,13 +157,31 @@ func (r *Registry) limits(p Policy) Limits {
 	return l
 }
 
+type waitDeadlineKey struct{}
+
+// WithWaitDeadline returns a context whose requests decide whether a wait
+// fits against deadline instead of the context's own deadline. The shell
+// sets the script's deadline: a rate limit that the script cannot wait out
+// stops it, so that the host replays it, while a command that timeout gives
+// a shorter deadline waits for a limit the script could wait out, and ends
+// with its own deadline like any other slow command. The wait itself still
+// ends with the context.
+func WithWaitDeadline(ctx context.Context, deadline time.Time) context.Context {
+	return context.WithValue(ctx, waitDeadlineKey{}, deadline)
+}
+
 // fits reports whether a wait of d can be made without passing MaxWait or
-// coming within Margin of ctx's deadline.
+// coming within Margin of the deadline set by WithWaitDeadline, or else of
+// ctx's deadline.
 func (r *Registry) fits(ctx context.Context, d time.Duration) bool {
 	if d > r.MaxWait {
 		return false
 	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline)-r.Margin < d {
+	deadline, ok := ctx.Value(waitDeadlineKey{}).(time.Time)
+	if !ok {
+		deadline, ok = ctx.Deadline()
+	}
+	if ok && time.Until(deadline)-r.Margin < d {
 		return false
 	}
 	return true

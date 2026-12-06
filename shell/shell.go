@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
@@ -160,6 +161,11 @@ func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, statu
 	runCtx, abort := context.WithCancelCause(runCtx)
 	defer abort(nil)
 	runCtx = scm.WithRateLimitHandler(runCtx, func(err *scm.RateLimitError) { abort(err) })
+	// The script is what the host replays, so a timeout around one command
+	// does not turn a limit the script could wait out into one that stops it.
+	if deadline, ok := runCtx.Deadline(); ok {
+		runCtx = ratelimit.WithWaitDeadline(runCtx, deadline)
+	}
 	out, diagnostics := &checkedWriter{writer: stdout}, &checkedWriter{writer: stderr}
 	pipelines, err := parse(script)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
