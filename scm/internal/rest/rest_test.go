@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/Suhaibinator/AgentFS/scm"
 )
 
 type testTransport func(*http.Request) (*http.Response, error)
@@ -90,5 +92,50 @@ func TestInvalidPathsAndContext(t *testing.T) {
 	_, err = client.Do(ctx, http.MethodGet, "/file", nil, nil, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want cancellation", err)
+	}
+}
+
+func TestProxyErrorBodiesAndRateLimitErrors(t *testing.T) {
+	limit := &scm.RateLimitError{Provider: "GitHub", Host: "api.github.test", Status: 429}
+	for _, test := range []struct {
+		contentType, body string
+		want              []string
+	}{
+		{"application/json", `{"message":"Not Found"}`, []string{"Not Found"}},
+		{"", `{"message":"untyped"}`, []string{"untyped"}},
+		{"text/html", "<html><body>429 Too Many Requests</body></html>", []string{"proxy response (text/html)"}},
+		{"text/plain; charset=utf-8", "Your IP address has been blocked.\nContact support.", []string{"proxy response (text/plain): Your IP address has been blocked."}},
+		{"text/plain", "", nil},
+	} {
+		client, err := New("https://example.test/api", &http.Client{Transport: testTransport(func(*http.Request) (*http.Response, error) {
+			recorder := httptest.NewRecorder()
+			if test.contentType != "" {
+				recorder.Header().Set("Content-Type", test.contentType)
+			}
+			recorder.WriteHeader(http.StatusForbidden)
+			_, _ = recorder.WriteString(test.body)
+			return recorder.Result(), nil
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Do(context.Background(), http.MethodGet, "/x", nil, nil, nil)
+		if got := Messages(err); fmt.Sprint(got) != fmt.Sprint(test.want) || Status(err) != http.StatusForbidden {
+			t.Errorf("%s %q: messages %q, status %d", test.contentType, test.body, got, Status(err))
+		}
+	}
+
+	// A rate limit from the transport keeps its type, without the URL.
+	client, err := New("https://example.test/api", &http.Client{Transport: testTransport(func(*http.Request) (*http.Response, error) {
+		return nil, limit
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Do(context.Background(), http.MethodGet, "/x", nil, nil, nil); err != limit {
+		t.Fatalf("Do error = %v", err)
+	}
+	if _, err := client.Get(context.Background(), "/x", nil, nil, 0); err != limit {
+		t.Fatalf("Get error = %v", err)
 	}
 }

@@ -550,6 +550,10 @@ func (v *verifier) list(root []byte) error {
 	if v.ctx.Err() != nil {
 		return v.ctx.Err()
 	}
+	if errors.Is(err, scm.ErrRateLimited) {
+		// Reading the trees one by one would only send more requests.
+		return err
+	}
 	if err != nil {
 		v.listErr = err
 		return nil

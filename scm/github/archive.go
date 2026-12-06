@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/internal/rest"
 	"github.com/Suhaibinator/AgentFS/scm/snapshot"
@@ -23,7 +24,9 @@ type ArchiveConfig struct {
 	RedirectOrigin string
 	// DownloadClient optionally supplies a transport and timeout for the archive
 	// request. Use an unauthenticated transport, including for GitHub Apps.
-	// Cookies and automatic redirects are disabled.
+	// Cookies and automatic redirects are disabled. A 429, or a 503 with
+	// Retry-After, from the download host is waited out by asking the API
+	// for a fresh redirect, because the signed URL expires in minutes.
 	DownloadClient *http.Client
 }
 
@@ -55,6 +58,7 @@ func (p *Provider) WithArchiveDownloads(config ArchiveConfig) error {
 		client.Transport = config.DownloadClient.Transport
 		client.Timeout = config.DownloadClient.Timeout
 	}
+	client = ratelimit.Wrap(client, ratelimit.Options{Policy: ratelimit.Generic, FailFast: true})
 	p.mu.Lock()
 	p.archives = &archiveDownloads{client: client, origin: origin}
 	p.mu.Unlock()
@@ -100,34 +104,46 @@ func (p *Provider) FetchArchive(ctx context.Context, repo, commit string) (snaps
 	if err != nil {
 		return snapshot.Archive{}, err
 	}
-	header, err := p.request(ctx, http.MethodGet, path, nil, nil, nil)
-	if rest.Status(err) != http.StatusFound {
-		if err == nil {
-			err = errors.New("GitHub archive API did not redirect")
+	// A rate-limited download is retried with a new redirect: the old
+	// signed URL may have expired during the wait.
+	var response *http.Response
+	err = ratelimit.Retry(ctx, func() error {
+		header, err := p.request(ctx, http.MethodGet, path, nil, nil, nil)
+		if rest.Status(err) != http.StatusFound {
+			if err == nil {
+				err = errors.New("GitHub archive API did not redirect")
+			}
+			return err
 		}
+		location := header.Get("Location")
+		destination, err := source.Parse(location)
+		if location == "" || err != nil || !config.allows(source, destination) {
+			return errors.New("GitHub archive API redirected outside the trusted origins")
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, destination.String(), nil)
+		if err != nil {
+			return errors.New("could not create GitHub archive request")
+		}
+		req.Header.Set("Accept-Encoding", "identity")
+		response, err = config.client.Do(req)
+		if err != nil {
+			if limit, ok := ratelimit.AsError(err); ok {
+				return limit
+			}
+			// Download URLs can include private, short-lived credentials.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errors.New("GitHub archive download failed")
+		}
+		if response.StatusCode != http.StatusOK {
+			response.Body.Close()
+			return fmt.Errorf("GitHub archive download returned HTTP %d", response.StatusCode)
+		}
+		return nil
+	})
+	if err != nil {
 		return snapshot.Archive{}, err
-	}
-	location := header.Get("Location")
-	destination, err := source.Parse(location)
-	if location == "" || err != nil || !config.allows(source, destination) {
-		return snapshot.Archive{}, errors.New("GitHub archive API redirected outside the trusted origins")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, destination.String(), nil)
-	if err != nil {
-		return snapshot.Archive{}, errors.New("could not create GitHub archive request")
-	}
-	req.Header.Set("Accept-Encoding", "identity")
-	response, err := config.client.Do(req)
-	if err != nil {
-		// Download URLs can include private, short-lived credentials.
-		if ctx.Err() != nil {
-			return snapshot.Archive{}, ctx.Err()
-		}
-		return snapshot.Archive{}, errors.New("GitHub archive download failed")
-	}
-	if response.StatusCode != http.StatusOK {
-		response.Body.Close()
-		return snapshot.Archive{}, fmt.Errorf("GitHub archive download returned HTTP %d", response.StatusCode)
 	}
 	return snapshot.Archive{
 		Body: response.Body, TreeID: pinned.Tree.SHA, StripTopLevel: true,

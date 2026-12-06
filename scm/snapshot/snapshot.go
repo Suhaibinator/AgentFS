@@ -104,8 +104,10 @@ type Differences struct {
 // tree stays so for a pinned commit. The wrapper remembers the latest 1024
 // such commits and does not fetch their archives again: a later search of
 // one calls Rejected with the same reason. Rejected is not called for a
-// cancelled search. It runs on the searching goroutine and must not call
-// the wrapper.
+// cancelled search, or when the download or a tree read fails with
+// scm.ErrRateLimited: the search then fails with that error rather than
+// reading file by file, and a later search tries the archive again. It runs
+// on the searching goroutine and must not call the wrapper.
 //
 // Accepted, if set, is called under the same rules, once for each archive
 // that was verified and cached although it differs from the commit's tree.
@@ -384,6 +386,13 @@ func (p *provider) loadArchive(ctx context.Context, k key) (reason, err error) {
 		}
 	}
 	switch {
+	case errors.Is(err, scm.ErrRateLimited):
+		// A rate limit on the download, the tree listing or a tree read
+		// is transient, so it is not remembered as a rejection. The search
+		// fails with it: reading file by file instead would send many more
+		// requests to a host that asked for fewer.
+		p.release(reserved)
+		return nil, err
 	case ctx.Err() != nil:
 		p.release(reserved)
 		return nil, ctx.Err()

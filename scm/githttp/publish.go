@@ -14,7 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 	"github.com/Suhaibinator/AgentFS/scm"
 )
 
@@ -55,10 +57,9 @@ func New(config Config) (*Publisher, error) {
 	if config.ListTree == nil || config.AuthorName == "" || config.AuthorEmail == "" {
 		return nil, errors.New("Git publisher requires a pinned tree reader and author identity")
 	}
-	client := config.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
+	// A provider may have wrapped the client with its own policy; otherwise
+	// Retry-After and the IETF RateLimit headers are honoured per host.
+	client := ratelimit.Wrap(config.Client, ratelimit.Options{Policy: ratelimit.Generic})
 	configuredClient := *client
 	configuredClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -117,18 +118,30 @@ func (p *Publisher) Publish(ctx context.Context, ref, expected string, changes [
 
 	command := expected + " " + candidate + " " + ref + "\x00 report-status\n"
 	requestBody := []byte(fmt.Sprintf("%04x%s0000", len(command)+4, command))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint(service), io.MultiReader(bytes.NewReader(requestBody), bytes.NewReader(pack)))
+	body := func() io.Reader { return io.MultiReader(bytes.NewReader(requestBody), bytes.NewReader(pack)) }
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint(service), body())
 	if err != nil {
 		return "", err
 	}
+	// The rate limiter resends the push after a 429, which the host
+	// returns before reading the pack.
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(body()), nil }
 	req.ContentLength = int64(len(requestBody)) + int64(len(pack))
 	req.Header.Set("Content-Type", "application/x-"+service+"-request")
 	req.Header.Set("Accept", "application/x-"+service+"-result")
 	resp, err := p.client.Do(req)
+	if limit, ok := ratelimit.AsError(err); ok {
+		// The host refused the push, or the limiter held it back: nothing
+		// was applied.
+		return "", limit
+	}
 	if err != nil {
 		return candidate, fmt.Errorf("%w: %w", ErrUnconfirmed, err)
 	}
 	defer resp.Body.Close()
+	if err := refused(resp, "push"); err != nil {
+		return "", err
+	}
 	if err := checkResponse(resp, "result"); err != nil {
 		return candidate, fmt.Errorf("%w: %w", ErrUnconfirmed, err)
 	}
@@ -197,10 +210,16 @@ func (p *Publisher) discover(ctx context.Context, ref string) (string, error) {
 	req.Header.Set("Accept", "application/x-"+service+"-advertisement")
 	req.Header.Set("Cache-Control", "no-cache")
 	resp, err := p.client.Do(req)
+	if limit, ok := ratelimit.AsError(err); ok {
+		return "", limit
+	}
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if err := refused(resp, "advertisement"); err != nil {
+		return "", err
+	}
 	if err := checkResponse(resp, "advertisement"); err != nil {
 		return "", fmt.Errorf("%w: %w", scm.ErrUnsupported, err)
 	}
@@ -250,6 +269,31 @@ func (p *Publisher) discover(ctx context.Context, ref string) (string, error) {
 			current = strings.ToLower(oid)
 		}
 	}
+}
+
+// refused reports a 429 the rate limiter passed through because waiting
+// would not help, such as a proxy's "your IP address has been blocked". The
+// host rejected the request before handling it.
+func refused(resp *http.Response, kind string) error {
+	if resp.StatusCode != http.StatusTooManyRequests {
+		return nil
+	}
+	line, _, _ := bytes.Cut(bytes.TrimSpace(readSome(resp.Body, 4<<10)), []byte("\n"))
+	text := strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f || r == utf8.RuneError {
+			return -1
+		}
+		return r
+	}, string(line))
+	if text == "" || strings.HasPrefix(text, "<") {
+		return fmt.Errorf("Git receive-pack %s refused with HTTP 429", kind)
+	}
+	return fmt.Errorf("Git receive-pack %s refused with HTTP 429: %.200s", kind, text)
+}
+
+func readSome(r io.Reader, n int64) []byte {
+	data, _ := io.ReadAll(io.LimitReader(r, n))
+	return data
 }
 
 func checkResponse(resp *http.Response, kind string) error {

@@ -8,9 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/Suhaibinator/AgentFS/scm"
 )
 
 const maxResponseBytes = 64 << 20
@@ -93,7 +97,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return resp.Header, &statusError{code: resp.StatusCode, messages: errorMessages(resp.Body)}
+		return resp.Header, &statusError{code: resp.StatusCode, messages: errorMessages(resp)}
 	}
 	if out == nil {
 		return resp.Header, nil
@@ -134,6 +138,11 @@ func (c *Client) endpoint(path string, query url.Values) (*url.URL, error) {
 }
 
 func requestError(ctx context.Context, err error, message string) error {
+	// A rate limit the transport could not wait out carries no URL or
+	// credential, and the host needs its RetryAt.
+	if limit, ok := errors.AsType[*scm.RateLimitError](err); ok {
+		return limit
+	}
 	// Transport and decoding errors can include credentials or request URLs.
 	if cause := ctx.Err(); cause != nil {
 		return fmt.Errorf("%s: %w", message, cause)
@@ -157,11 +166,16 @@ const maxErrorBodyBytes = 64 << 10
 
 // errorMessages extracts the human-readable messages of a GitHub, GitLab or
 // Gitea style JSON error body. Only message strings are kept; URLs and other
-// fields are dropped.
-func errorMessages(body io.Reader) []string {
-	data, err := io.ReadAll(io.LimitReader(body, maxErrorBodyBytes))
+// fields are dropped. A body that is not JSON comes from a proxy in front of
+// the API, such as a rate limiter or firewall, and is reported as such with
+// the first line of a plain-text body.
+func errorMessages(resp *http.Response) []string {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	if err != nil {
 		return nil
+	}
+	if proxy := proxyMessage(resp.Header.Get("Content-Type"), data); proxy != "" {
+		return []string{proxy}
 	}
 	var parsed struct {
 		Message string            `json:"message"`
@@ -194,6 +208,37 @@ func errorMessages(body io.Reader) []string {
 		}
 	}
 	return messages
+}
+
+// proxyMessage describes a non-JSON error body, or returns "" for a JSON or
+// empty one.
+func proxyMessage(contentType string, body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	if len(trimmed) == 0 || mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") ||
+		(mediaType == "" && json.Valid(trimmed)) {
+		return ""
+	}
+	if mediaType == "" {
+		mediaType = "unknown content type"
+	}
+	message := "proxy response (" + mediaType + ")"
+	if mediaType == "text/plain" {
+		line, _, _ := bytes.Cut(trimmed, []byte("\n"))
+		text := strings.Map(func(r rune) rune {
+			if r < ' ' || r == 0x7f || r == utf8.RuneError {
+				return -1
+			}
+			return r
+		}, string(line))
+		if runes := []rune(text); len(runes) > 200 {
+			text = string(runes[:200]) + "..."
+		}
+		if text != "" {
+			message += ": " + text
+		}
+	}
+	return message
 }
 
 // Messages returns the messages from an API error response body, if any.

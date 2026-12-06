@@ -207,6 +207,7 @@ type drop struct {
 type failure struct {
 	method, path string
 	status       int
+	header       http.Header
 	body         string
 }
 
@@ -222,9 +223,15 @@ func (s *Server) DropResponse(method, path string) {
 // FailNext makes the next matching request return status and body without
 // running its handler.
 func (s *Server) FailNext(method, path string, status int, body string) {
+	s.FailNextWithHeader(method, path, status, nil, body)
+}
+
+// FailNextWithHeader is FailNext with response headers, such as GitHub's
+// retry-after and x-ratelimit-* headers.
+func (s *Server) FailNextWithHeader(method, path string, status int, header http.Header, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failures = append(s.failures, failure{method, path, status, body})
+	s.failures = append(s.failures, failure{method, path, status, header.Clone(), body})
 }
 
 // RoundTrip implements http.RoundTripper. A request for any other host
@@ -288,6 +295,9 @@ func (s *Server) consumeFailure(record Request, w http.ResponseWriter) bool {
 		if f.method == record.Method && f.path == record.Path {
 			s.failures = append(s.failures[:i], s.failures[i+1:]...)
 			w.Header().Set("Content-Type", "application/json")
+			for name, values := range f.header {
+				w.Header()[http.CanonicalHeaderKey(name)] = values
+			}
 			w.WriteHeader(f.status)
 			_, _ = io.WriteString(w, f.body)
 			return true

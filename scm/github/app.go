@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/githttp"
 	"github.com/Suhaibinator/AgentFS/scm/internal/rest"
@@ -89,10 +90,16 @@ func NewInstallation(config InstallationConfig) (*Installation, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
+	// Rate limits belong to the installation, whose token changes hourly,
+	// and token exchanges to the App. Git hosts are limited per host.
+	installationID := strconv.FormatInt(config.InstallationID, 10)
+	apiTransport := ratelimit.Wrap(client, ratelimit.Options{Policy: ratelimit.GitHub, Identity: "installation:" + installationID})
+	appClient := ratelimit.Wrap(client, ratelimit.Options{Policy: ratelimit.GitHub, Identity: "app:" + strconv.FormatInt(config.AppID, 10)})
+	gitClient := ratelimit.Wrap(client, ratelimit.Options{Policy: ratelimit.Generic})
 	tokens := &installationTokens{
 		key: key, issuer: strconv.FormatInt(config.AppID, 10),
-		endpoint: rest.Path("app", "installations", strconv.FormatInt(config.InstallationID, 10), "access_tokens"),
-		apiBase:  apiBase, client: *client, gate: make(chan struct{}, 1), now: time.Now,
+		endpoint: rest.Path("app", "installations", installationID, "access_tokens"),
+		apiBase:  apiBase, client: *appClient, gate: make(chan struct{}, 1), now: time.Now,
 	}
 	// GraphQL is served beside the REST root (/api/graphql on Enterprise
 	// Server), so the API transport also admits that one endpoint.
@@ -100,7 +107,7 @@ func NewInstallation(config InstallationConfig) (*Installation, error) {
 	if err != nil {
 		return nil, fmt.Errorf("GitHub App GraphQL URL: %w", err)
 	}
-	apiClient := installationClient(client, apiURL, tokens, false)
+	apiClient := installationClient(apiTransport, apiURL, tokens, false)
 	transport := apiClient.Transport.(installationTransport)
 	transport.extra = graphqlURL
 	apiClient.Transport = transport
@@ -108,7 +115,7 @@ func NewInstallation(config InstallationConfig) (*Installation, error) {
 	if err != nil {
 		return nil, err
 	}
-	installation := &Installation{Provider: provider, gitBase: gitURL, client: *client, tokens: tokens}
+	installation := &Installation{Provider: provider, gitBase: gitURL, client: *gitClient, tokens: tokens}
 	provider.forge.method = "GitHub App installation"
 	provider.forge.viewer = installation.appViewer
 	return installation, nil
@@ -309,6 +316,11 @@ func installationClient(client *http.Client, base *url.URL, tokens *installation
 	return &configured
 }
 
+// RateLimited implements ratelimit.Wrapped: installationClient's callers
+// pass a rate-limited client, so the limiter sees the installation's
+// requests after they gain their credentials.
+func (installationTransport) RateLimited() {}
+
 func (t installationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	forwarded := false
 	defer func() {
@@ -347,6 +359,9 @@ func (t installationTransport) RoundTrip(req *http.Request) (*http.Response, err
 	forwarded = true
 	response, err := t.next.RoundTrip(request)
 	if err != nil {
+		if limit, ok := ratelimit.AsError(err); ok {
+			return nil, limit
+		}
 		// A host-provided transport can include authenticated request details
 		// in an error. Only preserve context cancellation and deadline signals.
 		if cause := req.Context().Err(); cause != nil {
