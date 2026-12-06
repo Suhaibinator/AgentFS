@@ -344,12 +344,17 @@ func (s *session) prompt() string {
 
 // cancellable runs f with a context that an interrupt cancels, and records
 // whether it was interrupted.
+//
+// It returns only after its watcher has stopped listening. A watcher left
+// running could otherwise take the interrupt meant for the next command: once
+// both an interrupt and finished are ready, select picks either.
 func (s *session) cancellable(ctx context.Context, f func(context.Context) error) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	finished := make(chan struct{})
-	defer close(finished)
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		select {
 		case <-s.interrupts:
 			cancel()
@@ -358,6 +363,8 @@ func (s *session) cancellable(ctx context.Context, f func(context.Context) error
 	}()
 	err := f(runCtx)
 	s.interrupted = runCtx.Err() != nil && ctx.Err() == nil
+	close(finished)
+	<-stopped
 	return err
 }
 
