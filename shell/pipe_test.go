@@ -86,7 +86,7 @@ func TestStreamingPipelines(t *testing.T) {
 		{"endless loop behind an inner pipe", `{ while echo y | cat; do true | true; done | relay; } | head -n 1`, "y\n", "", 0},
 		{"endless loop behind inner pipes", `{ { while :; do echo y; done | relay; } | relay; } | { relay | head -n 1; }`, "y\n", "", 0},
 		{"endless loop of substitutions", `while :; do echo "$(echo y | cat)"; done | relay | head -n 1`, "y\n", "", 0},
-		{"three stages", `seq 1 1000000 | grep 7 | head -n 2`, "7\n17\n", "", 0},
+		{"three stages", `seq 1 100000 | grep 7 | head -n 2`, "7\n17\n", "", 0},
 
 		// A utility dies alone, and a builtin takes its stage with it.
 		{"utility dies alone", `{ seq 1 100000; echo "after $?" >&2; } | head -n 1`, "1\n", "after 141\n", 0},

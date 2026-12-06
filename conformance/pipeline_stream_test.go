@@ -10,8 +10,11 @@ import (
 
 // Pipeline stages run together, as in a Unix shell: a reader that has what
 // it wants ends its writers, which a shell reports as status 141 (SIGPIPE),
-// and no writer has to finish first. Every writer here writes far more than
-// a pipe holds, so the reference does not depend on timing.
+// and no writer has to finish first. Every writer that is to be ended writes
+// far more than the pipes and buffers on its way hold, so the reference does
+// not depend on timing. Where the reader takes everything, the input is
+// several pipes full and no more: grep, tail and sed read all of it, three
+// times a case, within the oracle's deadline under the race detector.
 func TestStreamingPipelines(t *testing.T) {
 	if signal.Ignored(syscall.SIGPIPE) {
 		t.Skip("this process ignores SIGPIPE, and so would the reference shell's children")
@@ -21,7 +24,7 @@ func TestStreamingPipelines(t *testing.T) {
 		`seq 1 1000000 | head -n 1`,
 		`seq 1 1000000 | head -n 1; echo $?`,
 		`seq 1 1000000 | head -n 3 | tail -n 1; echo $?`,
-		`seq 1 1000000 | grep 7 | head -n 2`,
+		`seq 1 50000 | grep 7 | head -n 2`,
 		`seq 1 1000000 | true; echo $?`,
 		`x=$(seq 1 1000000 | head -n 1); echo "$x $?"`,
 		`while :; do echo y; done | head -n 3; echo $?`,
@@ -76,22 +79,22 @@ func TestStreamingPipelines(t *testing.T) {
 		`set -o pipefail; { seq 1 1000000; printf ''; } | head -n 1; echo $?`,
 
 		// A reader that wants everything gets it, whatever the size.
-		`seq 1 999999 | tail -n 1`,
-		`seq 1 300000 | grep -c 7`,
-		`seq 1 300000 | cat | cat | sed -n 250000p`,
-		`{ seq 1 200000; seq 1 200000; } | tail -n 2`,
-		`seq 1 200000 | { read first; read second; echo "$first $second"; tail -n 1; }`,
-		`seq 1 200000 | { tail -n 1; echo "status $?"; }`,
-		`seq 1 200000 | { cat | tail -n 1; }; echo $?`,
-		`for i in 1 2 3; do seq 1 100000 | tail -n 1; done | sort -u`,
+		`seq 1 99999 | tail -n 1`,
+		`seq 1 50000 | grep -c 7`,
+		`seq 1 100000 | cat | cat | sed -n 90000p`,
+		`{ seq 1 50000; seq 1 50000; } | tail -n 2`,
+		`seq 1 50000 | { read first; read second; echo "$first $second"; tail -n 1; }`,
+		`seq 1 50000 | { tail -n 1; echo "status $?"; }`,
+		`seq 1 50000 | { cat | tail -n 1; }; echo $?`,
+		`for i in 1 2 3; do seq 1 30000 | tail -n 1; done | sort -u`,
 		`seq 1 20000 > numbers; cat numbers | tail -n 1; cat < numbers | sed -n 3p; rm numbers`,
 
 		// Stages stay subshells while they take turns.
-		`x=outer; seq 1 200000 | { x=reader; cd dir; tail -n 1; echo "$x"; pwd; }; echo "$x"; pwd`,
-		`x=outer; { x=writer; cd dir; seq 1 200000; echo "$x" > ../writer; } | { x=reader; tail -n 1; echo "$x"; }; echo "$x"; cat writer`,
-		`f() { echo outer; }; { f() { seq 1 200000; }; f; } | { f() { tail -n 1; }; f; }; f`,
-		`set -e; seq 1 200000 | { set +e; false; tail -n 1; }; false; echo not reached`,
-		`seq 1 200000 | { n=$(tail -n 1); echo "last $n"; }`,
+		`x=outer; seq 1 50000 | { x=reader; cd dir; tail -n 1; echo "$x"; pwd; }; echo "$x"; pwd`,
+		`x=outer; { x=writer; cd dir; seq 1 50000; echo "$x" > ../writer; } | { x=reader; tail -n 1; echo "$x"; }; echo "$x"; cat writer`,
+		`f() { echo outer; }; { f() { seq 1 50000; }; f; } | { f() { tail -n 1; }; f; }; f`,
+		`set -e; seq 1 50000 | { set +e; false; tail -n 1; }; false; echo not reached`,
+		`seq 1 50000 | { n=$(tail -n 1); echo "last $n"; }`,
 	} {
 		t.Run(script, func(t *testing.T) {
 			for _, bash := range []bool{false, true} {
