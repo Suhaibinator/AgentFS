@@ -73,6 +73,11 @@ func New(cfg Config) shell.Command {
 	return func(ctx context.Context, call *shell.Call) error {
 		inv := &Invocation{Call: call, Config: &c, Stdout: call.Stdout, Stderr: call.Stderr}
 		err := inv.dispatch(ctx, call.Args)
+		if errors.Is(err, shell.ErrBrokenPipe) {
+			// The reader of gh ... | head has finished. The shell ends
+			// gh as SIGPIPE would, and gh reports nothing.
+			return err
+		}
 		if code := finish(ctx, call.Stderr, inv, err); code != ExitOK {
 			if ctx.Err() != nil {
 				return ctx.Err()

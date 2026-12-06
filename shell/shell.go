@@ -40,13 +40,24 @@ type Call struct {
 }
 
 // Command implementations must honor context cancellation.
+//
+// In a pipeline, Stdin and Stdout are pipes to the neighbouring stages, and
+// the stages take turns: a read or write hands control to another stage when
+// the pipe is empty or full. A command must therefore use Stdin, Stdout and
+// Stderr on the goroutine it was called on, and may not hold a lock that
+// another command needs while it reads or writes them. A write fails with
+// ErrBrokenPipe once the next stage has finished. See Call.Flush for
+// commands that fetch their output in pages.
 type Command func(context.Context, *Call) error
 
 type Engine struct {
 	Commands map[string]Command
 	// Forms optionally describes host-registered commands for help NAME and
 	// usage diagnostics, for example Forms["gh"] = "gh <command> ...".
-	Forms                map[string]string
+	Forms map[string]string
+	// MaxIntermediateBytes bounds the output that one pipeline stage passes
+	// to the next, the output of a command substitution, and the size of
+	// a redirected file. A nonpositive value uses the default.
 	MaxIntermediateBytes int
 	// MaxSteps and MaxDuration bound the entire script, including nested execution.
 	// Nonpositive values use the defaults.
@@ -173,6 +184,10 @@ func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, statu
 	if isLimitError(err) {
 		return 1, false, err
 	}
+	if isBrokenPipe(err) {
+		// Only a pipeline stage writes to a pipe, and it ends there.
+		return brokenPipeStatus, false, errors.Join(out.err, diagnostics.err)
+	}
 	if exit, ok := errors.AsType[exitRequest](err); ok {
 		return exit.status, exit.builtin, errors.Join(out.err, diagnostics.err)
 	}
@@ -197,53 +212,38 @@ func (r *runner) list(ctx context.Context, pipelines []pipeline, io streams, sta
 }
 
 func (r *runner) pipeline(ctx context.Context, p pipeline, io streams, status int, ignoreErrexit bool) (int, error) {
-	isolated := len(p.commands) > 1
-	previousStatus := status
-	failed := 0
-	input, hasInput := io.stdin, io.hasStdin
-	var call *Call
-	for i, command := range p.commands {
-		if err := r.budget.take(ctx); err != nil {
-			return 1, err
-		}
-		out := io.stdout
-		intermediate := &limitedBuffer{limit: r.limit}
-		if i < len(p.commands)-1 {
-			out = &checkedWriter{writer: intermediate}
-		}
-		call = &Call{FS: r.fsys, Stdin: input, HasStdin: hasInput, Stdout: out, Stderr: io.stderr, shell: r, status: previousStatus}
-		if call.Stdin == nil {
-			call.Stdin = bytes.NewReader(nil)
-		}
-		code, err := r.runStage(ctx, command, call, isolated, ignoreErrexit)
-		if isolated {
-			code, err = subshellStatus(code, err)
-		}
-		status = code
-		if code != 0 {
-			failed = code
-		}
-		if err := errors.Join(err, out.err, io.stderr.err); err != nil {
+	if len(p.commands) > 1 {
+		// Each stage is a subshell, and the stages stream. See pipe.go.
+		codes, err := r.stream(ctx, p.commands, io, status, ignoreErrexit)
+		status = codes[len(codes)-1]
+		if err != nil {
 			return status, err
 		}
-		input, hasInput = bytes.NewReader(intermediate.Bytes()), true
+		if r.pipefail {
+			for i := len(codes) - 1; status == 0 && i >= 0; i-- {
+				status = codes[i]
+			}
+		}
+		if status != 0 && r.errexit && !ignoreErrexit {
+			return status, exitRequest{status: status}
+		}
+		return status, nil
 	}
-	if r.pipefail && status == 0 {
-		status = failed
+	if err := r.budget.take(ctx); err != nil {
+		return 1, err
 	}
-	if status != 0 && r.errexit && !ignoreErrexit && (isolated || !call.compoundStatus) {
+	call := &Call{FS: r.fsys, Stdin: io.stdin, HasStdin: io.hasStdin, Stdout: io.stdout, Stderr: io.stderr, shell: r, status: status}
+	if call.Stdin == nil {
+		call.Stdin = bytes.NewReader(nil)
+	}
+	status, err := r.command(ctx, p.commands[0], call, ignoreErrexit)
+	if err := errors.Join(err, writeFailure(io.stdout), writeFailure(io.stderr)); err != nil {
+		return status, err
+	}
+	if status != 0 && r.errexit && !ignoreErrexit && !call.compoundStatus {
 		return status, exitRequest{status: status}
 	}
 	return status, nil
-}
-
-func (r *runner) runStage(ctx context.Context, command simpleCommand, call *Call, isolated, ignoreErrexit bool) (int, error) {
-	if isolated {
-		child, restore := r.subshell()
-		defer restore()
-		call.shell = child
-	}
-	return call.shell.command(ctx, command, call, ignoreErrexit)
 }
 
 func (r *runner) command(ctx context.Context, command simpleCommand, call *Call, ignoreErrexit bool) (code int, runErr error) {
@@ -418,10 +418,40 @@ func checked(w io.Writer) *checkedWriter {
 	return &checkedWriter{writer: w}
 }
 
+// invoke runs a registered command. A write of the command to a pipeline
+// whose reader has finished ends it as SIGPIPE would, with status 141 and
+// without a diagnostic, even if the command ignored the failed write or
+// reported another failure after it. That ends a utility and nothing else. A
+// shell builtin runs in the shell itself, as does the report of an unknown
+// command, so there the signal ends the pipeline stage or substitution: the
+// error returned says so.
 func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 	if len(call.Args) == 0 {
 		return 0, nil
 	}
+	name, stdout, stderr := call.Args[0], call.Stdout, call.Stderr
+	refusedOut, refusedErr := refusedWrites(stdout), refusedWrites(stderr)
+	code, err := e.run(ctx, call)
+	refused := refusedWrites(stdout) != refusedOut || refusedWrites(stderr) != refusedErr
+	// The refused writes are this command's, or already those of a command
+	// that it ran, such as one in a sourced file or after find -exec. They
+	// are not also those of a command that runs this one.
+	setRefusedWrites(stdout, refusedOut)
+	setRefusedWrites(stderr, refusedErr)
+	switch _, registered := e.Commands[name]; {
+	case err != nil && !isBrokenPipe(err):
+		// A limit, a cancellation, exit and the like, or an output that
+		// failed for another reason.
+		return code, err
+	case err == nil && !refused:
+		return code, nil
+	case pipeBuiltins[name] || !registered:
+		return brokenPipeStatus, ErrBrokenPipe
+	}
+	return brokenPipeStatus, nil
+}
+
+func (e *Engine) run(ctx context.Context, call *Call) (int, error) {
 	name := call.Args[0]
 	call.Args = call.Args[1:]
 	handler, ok := e.Commands[name]
@@ -457,7 +487,7 @@ func (e *Engine) invoke(ctx context.Context, call *Call) (int, error) {
 }
 
 func report(stderr io.Writer, name string, err error) (int, error) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isLimitError(err) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isLimitError(err) || isBrokenPipe(err) {
 		return 1, err
 	}
 	if name != "" {
@@ -471,22 +501,48 @@ func report(stderr io.Writer, name string, err error) (int, error) {
 type checkedWriter struct {
 	writer io.Writer
 	err    error
+	// refused counts the writes that failed because a pipeline's reader
+	// had finished.
+	refused int
 }
 
 func (w *checkedWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		// Writing nothing fails nowhere, not even on a broken pipe.
+		return 0, nil
+	}
 	if w.err != nil {
+		if isBrokenPipe(w.err) {
+			w.refused++
+		}
 		return 0, w.err
 	}
 	n, err := w.writer.Write(p)
 	if err == nil && n < len(p) {
 		err = io.ErrShortWrite
 	}
+	if isBrokenPipe(err) {
+		w.refused++
+	}
 	w.err = err
 	return n, err
 }
 
+func refusedWrites(w io.Writer) int {
+	if checked, ok := w.(*checkedWriter); ok {
+		return checked.refused
+	}
+	return 0
+}
+
+func setRefusedWrites(w io.Writer, count int) {
+	if checked, ok := w.(*checkedWriter); ok {
+		checked.refused = count
+	}
+}
+
 // ErrIntermediateLimit reports that a pipeline stage, command substitution or
-// redirection exceeded the engine's configured buffer limit.
+// redirection wrote more than the engine's configured limit.
 var ErrIntermediateLimit = errors.New("shell intermediate output limit exceeded")
 
 type limitedBuffer struct {
