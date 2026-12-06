@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Suhaibinator/AgentFS"
@@ -459,6 +460,36 @@ func TestWorkerReportsShellDeadline(t *testing.T) {
 		strings.Contains(got.Output, "recovered") {
 		t.Fatalf("deadline result: %+v, started %t, error %v", got, started, err)
 	}
+}
+
+func TestWorkerReturnsCommandTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := session.NewMemory()
+		worker := integrationWorker(store)
+		worker.Shell.Commands["hold"] = func(ctx context.Context, c *shell.Call) error {
+			if err := c.FS.WriteFile(ctx, "/saved", []byte("before expiry\n")); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(c.Stdout, "partial"); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		scope := session.Scope{OwnerID: 1, SessionID: 1}
+		req := agentfs.Request{Command: "timeout .5s hold"}
+		got := execRequest(t, worker, scope, "timed", req)
+		if got.ExitCode != 124 || got.Output != "partial\n" {
+			t.Fatalf("timed command result = %+v", got)
+		}
+		reader := integrationWorker(store)
+		if replay := execRequest(t, reader, scope, "timed", req); replay != got {
+			t.Fatalf("replayed result = %+v, want %+v", replay, got)
+		}
+		if saved := execOK(t, reader, scope, "read", "cat /saved"); saved != "before expiry\n" {
+			t.Fatalf("saved file = %q", saved)
+		}
+	})
 }
 
 func TestWorkerPreservesCallerCancellation(t *testing.T) {

@@ -589,6 +589,31 @@ func TestDeadlineDecidesBetweenWaitingAndFailing(t *testing.T) {
 	}
 }
 
+// The shell measures waits against the script's deadline, so a command
+// with a shorter deadline of its own waits instead of failing.
+func TestWaitDeadlineDecidesWhetherAWaitFits(t *testing.T) {
+	for _, test := range []struct {
+		script, retryAfter time.Duration
+		wait               bool
+	}{
+		{30 * time.Second, 3 * time.Second, true},
+		{30 * time.Second, 29 * time.Second, false}, // within the margin
+		{4 * time.Second, 3 * time.Second, false},
+	} {
+		reg, clock := testRegistry()
+		ctx, cancel := context.WithTimeout(WithRegistry(context.Background(), reg), time.Second)
+		defer cancel()
+		ctx = WithWaitDeadline(ctx, time.Now().Add(test.script))
+		upstream := &script{responses: []func(*http.Request) *http.Response{
+			reply(http.StatusTooManyRequests, headers("Retry-After", strconv.Itoa(int(test.retryAfter.Seconds()))), ""),
+		}}
+		_, err := do(t, ctx, client(upstream, Options{Policy: GitLab}), http.MethodGet, "https://gitlab.test/api/v4/x", "", nil)
+		if waited := len(clock.Slept()) == 1; waited != test.wait || (err == nil) != test.wait {
+			t.Errorf("script deadline %v, Retry-After %v: slept %v, err %v", test.script, test.retryAfter, clock.Slept(), err)
+		}
+	}
+}
+
 func TestRateLimitHandlerIsCalledWhenGivingUp(t *testing.T) {
 	reg, _ := testRegistry()
 	var reported *scm.RateLimitError

@@ -511,7 +511,7 @@ func (a *findExec) run(e *findEntry) (bool, error) {
 			remaining -= length
 			args[i] = strings.ReplaceAll(arg, "{}", e.target)
 		}
-		status, err := e.walker.invoke(e.ctx, args)
+		status, err := e.walker.parser.call.invokeUtility(e.ctx, args)
 		return status == 0, err
 	}
 	if a.batchBytes+len(e.target)+1 > 128<<10 && len(a.batch) > 0 {
@@ -533,25 +533,9 @@ func (a *findExec) flush(ctx context.Context, w *findWalker) error {
 	args = append(args, a.batch...)
 	clear(a.batch)
 	a.batch, a.batchBytes = a.batch[:0], 0
-	status, err := w.invoke(ctx, args)
+	status, err := w.parser.call.invokeUtility(ctx, args)
 	if err == nil && status != 0 {
 		w.failed = true
 	}
 	return err
-}
-
-func (w *findWalker) invoke(ctx context.Context, args []string) (int, error) {
-	r := w.parser.call.shell
-	if err := r.budget.take(ctx); err != nil {
-		return 1, err
-	}
-	child, restore := r.subshell()
-	defer restore()
-	if err := child.enter(); err != nil {
-		return 1, err
-	}
-	call := *w.parser.call
-	call.shell = child
-	call.Args = args
-	return subshellStatus(child.engine.invoke(ctx, &call))
 }

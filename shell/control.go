@@ -33,7 +33,7 @@ func (b *stepBudget) take(ctx context.Context) error {
 		if err := st.stopError(); err != nil {
 			return err
 		}
-		st.timeSlice(b.used)
+		return st.timeSlice(b.used)
 	}
 	return nil
 }
@@ -90,6 +90,23 @@ func (r *runner) subshell() (*runner, func()) {
 	child := *r
 	child.locals = maps.Clone(r.locals)
 	return &child, func() { state.Cwd, state.Env, state.Functions = cwd, env, functions }
+}
+
+// invokeUtility runs an already expanded command in its own shell state,
+// sharing the script's filesystem, budgets and streams. Like an external
+// utility, find -exec and timeout look up the target without shell functions.
+func (c *Call) invokeUtility(ctx context.Context, args []string) (int, error) {
+	if err := c.shell.budget.take(ctx); err != nil {
+		return 1, err
+	}
+	child, restore := c.shell.subshell()
+	defer restore()
+	if err := child.enter(); err != nil {
+		return 1, err
+	}
+	call := *c
+	call.shell, call.Args = child, args
+	return subshellStatus(child.engine.invoke(ctx, &call))
 }
 
 func subshellStatus(code int, err error) (int, error) {
