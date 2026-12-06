@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/githttp"
 	"github.com/Suhaibinator/AgentFS/scm/internal/rest"
@@ -42,6 +43,8 @@ func New(baseURL, token string, client *http.Client) (*Provider, error) {
 	if token != "" {
 		headers.Set("PRIVATE-TOKEN", token)
 	}
+	// GitLab limits each user; Git over HTTP counts separately from the API.
+	client = ratelimit.Wrap(client, ratelimit.Options{Policy: ratelimit.GitLab})
 	api, err := rest.New(baseURL, client, headers)
 	if err != nil {
 		return nil, err
@@ -360,6 +363,7 @@ func (p *Provider) WithGitHTTP(repo string, config githttp.Config) error {
 			return p.Log(ctx, repo, tip, limit)
 		})
 	}
+	config.Client = ratelimit.Wrap(config.Client, ratelimit.Options{Policy: ratelimit.GitLab, Bucket: "git"})
 	publisher, err := githttp.New(config)
 	if err != nil {
 		return err

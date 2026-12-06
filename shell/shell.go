@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
@@ -140,6 +141,13 @@ func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, statu
 	timeout := fmt.Errorf("%w: deadline exceeded (%s)", ErrExecutionLimit, duration)
 	runCtx, cancel := context.WithTimeoutCause(ctx, duration, timeout)
 	defer cancel()
+	// A provider rate limit that cannot be waited out within the deadline
+	// stops the whole script, as cancellation does, and RunNext returns the
+	// *scm.RateLimitError so the host can run the invocation again after
+	// it resets instead of the agent seeing partial output.
+	runCtx, abort := context.WithCancelCause(runCtx)
+	defer abort(nil)
+	runCtx = scm.WithRateLimitHandler(runCtx, func(err *scm.RateLimitError) { abort(err) })
 	out, diagnostics := &checkedWriter{writer: stdout}, &checkedWriter{writer: stderr}
 	pipelines, err := parse(script)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {

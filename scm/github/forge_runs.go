@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/internal/rest"
 )
@@ -402,7 +403,9 @@ type LogConfig struct {
 	// (*.actions.githubusercontent.com and *.blob.core.windows.net) are used.
 	RedirectOrigins []string
 	// DownloadClient supplies the transport and timeout for downloads. Use
-	// an unauthenticated transport. Cookies and redirects are disabled.
+	// an unauthenticated transport. Cookies and redirects are disabled. A
+	// rate-limited download is retried with a fresh redirect from the API,
+	// because the signed URL expires after a minute.
 	DownloadClient *http.Client
 }
 
@@ -441,6 +444,7 @@ func (p *Provider) WithActionsLogs(config LogConfig) error {
 		client.Transport = config.DownloadClient.Transport
 		client.Timeout = config.DownloadClient.Timeout
 	}
+	client = ratelimit.Wrap(client, ratelimit.Options{Policy: ratelimit.Generic, FailFast: true})
 	p.forge.mu.Lock()
 	p.forge.logs = &logDownloads{client: client, origins: normalized}
 	p.forge.mu.Unlock()
@@ -471,8 +475,20 @@ func (c *logDownloads) allows(source, destination *url.URL) bool {
 var errLogsDisabled = errors.New("GitHub Actions logs are not available: the host has not enabled log downloads for this GitHub provider")
 
 // fetchLog reads at most maxBytes of a log endpoint, following one redirect
-// to a trusted storage origin with the download client.
+// to a trusted storage origin with the download client. A rate-limited
+// download asks the API for a fresh redirect after the wait.
 func (p *Provider) fetchLog(ctx context.Context, endpoint string, maxBytes int64) ([]byte, bool, error) {
+	var data []byte
+	var truncated bool
+	err := ratelimit.Retry(ctx, func() error {
+		var err error
+		data, truncated, err = p.fetchLogOnce(ctx, endpoint, maxBytes)
+		return err
+	})
+	return data, truncated, err
+}
+
+func (p *Provider) fetchLogOnce(ctx context.Context, endpoint string, maxBytes int64) ([]byte, bool, error) {
 	raw, err := p.client.Get(ctx, endpoint, nil, nil, maxBytes)
 	if err != nil {
 		return nil, false, err
@@ -506,6 +522,9 @@ func (p *Provider) fetchLog(ctx context.Context, endpoint string, maxBytes int64
 	req.Header.Set("Accept-Encoding", "identity")
 	response, err := config.client.Do(req)
 	if err != nil {
+		if limit, ok := ratelimit.AsError(err); ok {
+			return nil, false, limit
+		}
 		// The signed URL is a credential; never include it in errors.
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()

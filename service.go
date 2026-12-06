@@ -108,6 +108,11 @@ func (r Request) validate() error {
 // Exec runs or pages a command. Shell failures, including engine limits,
 // return a Result with a nonzero ExitCode. Operational failures return a Go error.
 // Use a fresh, stable invocation key for each distinct tool call.
+//
+// An upstream rate limit that cannot be waited out within the command's
+// deadline is an operational failure: the error matches scm.ErrRateLimited
+// and holds a *scm.RateLimitError with RetryAt. No receipt is stored, so
+// the host can replay the same key and request after RetryAt.
 func (s *Service) Exec(ctx context.Context, scope session.Scope, key string, req Request) (Result, error) {
 	body, err := s.exec(ctx, scope, key, req)
 	if err != nil {

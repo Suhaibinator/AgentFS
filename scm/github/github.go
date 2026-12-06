@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/githttp"
 	"github.com/Suhaibinator/AgentFS/scm/internal/rest"
@@ -34,6 +35,9 @@ var (
 
 // New uses api.github.com when baseURL is empty. An enterprise API root
 // typically ends with /api/v3. A nil client uses the default HTTP transport.
+// Requests wait out GitHub's primary and secondary rate limits, shared with
+// every provider in the process that uses the same token; a limit that
+// does not fit in the request's deadline fails with *scm.RateLimitError.
 func New(baseURL, token string, client *http.Client) (*Provider, error) {
 	if baseURL == "" {
 		baseURL = "https://api.github.com"
@@ -44,6 +48,7 @@ func New(baseURL, token string, client *http.Client) (*Provider, error) {
 	if token != "" {
 		headers.Set("Authorization", "Bearer "+token)
 	}
+	client = ratelimit.Wrap(client, ratelimit.Options{Policy: ratelimit.GitHub})
 	api, err := rest.New(baseURL, client, headers)
 	if err != nil {
 		return nil, err

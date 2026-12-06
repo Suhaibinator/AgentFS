@@ -136,6 +136,21 @@ err = provider.WithGitHTTP("acme/backend", githttp.Config{
 
 Keep URLs, credentials, repository names, and mount config under host control. A configured publisher uses Git receive-pack to compare and swap an existing branch from its expected SHA-1 tip. A moved branch causes a conflict. Publication transmits one pending commit at a time, so a multi-commit push can publish a prefix before a later commit fails. Successful commits advance the mount to their published OID and remaining commits stay pending. A retry can recognize its candidate commit at the branch tip, or in verified ancestry when the publisher supports that check. Inspect the remote ref when the outcome remains unclear.
 
+### Upstream rate limits
+
+The GitHub, GitLab, and Gitea adapters, their Git pushes, and GitHub's archive and Actions log downloads honour the rate limits the upstream host announces, so an agent does not see them:
+
+- **GitHub**: a 403 or 429 with `x-ratelimit-remaining: 0` waits until `x-ratelimit-reset` plus one second. A secondary limit waits for `retry-after`, or for at least a minute, doubling, when GitHub names no time. A GraphQL `RATE_LIMITED` error, which GitHub returns with HTTP 200, is handled the same way. Any other 403 is a permission error and is never retried. Writes, including GraphQL mutations, are serialized per credential with at least one second between them.
+- **GitLab**: a 429 waits for `Retry-After`, then `RateLimit-Reset`, then backs off exponentially. API and Git over HTTP are limited separately. A 403 is never treated as a rate limit.
+- **Gitea, Forgejo, and Codeberg**: these leave limiting to a reverse proxy, which limits by client address, so limits are kept per host. A 429, a 503 with `Retry-After` in seconds or as an HTTP date, and Gitea's QoS 503 wait and retry. The IETF `RateLimit` and `RateLimit-Policy` headers are parsed. A proxy response saying the client is blocked is not retried. An error that is not JSON is reported as a proxy response.
+- **Download and Git hosts**: codeload, blob storage, and Git smart HTTP follow the generic `Retry-After` rules, not GitHub's API rules. A rate-limited download asks the API for a fresh redirect after the wait, because signed URLs expire within minutes.
+
+What a provider learns is shared by every provider in the process. Limits are kept per origin, credential, and limit. AgentFS keys them on a keyed hash of the credential, never the token itself, and on the installation ID for GitHub Apps. Once a limit is known to last until a time T, requests on it wait or fail locally until T without contacting the host, as GitHub asks. Requests are capped per host and credential: 10 concurrent for GitHub, 8 for GitLab, and 4 per Gitea host. When a limit's remaining requests run low, requests are spread out until it resets. Idle state is dropped after ten minutes.
+
+A request waits only while the wait fits in its context deadline, less a two-second margin, and is at most a minute. A shell command's deadline is `shell.Engine.MaxDuration`, 30 seconds by default. Writes are resent only after a positive rate-limit response, never after a timeout, a reset connection, or an unclassified 5xx. A push that was refused this way is not reported as unconfirmed. Idempotent GETs retry a 502, 503, or 504 briefly.
+
+A limit that cannot be waited out stops the whole command, and `Service.Exec` and `ExecJSON` return it to the host as an operational error. Test it with `errors.Is(err, scm.ErrRateLimited)`, and read `RetryAt` from the `*scm.RateLimitError`. No receipt is written, so the host can replay the same invocation key after `RetryAt`. As after any interrupted attempt, the replay recognizes remote writes the first attempt made.
+
 ## Shell and Git
 
 AgentFS parses shell scripts with mvdan/sh v3.15.0 and validates the entire syntax tree before executing registered Go commands against the virtual workspace. [Upstream source](https://github.com/mvdan/sh/tree/967d10da4ad3279b595dfe8cb514839b2c443314) · [BSD 3-Clause license](https://github.com/mvdan/sh/blob/967d10da4ad3279b595dfe8cb514839b2c443314/LICENSE)

@@ -63,7 +63,9 @@ type TreeEntry struct {
 // the reason: FetchArchive failed, or the archive was malformed, over a
 // limit, or did not match the commit's tree. Reads then use the wrapped
 // provider, which can cost one request per file, so a host should log or
-// count these calls. It is not called for a cancelled search. It runs on the
+// count these calls. It is not called for a cancelled search, or when
+// FetchArchive fails with scm.ErrRateLimited: the search then fails with
+// that error rather than reading file by file. It runs on the
 // searching goroutine and must not call the wrapper.
 type Config struct {
 	FetchArchive         func(ctx context.Context, repo, commit string) (Archive, error)
@@ -208,6 +210,11 @@ func (p *provider) PrepareSearch(ctx context.Context, repo, commit string) error
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if errors.Is(err, scm.ErrRateLimited) {
+		// Reading file by file instead would send many more requests to a
+		// host that asked for fewer.
+		return err
 	}
 	if err != nil {
 		if p.config.Rejected != nil {

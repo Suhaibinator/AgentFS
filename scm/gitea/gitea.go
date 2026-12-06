@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/githttp"
 	"github.com/Suhaibinator/AgentFS/scm/internal/rest"
@@ -34,12 +35,16 @@ var (
 )
 
 // New uses a Gitea API root, including any installation subpath and /api/v1.
-// Pass an empty token to access public repositories anonymously.
+// Pass an empty token to access public repositories anonymously. Gitea and
+// Forgejo leave rate limiting to a reverse proxy, which limits by client
+// address, so the limits are shared by every token on the host, including
+// Git pushes.
 func New(baseURL, token string, client *http.Client) (*Provider, error) {
 	headers := make(http.Header)
 	if token != "" {
 		headers.Set("Authorization", "token "+token)
 	}
+	client = ratelimit.Wrap(client, ratelimit.Options{Policy: ratelimit.Generic})
 	c, err := rest.New(baseURL, client, headers)
 	if err != nil {
 		return nil, err
