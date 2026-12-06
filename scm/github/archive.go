@@ -67,6 +67,13 @@ func (p *Provider) WithArchiveDownloads(config ArchiveConfig) error {
 
 // FetchArchive opens a tarball for a full commit ID and obtains its root tree
 // ID from GitHub's independent Git commit endpoint. The caller closes Body.
+//
+// GitHub's tarball differs from the commit's tree at a submodule, which it
+// holds as an empty directory, at paths with the export-ignore attribute,
+// which it leaves out, and at files with the export-subst, ident or eol
+// attributes, which it rewrites. The archive therefore comes with readers
+// for the commit's tree and blob objects. The snapshot checks whatever they
+// return against the object ID it asked for.
 func (p *Provider) FetchArchive(ctx context.Context, repo, commit string) (snapshot.Archive, error) {
 	p.mu.RLock()
 	config := p.archives
@@ -141,23 +148,44 @@ func (p *Provider) FetchArchive(ctx context.Context, repo, commit string) (snaps
 	return snapshot.Archive{
 		Body: response.Body, TreeID: pinned.Tree.SHA, StripTopLevel: true,
 		ReadTree: func(ctx context.Context, id string) ([]snapshot.TreeEntry, error) {
-			return p.archiveTree(ctx, endpoint, id)
+			return p.archiveTree(ctx, endpoint, id, false)
+		},
+		ReadTreeRecursive: func(ctx context.Context, id string) ([]snapshot.TreeEntry, error) {
+			return p.archiveTree(ctx, endpoint, id, true)
+		},
+		ReadBlob: func(ctx context.Context, id string) ([]byte, error) {
+			if !archiveOID(id) {
+				return nil, fs.ErrInvalid
+			}
+			return p.readBlob(ctx, endpoint, id)
 		},
 	}, nil
 }
 
-// archiveTree reads one Git tree object for the snapshot, which needs it
-// where GitHub's tarball differs from the commit's tree: at a submodule,
-// which the tarball holds as an empty directory, and at paths with the
-// export-ignore attribute, which it leaves out. The snapshot checks that
-// the entries hash to id.
-func (p *Provider) archiveTree(ctx context.Context, endpoint, id string) ([]snapshot.TreeEntry, error) {
+// archiveTree reads the Git tree object id for the snapshot: its own
+// entries, or with recursive the entries of every tree below it by path, in
+// one request. GitHub cuts a recursive listing short at 100,000 entries or
+// 7 MB and says so. The snapshot gets the part that came, since it reads the
+// directories that the part does not cover one by one.
+func (p *Provider) archiveTree(ctx context.Context, endpoint, id string, recursive bool) ([]snapshot.TreeEntry, error) {
 	if !archiveOID(id) {
 		return nil, fs.ErrInvalid
 	}
-	entries, err := p.readTree(ctx, endpoint, id)
-	if err != nil {
-		return nil, err
+	var entries []treeEntry
+	if recursive {
+		var result struct {
+			Entries []treeEntry `json:"tree"`
+		}
+		_, err := p.request(ctx, http.MethodGet, endpoint+"/git/trees/"+id, url.Values{"recursive": {"1"}}, nil, &result)
+		if err != nil {
+			return nil, err
+		}
+		entries = result.Entries
+	} else {
+		var err error
+		if entries, err = p.readTree(ctx, endpoint, id); err != nil {
+			return nil, err
+		}
 	}
 	listed := make([]snapshot.TreeEntry, len(entries))
 	for i, entry := range entries {
