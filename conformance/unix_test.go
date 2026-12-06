@@ -55,10 +55,10 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	for tool := range strings.FieldsSeq("ls find tree cat head tail grep rg wc sort uniq mkdir rm mv cp sed touch seq") {
+	for tool := range strings.FieldsSeq("ls find tree cat head tail grep rg wc sort uniq mkdir rm mv cp sed touch seq printf timeout") {
 		exe, err := exec.LookPath(tool)
 		if err != nil {
-			if tool == "tree" || tool == "rg" {
+			if tool == "tree" || tool == "rg" || tool == "timeout" && runtime.GOOS == "darwin" {
 				continue
 			}
 			panic(err)

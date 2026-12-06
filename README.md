@@ -149,7 +149,7 @@ The GitHub, GitLab, and Gitea adapters, their Git pushes, and GitHub's archive a
 
 What a provider learns is shared by every provider in the process. Limits are kept per origin, credential, and limit. AgentFS keys them on a keyed hash of the credential, never the token itself, and on the installation ID for GitHub Apps. Once a limit is known to last until a time T, requests on it wait or fail locally until T without contacting the host, as GitHub asks. Requests are capped per host and credential: 10 concurrent for GitHub, 8 for GitLab, and 4 per Gitea host. When a limit's remaining requests run low, requests are spread out until it resets. Idle state is dropped after ten minutes.
 
-A request waits only while the wait fits in its context deadline, less a two-second margin, and is at most a minute. A shell command's deadline is `shell.Engine.MaxDuration`, 30 seconds by default. Writes are resent only after a positive rate-limit response, never after a timeout, a reset connection, or an unclassified 5xx. A push that was refused this way is not reported as unconfirmed. Idempotent GETs retry a 502, 503, or 504 briefly.
+A request waits only while the wait fits in its context deadline, less a two-second margin, and is at most a minute. The whole script has a deadline of `shell.Engine.MaxDuration`, 30 seconds by default. The `timeout` utility can give a command a shorter deadline. Writes are resent only after a positive rate-limit response, never after a timeout, a reset connection, or an unclassified 5xx. A push that was refused this way is not reported as unconfirmed. Idempotent GETs retry a 502, 503, or 504 briefly.
 
 A limit that cannot be waited out stops the whole command, and `Service.Exec` and `ExecJSON` return it to the host as an operational error. Test it with `errors.Is(err, scm.ErrRateLimited)`, and read `RetryAt` from the `*scm.RateLimitError`. No receipt is written, so the host can replay the same invocation key after `RetryAt`. As after any interrupted attempt, the replay recognizes remote writes the first attempt made.
 
@@ -160,6 +160,7 @@ AgentFS parses shell scripts with mvdan/sh v3.15.0 and validates the entire synt
 | Commands | Examples and behavior |
 | --- | --- |
 | `help` | List registered commands. Use `help NAME` for a command's supported form or `help syntax` for control flow and execution limits. |
+| `timeout` | `timeout 2s git status \| cat` gives `git status` two seconds. The reader can finish consuming its output. |
 | `pwd`, `cd`, `ls`, `tree`, `find` | `ls -la /backend`, `tree -L 2`, `find . -name '*.go'` |
 | `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `sort`, `uniq`, `seq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
 | `echo`, `true`, `false`, `exit`, `set`, `export` | Write text (`echo -e` interprets backslash escapes) and control execution. `exit [N]` stops the script. `set -e`, `set -u`, and `set -o pipefail` follow POSIX sh, and any other `set` usage stops the script with status 2. |
@@ -184,6 +185,8 @@ The stages of a pipeline run together, as in a Unix shell, so a reader that has 
 `. FILE` or `source FILE` runs a shell script from the virtual workspace in the current shell, so the variables, functions, working directory, and shell options it sets persist. The file name is resolved from the current directory, with no `PATH` search. Operands after the file name become its positional arguments until it finishes, and `return [STATUS]` ends it early with that status. The whole file is parsed before any of it runs, so a syntax error runs none of it. The file counts against the script size, step, and nesting limits. As in POSIX sh, `.` stops the script when the file is missing or unreadable, has a syntax error, or is not named. `source` reports the same errors as in bash, with status 1 or 2, and the script continues.
 
 `seq` generates integer sequences with a default step of 1. Use `seq 5 -2 1` for a descending range, `-w` to pad values to equal width, and `-s SEP` to choose a separator.
+
+`timeout [--] DURATION COMMAND [ARG...]` runs a registered utility with its own deadline. Durations are nonnegative decimals in seconds, or use the suffix `s`, `m`, `h`, or `d`. For example, `.5` means half a second. Zero disables the local timer. Lookup bypasses shell functions and shell-only builtins. The utility's exit status passes through on completion. Expiry returns 124 silently and preserves completed writes. Invalid usage returns 125, an existing virtual path that cannot be invoked returns 126, and an unknown command returns 127. Registered Go commands observe the deadline through their context. A stage waiting on a pipe can unwind at the next scheduler handoff.
 
 The shell buffers output redirected from a compound command or function body until that body finishes. A command that reads the destination during the body can see the file before the buffer is written.
 

@@ -147,13 +147,22 @@ func (p *pipe) stopError() error {
 	return st.stopError()
 }
 
-// stopError reports that the stage is to end: its pipeline has stopped, or
-// one around it.
+// stopError interrupts I/O when the active command times out or a pipeline
+// around it stops. A command timeout only interrupts its own use of a pipe.
 func (st *stage) stopError() error {
-	for ; st != nil; st = st.run.outer {
-		if st.run.stopped != nil {
+	for s := st; s != nil; s = s.run.outer {
+		if s.run.stopped != nil {
+			if expiry, ok := s.run.stopped.(*commandTimeout); ok {
+				return expiry
+			}
 			return errPipelineStopped
 		}
+	}
+	if err := st.ctx.Err(); err != nil {
+		if expiry, ok := context.Cause(st.ctx).(*commandTimeout); ok {
+			return expiry
+		}
+		return err
 	}
 	return nil
 }
@@ -177,8 +186,14 @@ func (o stageOutput) Write(data []byte) (int, error) {
 // stage is to end. Callers check both again afterwards.
 func (p *pipe) block(wait pipeWait) {
 	st := p.run.r.budget.running
+	st.suspend(p, wait, st.ctx)
+}
+
+func (st *stage) suspend(p *pipe, wait pipeWait, wake context.Context) {
+	st.waitCtx = wake
 	st.events <- stageEvent{wait: wait, pipe: p}
 	<-st.resume
+	st.waitCtx = nil
 }
 
 type pipeReader struct{ pipe *pipe }
@@ -256,16 +271,18 @@ func (w pipeWriter) Write(data []byte) (int, error) {
 // flush waits until the later stages have read everything written so far.
 func (w pipeWriter) flush() error {
 	p := w.pipe
-	for !p.readerDone {
+	for {
 		if err := p.stopError(); err != nil {
 			return err
+		}
+		if p.readerDone {
+			return ErrBrokenPipe
 		}
 		if p.undrained() == nil {
 			return nil
 		}
 		p.block(waitDrain)
 	}
-	return ErrBrokenPipe
 }
 
 // Flush gives the later stages of a pipeline their turn to read what the
@@ -306,10 +323,12 @@ type stage struct {
 	started, done bool
 	wait          pipeWait // what a suspended stage waits for
 	waitPipe      *pipe
+	waitCtx       context.Context // an expired command can resume before the pipe is ready
 	resume        chan struct{}   // the scheduler hands control to the stage
 	events        chan stageEvent // the stage hands control back
 	slice         int             // budget.used when the stage last got control
-	// cancel ends the stage's context, when the stage finishes or is to end.
+	// ctx follows the active command, including a nested timeout. cancel
+	// always ends the entire stage when it finishes or is to end.
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -424,7 +443,7 @@ func (run *pipelineRun) schedule() {
 			run.advance(st)
 			continue
 		}
-		outside, wait := run.waitingOutside()
+		outside, wait, wake := run.waitingOutside()
 		if outside == nil {
 			return
 		}
@@ -434,7 +453,7 @@ func (run *pipelineRun) schedule() {
 			run.stop(1, err)
 			continue
 		}
-		outside.block(wait)
+		run.outer.suspend(outside, wait, wake)
 	}
 }
 
@@ -459,20 +478,32 @@ func (run *pipelineRun) advance(st *stage) {
 // waitingOutside returns the pipe of an enclosing pipeline that the leftmost
 // stage waiting on one waits on, when no stage can run. It returns nil when
 // every stage has finished.
-func (run *pipelineRun) waitingOutside() (*pipe, pipeWait) {
+func (run *pipelineRun) waitingOutside() (*pipe, pipeWait, context.Context) {
 	unfinished := false
+	var outside *pipe
+	var wait pipeWait
+	// Wake the enclosing stage for the earliest deadline in this pipeline,
+	// even when a different stage chose the pipe we are waiting on.
+	wake := run.ctx
+	deadline, _ := wake.Deadline()
 	for _, st := range run.stages {
 		if st.done {
 			continue
 		}
 		unfinished = true
+		if d, ok := st.waitCtx.Deadline(); ok && (deadline.IsZero() || d.Before(deadline)) {
+			wake, deadline = st.waitCtx, d
+		}
 		p := st.waitPipe
 		if p != nil && st.wait == waitDrain {
 			p = p.undrained()
 		}
-		if p != nil && p.run != run {
-			return p, st.wait
+		if outside == nil && p != nil && p.run != run {
+			outside, wait = p, st.wait
 		}
+	}
+	if outside != nil {
+		return outside, wait, wake
 	}
 	if unfinished {
 		// Unreachable by the argument above. Stopping ends the stages,
@@ -482,7 +513,7 @@ func (run *pipelineRun) waitingOutside() (*pipe, pipeWait) {
 			run.advance(st)
 		}
 	}
-	return nil, waitNone
+	return nil, waitNone, nil
 }
 
 // stop records the error that stops the script and ends the stages that
@@ -490,6 +521,11 @@ func (run *pipelineRun) waitingOutside() (*pipe, pipeWait) {
 func (run *pipelineRun) stop(code int, err error) {
 	if run.stopped != nil {
 		return
+	}
+	// A timeout around this entire pipeline also interrupts stages waiting
+	// on an outer pipe. That pipe remains usable by the timeout's caller.
+	if expiry, ok := context.Cause(run.ctx).(*commandTimeout); ok && isContextInterruption(err) {
+		err = expiry
 	}
 	run.stopped, run.stoppedCode = err, code
 	for _, st := range run.stages {
@@ -507,7 +543,7 @@ func (run *pipelineRun) next() *stage {
 			// As before pipelines streamed, no stage starts after an
 			// error that stops the script.
 			run.finish(st)
-		case !st.started, run.stopped != nil, st.wait == waitNone, st.waitPipe.ready(st.wait):
+		case !st.started, run.stopped != nil, st.wait == waitNone, st.waitCtx.Err() != nil, st.waitPipe.ready(st.wait):
 			return st
 		}
 	}
@@ -605,7 +641,7 @@ func (st *stage) output() *pipe {
 // timeSlice gives the later stages a turn when the running stage, or a stage
 // around it, has had control for pipeSliceSteps steps and has output on its
 // way.
-func (st *stage) timeSlice(used int) {
+func (st *stage) timeSlice(used int) error {
 	for s := st; s != nil; s = s.run.outer {
 		if used-s.slice < pipeSliceSteps {
 			continue
@@ -613,6 +649,10 @@ func (st *stage) timeSlice(used int) {
 		s.slice = used
 		if p := s.output(); p != nil && p.undrained() != nil && p.stopError() == nil {
 			p.block(waitDrain)
+			if err := st.stopError(); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }

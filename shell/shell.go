@@ -78,6 +78,7 @@ func New() *Engine {
 		maps.Copy(engine.Commands, commands)
 	}
 	engine.Commands["help"] = engine.help
+	engine.Commands["timeout"] = timeoutCommand
 	return engine
 }
 
@@ -520,6 +521,11 @@ func (w *checkedWriter) Write(p []byte) (int, error) {
 	n, err := w.writer.Write(p)
 	if err == nil && n < len(p) {
 		err = io.ErrShortWrite
+	}
+	// A pipe can interrupt just the command using this stream. Its caller
+	// can still write here after handling the timeout status.
+	if _, expired := err.(*commandTimeout); expired {
+		return n, err
 	}
 	if isBrokenPipe(err) {
 		w.refused++
