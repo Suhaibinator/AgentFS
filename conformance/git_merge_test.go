@@ -3,6 +3,7 @@
 package conformance
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,12 +106,8 @@ func TestGitMergeCommits(t *testing.T) {
 		lines := map[int]string{0: "func alpha(x int) {   ", 14: "func beta_with_a_name_longer_than_forty_bytes(y int) {"}
 		with := func(edits map[int]string) []byte {
 			all := map[int]string{}
-			for k, v := range lines {
-				all[k] = v
-			}
-			for k, v := range edits {
-				all[k] = v
-			}
+			maps.Copy(all, lines)
+			maps.Copy(all, edits)
 			return []byte(numbered(32, all))
 		}
 		g.publish("base", map[string]string{"code": string(with(nil))})

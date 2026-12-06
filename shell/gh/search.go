@@ -41,7 +41,7 @@ func SanitizeSearch(query string) (string, error) {
 			b.WriteRune(' ')
 		}
 	}
-	for _, token := range strings.Fields(b.String()) {
+	for token := range strings.FieldsSeq(b.String()) {
 		name, _, ok := strings.Cut(token, ":")
 		if !ok {
 			continue

@@ -370,7 +370,7 @@ func (p *Provider) moreIssueComments(ctx context.Context, wire *gqlIssue) error 
 	}
 }`
 	cursor := wire.Comments.PageInfo.EndCursor
-	for page := 0; page < maxIssuePages; page++ {
+	for range maxIssuePages {
 		var response struct {
 			Node struct {
 				Comments gqlComments `json:"comments"`
@@ -396,7 +396,7 @@ func (p *Provider) moreClosingPullRequests(ctx context.Context, wire *gqlIssue) 
 	}
 }`
 	cursor := wire.ClosedBy.PageInfo.EndCursor
-	for page := 0; page < maxIssuePages; page++ {
+	for range maxIssuePages {
 		var response struct {
 			Node gqlIssue `json:"node"`
 		}
@@ -442,7 +442,7 @@ func (p *Provider) issueProjectItems(ctx context.Context, owner, name string, nu
 	items := []scm.IssueProjectItem{}
 	total := 0
 	variables := map[string]any{"owner": owner, "name": name, "number": number, "endCursor": nil}
-	for page := 0; page < maxIssuePages; page++ {
+	for range maxIssuePages {
 		var response struct {
 			Repository struct {
 				Issue struct {
@@ -801,7 +801,7 @@ func checkSearchGrouping(s string) error {
 
 // searchHasStateClause ports gh's QueryHasStateClause.
 func searchHasStateClause(search string) bool {
-	for _, arg := range strings.Fields(search) {
+	for arg := range strings.FieldsSeq(search) {
 		if arg == "is:closed" || arg == "is:merged" || arg == "state:closed" || arg == "state:merged" ||
 			strings.HasPrefix(arg, "merged:") || strings.HasPrefix(arg, "closed:") {
 			return true

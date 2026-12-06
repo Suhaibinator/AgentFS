@@ -109,7 +109,7 @@ diff --cc nl
 func TestGitCoalesceLost(t *testing.T) {
 	lost := func(texts string, parents uint64) []gitLostLine {
 		var out []gitLostLine
-		for _, text := range strings.Split(texts, ",") {
+		for text := range strings.SplitSeq(texts, ",") {
 			out = append(out, gitLostLine{text, parents})
 		}
 		return out

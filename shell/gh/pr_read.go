@@ -189,7 +189,7 @@ func checkSearchValue(flag, value string) error {
 
 // queryHasStateClause ports gh's shared.QueryHasStateClause.
 func queryHasStateClause(query string) bool {
-	for _, arg := range strings.Fields(query) {
+	for arg := range strings.FieldsSeq(query) {
 		arg = strings.Trim(arg, "\"'")
 		if arg == "is:closed" || arg == "is:merged" || arg == "state:closed" || arg == "state:merged" ||
 			strings.HasPrefix(arg, "merged:") || strings.HasPrefix(arg, "closed:") {
