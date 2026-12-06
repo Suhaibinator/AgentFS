@@ -99,7 +99,7 @@ func TestIssueTrackerAgainstFake(t *testing.T) {
 	}
 
 	// Listing pages through results and stops at Since.
-	for i := 0; i < 120; i++ {
+	for range 120 {
 		server.AddIssue(repo, "bulk", "")
 	}
 	list, err := provider.ListIssues(ctx, "octo/hello", scm.IssueListOptions{State: "all", Limit: 150})

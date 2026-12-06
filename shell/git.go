@@ -472,8 +472,8 @@ func (r gitRepo) untrackedEntries(ctx context.Context, files []string) ([]string
 		seen[entry] = true
 		// A directory that replaces a file still in the index is not listed:
 		// git matches the entry against the index without its slash.
-		if strings.HasSuffix(entry, "/") {
-			if _, index, _, err := r.files(ctx, strings.TrimSuffix(entry, "/")); err != nil {
+		if before, ok := strings.CutSuffix(entry, "/"); ok {
+			if _, index, _, err := r.files(ctx, before); err != nil {
 				return nil, err
 			} else if index.found {
 				continue

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -117,7 +118,7 @@ func foldPOSIXBracket(class string, dialect posixDialect) string {
 			ranges = append(ranges, next)
 		}
 		ranges = append(ranges, r)
-		sort.Slice(ranges, func(i, j int) bool { return ranges[i] < ranges[j] })
+		slices.Sort(ranges)
 		members := ranges
 		ranges = make([]rune, 0, len(members)*2)
 		for _, member := range members {

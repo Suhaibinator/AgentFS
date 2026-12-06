@@ -58,8 +58,7 @@ func touch(ctx context.Context, call *Call) error {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isLimitError(err) {
 			return err
 		}
-		var pathError *fs.PathError
-		if errors.As(err, &pathError) {
+		if pathError, ok := errors.AsType[*fs.PathError](err); ok {
 			err = pathError.Err
 		}
 		reason := err.Error()

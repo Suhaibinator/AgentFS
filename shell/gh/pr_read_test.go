@@ -321,7 +321,7 @@ func TestPRChecksDeduplicates(t *testing.T) {
 func TestPRChecksPagination(t *testing.T) {
 	e := newTestEnv(t)
 	one, _, _ := seedPulls(e)
-	for i := 0; i < 150; i++ {
+	for i := range 150 {
 		e.server.AddCheck(e.repo, one.HeadSHA, fakegithub.Check{Name: "job" + strings.Repeat("x", i%3) + string(rune('a'+i%26)) + string(rune('a'+i/26)), Status: "COMPLETED", Conclusion: "SUCCESS"})
 	}
 	e.expect("gh pr checks 1 --json name --jq length", "150\n", "", 0)
@@ -375,7 +375,7 @@ Requesting a code review from you
 
 func TestPRStatusMoreAndClosed(t *testing.T) {
 	e := newTestEnv(t)
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		e.server.AddPull(e.repo, "b"+string(rune('a'+i)), "Change", "")
 	}
 	current := e.server.AddPull(e.repo, "feature", "Done", "")

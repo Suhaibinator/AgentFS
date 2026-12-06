@@ -17,7 +17,7 @@ import (
 func TestPullRequestReaderList(t *testing.T) {
 	server, provider := fakeForge(t)
 	repo := server.AddRepo("octo", "hello")
-	for i := 0; i < 150; i++ {
+	for i := range 150 {
 		server.AddPull(repo, fmt.Sprintf("b%d", i), fmt.Sprintf("Change %d", i), "")
 	}
 	ctx := context.Background()
@@ -113,7 +113,7 @@ func TestPullRequestReaderView(t *testing.T) {
 	server, provider := fakeForge(t)
 	repo := server.AddRepo("octo", "hello")
 	pr := server.AddPull(repo, "feature", "Feature", "Body")
-	for i := 0; i < 130; i++ {
+	for i := range 130 {
 		server.AddComment(repo, pr.Number, "hubot", fmt.Sprintf("comment %d", i))
 		server.AddReview(repo, pr.Number, "hubot", "COMMENTED", fmt.Sprintf("review %d", i))
 	}
@@ -168,7 +168,7 @@ func TestPullRequestReaderDiffAndFiles(t *testing.T) {
 	repo := server.AddRepo("octo", "hello")
 	pr := server.AddPull(repo, "feature", "Feature", "")
 	pr.Diff, pr.Patch = "diff --git a/x b/x\n+1\n", "From abc\n"
-	for i := 0; i < 120; i++ {
+	for i := range 120 {
 		pr.Files = append(pr.Files, fakegithub.PullFile{Path: fmt.Sprintf("f%03d", i), Additions: i, Status: "added"})
 	}
 	ctx := context.Background()

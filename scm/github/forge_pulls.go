@@ -702,7 +702,7 @@ func groupKeywords(keywords string) (string, error) {
 		return "", err
 	}
 	operator := strings.ContainsAny(keywords, "()")
-	for _, word := range strings.Fields(keywords) {
+	for word := range strings.FieldsSeq(keywords) {
 		switch strings.ToUpper(strings.Trim(word, "\"'")) {
 		case "OR", "AND", "NOT":
 			operator = true
@@ -997,7 +997,7 @@ func (p *Provider) PullRequestChecks(ctx context.Context, repo string, number in
 	}
 	var checks []scm.Check
 	cursor := ""
-	for page := 0; page < nestedPageLimit; page++ {
+	for range nestedPageLimit {
 		batch, next, err := p.checksPage(ctx, owner, name, number, cursor, true)
 		if err != nil {
 			return nil, err

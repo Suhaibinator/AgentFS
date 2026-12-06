@@ -143,7 +143,7 @@ func buildRoot() *node {
 func ensure(path string) *node { return ensureIn(root, path) }
 
 func ensureIn(n *node, path string) *node {
-	for _, name := range strings.Fields(path) {
+	for name := range strings.FieldsSeq(path) {
 		c := n.child(name)
 		if c == nil {
 			c = &node{name: name, parent: n}
