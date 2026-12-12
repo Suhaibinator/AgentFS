@@ -868,7 +868,8 @@ func (r gitRepo) printCommit(id, message string, parents []string, author scm.Si
 	if len(parents) > 1 {
 		text.WriteString("Merge:")
 		for _, parent := range parents {
-			text.WriteString(" " + gitAbbrev(parent))
+			text.WriteString(" ")
+			text.WriteString(gitAbbrev(parent))
 		}
 		text.WriteString("\n")
 	}

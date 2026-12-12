@@ -504,7 +504,8 @@ func gitDumpCombined(out io.Writer, lines []gitCombinedLine, n int) {
 				}
 			}
 			if last > 0 {
-				text.WriteString(" " + heading[:last])
+				text.WriteString(" ")
+				text.WriteString(heading[:last])
 			}
 		}
 		text.WriteByte('\n')
