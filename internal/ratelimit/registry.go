@@ -159,29 +159,38 @@ func (r *Registry) limits(p Policy) Limits {
 
 type waitDeadlineKey struct{}
 
-// WithWaitDeadline returns a context whose requests decide whether a wait
-// fits against deadline instead of the context's own deadline. The shell
-// sets the script's deadline: a rate limit that the script cannot wait out
-// stops it, so that the host replays it, while a command that timeout gives
-// a shorter deadline waits for a limit the script could wait out, and ends
-// with its own deadline like any other slow command. The wait itself still
-// ends with the context.
-func WithWaitDeadline(ctx context.Context, deadline time.Time) context.Context {
-	return context.WithValue(ctx, waitDeadlineKey{}, deadline)
+type waitDeadlines struct {
+	command, script time.Time
+}
+
+// WithCommandTimeout gives a shell utility a local timer. A rate-limit wait
+// that fits the script can run until this timer expires. An earlier deadline
+// imposed by the HTTP client still governs whether the wait can start.
+func WithCommandTimeout(parent context.Context, duration time.Duration, cause error) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeoutCause(parent, duration, cause)
+	command, _ := ctx.Deadline()
+	script, ok := waitDeadline(parent)
+	if ok && command.Before(script) {
+		ctx = context.WithValue(ctx, waitDeadlineKey{}, waitDeadlines{command, script})
+	}
+	return ctx, cancel
+}
+
+func waitDeadline(ctx context.Context) (time.Time, bool) {
+	deadline, ok := ctx.Deadline()
+	if limits, timed := ctx.Value(waitDeadlineKey{}).(waitDeadlines); timed && deadline.Equal(limits.command) {
+		return limits.script, true
+	}
+	return deadline, ok
 }
 
 // fits reports whether a wait of d can be made without passing MaxWait or
-// coming within Margin of the deadline set by WithWaitDeadline, or else of
-// ctx's deadline.
+// coming within Margin of the applicable request deadline.
 func (r *Registry) fits(ctx context.Context, d time.Duration) bool {
 	if d > r.MaxWait {
 		return false
 	}
-	deadline, ok := ctx.Value(waitDeadlineKey{}).(time.Time)
-	if !ok {
-		deadline, ok = ctx.Deadline()
-	}
-	if ok && time.Until(deadline)-r.Margin < d {
+	if deadline, ok := waitDeadline(ctx); ok && time.Until(deadline)-r.Margin < d {
 		return false
 	}
 	return true

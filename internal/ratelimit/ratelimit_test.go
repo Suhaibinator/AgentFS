@@ -601,9 +601,10 @@ func TestWaitDeadlineDecidesWhetherAWaitFits(t *testing.T) {
 		{4 * time.Second, 3 * time.Second, false},
 	} {
 		reg, clock := testRegistry()
-		ctx, cancel := context.WithTimeout(WithRegistry(context.Background(), reg), time.Second)
+		parent, stop := context.WithTimeout(WithRegistry(t.Context(), reg), test.script)
+		defer stop()
+		ctx, cancel := WithCommandTimeout(parent, time.Second, context.DeadlineExceeded)
 		defer cancel()
-		ctx = WithWaitDeadline(ctx, time.Now().Add(test.script))
 		upstream := &script{responses: []func(*http.Request) *http.Response{
 			reply(http.StatusTooManyRequests, headers("Retry-After", strconv.Itoa(int(test.retryAfter.Seconds()))), ""),
 		}}

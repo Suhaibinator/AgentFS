@@ -15,6 +15,7 @@ import (
 
 	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 	"github.com/Suhaibinator/AgentFS/scm"
+	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
 func TestTimeoutDuration(t *testing.T) {
@@ -218,6 +219,71 @@ func TestTimeoutBlockedReader(t *testing.T) {
 	})
 }
 
+type slowAppendProvider struct {
+	scm.Provider
+	delay time.Duration
+}
+
+func (p slowAppendProvider) ReadFile(ctx context.Context, repo, commit, path string) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(p.delay):
+		return p.Provider.ReadFile(ctx, repo, commit, path)
+	}
+}
+
+func TestTimeoutAppend(t *testing.T) {
+	for _, tc := range []struct {
+		script  string
+		delay   time.Duration
+		elapsed time.Duration
+		data    string
+	}{
+		{"timeout 1 echo late >>file.txt || echo recovered-$?", time.Minute, time.Second, "base\n"},
+		{"true | timeout 1 echo late >>file.txt || echo recovered-$?", 3 * time.Second, time.Second, "base\n"},
+		// A later command can retry the append through the same redirect.
+		{"{ timeout 1 echo late || echo recovered-$? >&2; echo after; } >>file.txt", 3 * time.Second, 4 * time.Second, "base\nafter\n"},
+		{"{ true | timeout 1 echo late || echo recovered-$? >&2; echo after; } >>file.txt", 3 * time.Second, 4 * time.Second, "base\nafter\n"},
+	} {
+		t.Run(tc.script, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base, provider, _ := gitFixture(t)
+				files, err := vfs.Open(base.State, map[string]scm.Provider{"memory": slowAppendProvider{provider, tc.delay}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var output bytes.Buffer
+				start := time.Now()
+				status, err := New().Run(t.Context(), files, tc.script, &output, &output)
+				elapsed := time.Since(start)
+				if err != nil || status != 0 || elapsed != tc.elapsed || output.String() != "recovered-124\n" {
+					t.Fatalf("status %d, error %v after %v, output %q", status, err, elapsed, &output)
+				}
+				if data, err := base.ReadFile(t.Context(), "file.txt"); err != nil || string(data) != tc.data {
+					t.Fatalf("file %q, error %v, want %q", data, err, tc.data)
+				}
+			})
+		})
+	}
+}
+
+func TestTimeoutDirectOutput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		writer := seqTestWriter(func(p []byte) (int, error) {
+			if out.Len() == 0 {
+				time.Sleep(2 * time.Second)
+			}
+			return out.Write(p)
+		})
+		status, err := New().Run(t.Context(), syntaxWorkspace(t), "timeout 1 ls -1 || echo recovered-$?", writer, &diag)
+		if err != nil || status != 0 || out.String() != "a.txt\nrecovered-124\n" || diag.Len() != 0 {
+			t.Fatalf("status %d, error %v, output %q, diagnostic %q", status, err, &out, &diag)
+		}
+	})
+}
+
 // A rate limit that the script could wait out, but the timed command cannot,
 // ends the command with status 124 at its deadline rather than stopping the
 // whole script for the host to replay.
@@ -227,12 +293,16 @@ func TestTimeoutRateLimitWait(t *testing.T) {
 		elapsed                    time.Duration
 		requests, status           int
 		wantErr                    error
+		clientTimeout              time.Duration
 	}{
-		{"timeout 2 push || echo retry-later", "3", "retry-later\n", 2 * time.Second, 1, 0, nil},
-		{"timeout 5 push", "3", "pushed\n", 3 * time.Second, 2, 0, nil},
-		{"push", "3", "pushed\n", 3 * time.Second, 2, 0, nil},
-		{"timeout 2 push || echo unreachable", "600", "", 0, 1, 1, scm.ErrRateLimited},
-		{"timeout 2 push || echo unreachable", "29", "", 0, 1, 1, scm.ErrRateLimited},
+		{"timeout 2 push || echo retry-later", "3", "retry-later\n", 2 * time.Second, 1, 0, nil, 0},
+		{"timeout 2 timeout 1 push", "3", "", time.Second, 1, 124, nil, 0},
+		{"timeout 5 push", "3", "pushed\n", 3 * time.Second, 2, 0, nil, 0},
+		{"push", "3", "pushed\n", 3 * time.Second, 2, 0, nil, 0},
+		{"timeout 2 push || echo unreachable", "600", "", 0, 1, 1, scm.ErrRateLimited, 0},
+		{"timeout 2 push || echo unreachable", "29", "", 0, 1, 1, scm.ErrRateLimited, 0},
+		{"push || echo unreachable", "3", "", 0, 1, 1, scm.ErrRateLimited, time.Second},
+		{"timeout 2 push || echo unreachable", "3", "", 0, 1, 1, scm.ErrRateLimited, time.Second},
 	} {
 		t.Run(tc.script+" after "+tc.retryAfter, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -246,6 +316,7 @@ func TestTimeoutRateLimitWait(t *testing.T) {
 					}
 					return resp, nil
 				})}, ratelimit.Options{Policy: ratelimit.GitLab})
+				client.Timeout = tc.clientTimeout
 				engine := New()
 				engine.Commands["push"] = func(ctx context.Context, c *Call) error {
 					req, err := http.NewRequestWithContext(ratelimit.WithRegistry(ctx, reg), http.MethodPost, "https://gitlab.test/api/v4/projects/1/repository/commits", http.NoBody)
@@ -262,6 +333,12 @@ func TestTimeoutRateLimitWait(t *testing.T) {
 				start := time.Now()
 				var out, diag bytes.Buffer
 				status, err := engine.Run(t.Context(), syntaxWorkspace(t), tc.script, &out, &diag)
+				if tc.clientTimeout > 0 {
+					limit, ok := errors.AsType[*scm.RateLimitError](err)
+					if !ok || !limit.RetryAt.Equal(start.Add(3*time.Second)) {
+						t.Fatalf("expected a rate limit with the original retry time, got %v", err)
+					}
+				}
 				if status != tc.status || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil) != (err == nil) ||
 					out.String() != tc.stdout || tc.wantErr == nil && diag.Len() != 0 || requests != tc.requests || time.Since(start) != tc.elapsed {
 					t.Fatalf("status %d, error %v, stdout %q, stderr %q, %d requests after %v",

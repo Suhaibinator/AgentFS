@@ -13,11 +13,21 @@ var ErrExecutionLimit = errors.New("shell execution limit exceeded")
 
 type stepBudget struct {
 	used, limit int
+	// ctx follows the active command outside pipelines. Inside a pipeline
+	// each stage keeps its own context across scheduler handoffs.
+	ctx context.Context
 	// running is the pipeline stage that has control, or nil outside
 	// pipelines, and stages counts those started and not finished. The
 	// budget is the one object every shell of a script shares.
 	running *stage
 	stages  int
+}
+
+func (b *stepBudget) ioContext() context.Context {
+	if b.running != nil {
+		return b.running.ctx
+	}
+	return b.ctx
 }
 
 func (b *stepBudget) take(ctx context.Context) error {
@@ -152,7 +162,7 @@ func (r *runner) expansion(call *Call) expansion {
 			maps.Copy(child.fsys.State.Env, assigned)
 			buffer := &limitedBuffer{limit: r.limit}
 			io := call.streams()
-			io.stdout = checked(buffer)
+			io.stdout = &checkedWriter{writer: buffer, budget: r.budget}
 			code, err := child.list(ctx, body, io, status, false)
 			code, err = subshellStatus(code, err)
 			return buffer.String(), code, errors.Join(err, io.stdout.err, writeFailure(io.stderr))

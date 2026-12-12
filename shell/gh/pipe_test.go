@@ -1,9 +1,35 @@
 package gh
 
 import (
+	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
+
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
+	"github.com/Suhaibinator/AgentFS/scm/github"
 )
+
+type stalledTransport struct{}
+
+func (stalledTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestGhTimeoutIsSilent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEnv(t)
+		e.ctx = ratelimit.WithRegistry(e.ctx, ratelimit.NewRegistry())
+		provider, err := github.New(e.server.APIURL, "test", &http.Client{Transport: stalledTransport{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.provider = provider
+		e.expect("timeout 1 gh pr list", "", "", 124)
+		e.expect("timeout 1 gh auth status 2>/report || cat /report", "", "", 0)
+	})
+}
 
 // gh into a reader that stops early ends as a utility does: without a
 // diagnostic, and with status 141 for pipefail to show.

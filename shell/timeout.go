@@ -9,6 +9,8 @@ import (
 	"math/big"
 	"strings"
 	"time"
+
+	"github.com/Suhaibinator/AgentFS/internal/ratelimit"
 )
 
 // Each invocation has its own cause, including nested timeout commands.
@@ -19,6 +21,17 @@ func (*commandTimeout) Unwrap() error   { return context.DeadlineExceeded }
 
 func isContextInterruption(err error) bool {
 	return !isLimitError(err) && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))
+}
+
+// A command timeout interrupts this use of a shared writer. Return the
+// specific cause so checkedWriter leaves the stream usable for recovery.
+func commandExpiry(ctx context.Context) error {
+	if ctx.Err() != nil {
+		if expiry, ok := context.Cause(ctx).(*commandTimeout); ok {
+			return expiry
+		}
+	}
+	return nil
 }
 
 func timeoutCommand(parent context.Context, c *Call) error {
@@ -45,15 +58,18 @@ func timeoutCommand(parent context.Context, c *Call) error {
 	if duration > 0 {
 		expiry = &commandTimeout{duration}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeoutCause(parent, duration, expiry)
+		ctx, cancel = ratelimit.WithCommandTimeout(parent, duration, expiry)
 		defer cancel()
-		// Pipe I/O has no context parameter. The scheduler lends this
-		// stage to the timed utility until it returns.
-		if st := c.shell.budget.running; st != nil {
-			previous := st.ctx
-			st.ctx = ctx
-			defer func() { st.ctx = previous }()
+		// Writers can be shared across commands and pipeline stages.
+		// Bind I/O to the timed utility only while it has control.
+		budget := c.shell.budget
+		active := &budget.ctx
+		if st := budget.running; st != nil {
+			active = &st.ctx
 		}
+		previous := *active
+		*active = ctx
+		defer func() { *active = previous }()
 	}
 	status, err := timeoutTarget(ctx, c, args[1:])
 	if parent.Err() != nil {
