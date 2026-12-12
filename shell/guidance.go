@@ -20,6 +20,7 @@ func usageErrorf(format string, args ...any) error {
 
 var commandForms = map[string]string{
 	"help":        "help [COMMAND|syntax]",
+	"timeout":     "timeout [--] DURATION COMMAND [ARG...]",
 	"pwd":         "pwd [-LP]",
 	"cd":          "cd [-LP] [PATH|-]",
 	"ls":          "ls [-1aAdl] [PATH ...]",

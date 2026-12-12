@@ -78,6 +78,7 @@ func New() *Engine {
 		maps.Copy(engine.Commands, commands)
 	}
 	engine.Commands["help"] = engine.help
+	engine.Commands["timeout"] = timeoutCommand
 	return engine
 }
 
@@ -159,7 +160,12 @@ func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, statu
 	runCtx, abort := context.WithCancelCause(runCtx)
 	defer abort(nil)
 	runCtx = scm.WithRateLimitHandler(runCtx, func(err *scm.RateLimitError) { abort(err) })
-	out, diagnostics := &checkedWriter{writer: stdout}, &checkedWriter{writer: stderr}
+	budget := &stepBudget{ctx: runCtx, limit: e.MaxSteps}
+	if budget.limit <= 0 {
+		budget.limit = defaultMaxSteps
+	}
+	out := &checkedWriter{writer: stdout, budget: budget}
+	diagnostics := &checkedWriter{writer: stderr, budget: budget}
 	pipelines, err := parse(script)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
 		return 1, false, ctxErr
@@ -172,11 +178,7 @@ func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, statu
 	if limit <= 0 {
 		limit = defaultIntermediateBytes
 	}
-	steps := e.MaxSteps
-	if steps <= 0 {
-		steps = defaultMaxSteps
-	}
-	r := &runner{engine: e, fsys: fsys, limit: limit, budget: &stepBudget{limit: steps}, parsed: make(map[string]*functionDefinition)}
+	r := &runner{engine: e, fsys: fsys, limit: limit, budget: budget, parsed: make(map[string]*functionDefinition)}
 	status, err = r.list(runCtx, pipelines, streams{stdin: &scriptInput{engine: e}, stdout: out, stderr: diagnostics}, status, false)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
 		return 1, false, ctxErr
@@ -357,7 +359,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			filePath := fsys.Abs(target)
 			file := files[filePath]
 			if file == nil {
-				file = &redirectFile{ctx: ctx, fs: fsys, path: filePath, limit: r.limit}
+				file = &redirectFile{budget: r.budget, fs: fsys, path: filePath, limit: r.limit}
 				files[filePath] = file
 				redirections = append(redirections, file)
 			}
@@ -501,6 +503,9 @@ func report(stderr io.Writer, name string, err error) (int, error) {
 type checkedWriter struct {
 	writer io.Writer
 	err    error
+	// Direct output and substitution buffers need an explicit deadline
+	// check. Pipes and file redirects check it as part of the write.
+	budget *stepBudget
 	// refused counts the writes that failed because a pipeline's reader
 	// had finished.
 	refused int
@@ -517,9 +522,19 @@ func (w *checkedWriter) Write(p []byte) (int, error) {
 		}
 		return 0, w.err
 	}
+	if w.budget != nil {
+		if err := commandExpiry(w.budget.ioContext()); err != nil {
+			return 0, err
+		}
+	}
 	n, err := w.writer.Write(p)
 	if err == nil && n < len(p) {
 		err = io.ErrShortWrite
+	}
+	// A timeout can interrupt just the command using this stream. Its caller
+	// can still write here after handling the timeout status.
+	if _, expired := err.(*commandTimeout); expired {
+		return n, err
 	}
 	if isBrokenPipe(err) {
 		w.refused++
@@ -599,12 +614,12 @@ func inputPosition(stdin io.Reader) func(processed int64) {
 }
 
 type redirectFile struct {
-	ctx   context.Context
-	fs    *vfs.FS
-	path  string
-	limit int
-	data  []byte
-	dirty bool
+	budget *stepBudget
+	fs     *vfs.FS
+	path   string
+	limit  int
+	data   []byte
+	dirty  bool
 }
 
 type redirectWriter struct {
@@ -618,9 +633,16 @@ func (w *redirectWriter) Write(data []byte) (int, error) {
 		return 0, nil
 	}
 	file := w.file
+	ctx := file.budget.ioContext()
+	if err := commandExpiry(ctx); err != nil {
+		return 0, err
+	}
 	if w.append {
 		if !file.dirty {
-			previous, err := file.fs.ReadFile(file.ctx, file.path)
+			previous, err := file.fs.ReadFile(ctx, file.path)
+			if expiry := commandExpiry(ctx); expiry != nil {
+				return 0, expiry
+			}
 			if err != nil {
 				return 0, err
 			}

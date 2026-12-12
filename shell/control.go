@@ -13,11 +13,21 @@ var ErrExecutionLimit = errors.New("shell execution limit exceeded")
 
 type stepBudget struct {
 	used, limit int
+	// ctx follows the active command outside pipelines. Inside a pipeline
+	// each stage keeps its own context across scheduler handoffs.
+	ctx context.Context
 	// running is the pipeline stage that has control, or nil outside
 	// pipelines, and stages counts those started and not finished. The
 	// budget is the one object every shell of a script shares.
 	running *stage
 	stages  int
+}
+
+func (b *stepBudget) ioContext() context.Context {
+	if b.running != nil {
+		return b.running.ctx
+	}
+	return b.ctx
 }
 
 func (b *stepBudget) take(ctx context.Context) error {
@@ -33,7 +43,7 @@ func (b *stepBudget) take(ctx context.Context) error {
 		if err := st.stopError(); err != nil {
 			return err
 		}
-		st.timeSlice(b.used)
+		return st.timeSlice(b.used)
 	}
 	return nil
 }
@@ -92,6 +102,23 @@ func (r *runner) subshell() (*runner, func()) {
 	return &child, func() { state.Cwd, state.Env, state.Functions = cwd, env, functions }
 }
 
+// invokeUtility runs an already expanded command in its own shell state,
+// sharing the script's filesystem, budgets and streams. Like an external
+// utility, find -exec and timeout look up the target without shell functions.
+func (c *Call) invokeUtility(ctx context.Context, args []string) (int, error) {
+	if err := c.shell.budget.take(ctx); err != nil {
+		return 1, err
+	}
+	child, restore := c.shell.subshell()
+	defer restore()
+	if err := child.enter(); err != nil {
+		return 1, err
+	}
+	call := *c
+	call.shell, call.Args = child, args
+	return subshellStatus(child.engine.invoke(ctx, &call))
+}
+
 func subshellStatus(code int, err error) (int, error) {
 	if isLimitError(err) {
 		return 1, err
@@ -135,7 +162,7 @@ func (r *runner) expansion(call *Call) expansion {
 			maps.Copy(child.fsys.State.Env, assigned)
 			buffer := &limitedBuffer{limit: r.limit}
 			io := call.streams()
-			io.stdout = checked(buffer)
+			io.stdout = &checkedWriter{writer: buffer, budget: r.budget}
 			code, err := child.list(ctx, body, io, status, false)
 			code, err = subshellStatus(code, err)
 			return buffer.String(), code, errors.Join(err, io.stdout.err, writeFailure(io.stderr))

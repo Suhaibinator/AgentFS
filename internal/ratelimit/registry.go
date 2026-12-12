@@ -157,13 +157,40 @@ func (r *Registry) limits(p Policy) Limits {
 	return l
 }
 
+type waitDeadlineKey struct{}
+
+type waitDeadlines struct {
+	command, script time.Time
+}
+
+// WithCommandTimeout gives a shell utility a local timer. A rate-limit wait
+// that fits the script can run until this timer expires. An earlier deadline
+// imposed by the HTTP client still governs whether the wait can start.
+func WithCommandTimeout(parent context.Context, duration time.Duration, cause error) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeoutCause(parent, duration, cause)
+	command, _ := ctx.Deadline()
+	script, ok := waitDeadline(parent)
+	if ok && command.Before(script) {
+		ctx = context.WithValue(ctx, waitDeadlineKey{}, waitDeadlines{command, script})
+	}
+	return ctx, cancel
+}
+
+func waitDeadline(ctx context.Context) (time.Time, bool) {
+	deadline, ok := ctx.Deadline()
+	if limits, timed := ctx.Value(waitDeadlineKey{}).(waitDeadlines); timed && deadline.Equal(limits.command) {
+		return limits.script, true
+	}
+	return deadline, ok
+}
+
 // fits reports whether a wait of d can be made without passing MaxWait or
-// coming within Margin of ctx's deadline.
+// coming within Margin of the applicable request deadline.
 func (r *Registry) fits(ctx context.Context, d time.Duration) bool {
 	if d > r.MaxWait {
 		return false
 	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline)-r.Margin < d {
+	if deadline, ok := waitDeadline(ctx); ok && time.Until(deadline)-r.Margin < d {
 		return false
 	}
 	return true
