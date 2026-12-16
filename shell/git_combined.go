@@ -146,11 +146,14 @@ func gitCombinedPatch(out io.Writer, p gitCombinedPath) {
 	result := gitLines(p.result.data)
 	cnt := len(result)
 	lines := make([]gitCombinedLine, cnt+2)
+	// All lines have the same number of parents. Share one backing array.
+	parentLines := make([]int, len(lines)*n)
 	for i := range lines {
 		if i < cnt {
 			lines[i].text = strings.TrimSuffix(result[i], "\n")
 		}
-		lines[i].parentLine = make([]int, n)
+		lines[i].parentLine = parentLines[:n:n]
+		parentLines = parentLines[n:]
 	}
 	for i, parent := range p.parents {
 		// A parent with the same content as an earlier one shares its diff.
