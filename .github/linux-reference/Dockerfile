@@ -3,7 +3,8 @@
 # suite compares AgentFS against the same tools in CI and on developer
 # machines. Hosted runner images can change their utilities (Ubuntu 26.04
 # ships uutils coreutils), so the base image is pinned by digest.
-FROM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28
+# Use the mirror to avoid Docker Hub rate limits on shared CI runners.
+FROM mirror.gcr.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28
 
 RUN apt-get update \
 	&& apt-get install --yes --no-install-recommends ripgrep tree \
