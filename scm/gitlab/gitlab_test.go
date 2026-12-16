@@ -97,6 +97,16 @@ func TestRESTReads(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(entries, wantEntries) {
 		t.Fatalf("ReadDir = %#v, %v", entries, err)
 	}
+	tree, err := provider.ListTree(ctx, "group/project", commit, "dir #1")
+	wantTree := []scm.TreeEntry{
+		{Name: "link", Mode: fs.ModeSymlink | 0o777, OID: "333333"},
+		{Name: "module", Mode: fs.ModeIrregular, OID: "444444"},
+		{Name: "tool", Mode: 0o755, OID: "111111"},
+		{Name: "z", Mode: fs.ModeDir | 0o755, OID: "222222"},
+	}
+	if err != nil || !reflect.DeepEqual(tree, wantTree) {
+		t.Fatalf("ListTree = %#v, %v; want %#v", tree, err, wantTree)
+	}
 	if contents, err := provider.ReadFile(ctx, "group/project", commit, "dir #1/a+b"); err != nil || !bytes.Equal(contents, file) {
 		t.Fatalf("ReadFile = %x, %v", contents, err)
 	}

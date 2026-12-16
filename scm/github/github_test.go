@@ -79,6 +79,22 @@ func TestPinnedLazyRead(t *testing.T) {
 	if len(requests) != 4 {
 		t.Fatalf("ReadDir made extra requests: %v", requests)
 	}
+	tree, err := provider.ListTree(ctx, "owner/repo", pin, "")
+	wantTree := []scm.TreeEntry{
+		{Name: "other", Mode: fs.ModeDir | 0o755, OID: "unneeded"},
+		{Name: "src", Mode: fs.ModeDir | 0o755, OID: "source"},
+	}
+	if err != nil || !reflect.DeepEqual(tree, wantTree) || len(requests) != 6 {
+		t.Fatalf("ListTree = %v, %v, requests = %v", tree, err, requests)
+	}
+	tree, err = provider.ListTree(ctx, "owner/repo", pin, "src")
+	wantTree = []scm.TreeEntry{
+		{Name: "link", Mode: fs.ModeSymlink | 0o777, OID: "unused"},
+		{Name: "script", Mode: 0o755, OID: "data"},
+	}
+	if err != nil || !reflect.DeepEqual(tree, wantTree) || len(requests) != 9 {
+		t.Fatalf("ListTree src = %v, %v, requests = %v", tree, err, requests)
+	}
 	content, err := provider.ReadFile(ctx, "owner/repo", pin, "src/script")
 	if err != nil || !reflect.DeepEqual(content, []byte{0, 255, 10}) {
 		t.Fatalf("ReadFile = %v, %v", content, err)

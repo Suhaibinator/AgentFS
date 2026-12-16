@@ -30,8 +30,9 @@ type Provider struct {
 }
 
 var (
-	_ scm.Provider  = (*Provider)(nil)
-	_ scm.TagLister = (*Provider)(nil)
+	_ scm.Provider   = (*Provider)(nil)
+	_ scm.TagLister  = (*Provider)(nil)
+	_ scm.TreeLister = (*Provider)(nil)
 )
 
 // New uses a Gitea API root, including any installation subpath and /api/v1.
@@ -233,17 +234,26 @@ func (p *Provider) directory(ctx context.Context, repo, commit, dir string) ([]t
 }
 
 func (p *Provider) ReadDir(ctx context.Context, repo, commit, dir string) ([]scm.Entry, error) {
+	entries, err := p.ListTree(ctx, repo, commit, dir)
+	if err != nil {
+		return nil, err
+	}
+	return scm.DirEntries(entries), nil
+}
+
+// ListTree lists the immediate children at a pinned commit with their Git object IDs.
+func (p *Provider) ListTree(ctx context.Context, repo, commit, dir string) ([]scm.TreeEntry, error) {
 	tree, err := p.directory(ctx, repo, commit, dir)
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]scm.Entry, 0, len(tree))
+	entries := make([]scm.TreeEntry, 0, len(tree))
 	for _, entry := range tree {
 		mode, err := entry.fileMode()
 		if err != nil {
 			return nil, err
 		}
-		entries = append(entries, scm.Entry{Name: entry.Path, Mode: mode})
+		entries = append(entries, scm.TreeEntry{Name: entry.Path, Mode: mode, OID: entry.SHA})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	return entries, nil
@@ -416,19 +426,7 @@ func (p *Provider) WithGitHTTP(repo string, config githttp.Config) error {
 		return err
 	}
 	config.ListTree = func(ctx context.Context, commit, dir string) ([]githttp.TreeEntry, error) {
-		tree, err := p.directory(ctx, repo, commit, dir)
-		if err != nil {
-			return nil, err
-		}
-		entries := make([]githttp.TreeEntry, 0, len(tree))
-		for _, entry := range tree {
-			mode, err := entry.fileMode()
-			if err != nil {
-				return nil, err
-			}
-			entries = append(entries, githttp.TreeEntry{Name: entry.Path, Mode: mode, OID: entry.SHA})
-		}
-		return entries, nil
+		return p.ListTree(ctx, repo, commit, dir)
 	}
 	if config.IsAncestor == nil {
 		config.IsAncestor = githttp.AncestorFromLog(func(ctx context.Context, tip string, limit int) ([]scm.Commit, error) {
