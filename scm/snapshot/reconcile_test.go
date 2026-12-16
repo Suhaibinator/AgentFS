@@ -301,6 +301,42 @@ func TestLeftOutFilesAreReadByBlobID(t *testing.T) {
 	})
 }
 
+// Entries come from three sources: a subtree that verified as archived,
+// files corrected during reconciliation, and directories omitted entirely.
+func TestArchiveTreeLookups(t *testing.T) {
+	committed := map[string]gitFile{
+		"src/run": {data: "run\n", mode: "100755"}, "src.c": {data: "src\n"},
+		"version": {data: "$Format:%H$"}, "docs/a.md": {data: "a\n"},
+	}
+	archived := without(committed, func(name string) bool { return name == "docs/a.md" })
+	archived["version"] = gitFile{data: "expanded"}
+	w := newWorld(t, committed, archived, worldOptions{})
+	w.requireAccepted(t)
+	for _, dir := range []string{"", "src", "docs"} {
+		tree, err := scm.ListTree(t.Context(), w.provider, "repo", w.pin, dir)
+		if err != nil || !slices.Equal(scm.DirEntries(tree), w.readDir(t, dir)) {
+			t.Fatalf("ListTree(%q) = %v, %v", dir, tree, err)
+		}
+		for i, entry := range tree {
+			name := path.Join(dir, entry.Name)
+			if entry.OID == "" || entry.OID != w.objects.ids[name] {
+				t.Fatalf("ID for %q = %q, want %q", name, entry.OID, w.objects.ids[name])
+			}
+			tree[i] = scm.TreeEntry{} // listing mutations must not affect the index
+			child, found, err := scm.LookupEntry(t.Context(), w.provider, "repo", w.pin, dir, entry.Name)
+			if err != nil || !found || child.Name != entry.Name || child.Mode != entry.Mode {
+				t.Fatalf("LookupEntry(%q) = %v, %v, %v", name, child, found, err)
+			}
+		}
+		if _, found, err := scm.LookupEntry(t.Context(), w.provider, "repo", w.pin, dir, "missing"); err != nil || found {
+			t.Fatalf("missing entry in %q: found %v, error %v", dir, found, err)
+		}
+	}
+	if w.base.reads != 0 || w.blobReads.Load() != 0 {
+		t.Fatalf("%d provider reads, %d blob reads", w.base.reads, w.blobReads.Load())
+	}
+}
+
 // A directory that the archive left out is listed from the verified tree,
 // and its files are read by blob ID, if the provider listed the whole tree.
 // Otherwise it is read through the wrapped provider, at no cost until then.
@@ -360,6 +396,12 @@ func TestLeftOutDirectories(t *testing.T) {
 			}
 			if got := w.readFile(t, "docs/deep/b.md"); got != "b\n" || w.base.reads != 1 || w.blobReads.Load() != 0 {
 				t.Fatalf("left-out file = %q after %d provider reads and %d blob requests", got, w.base.reads, w.blobReads.Load())
+			}
+			if entry, ok, err := scm.LookupEntry(t.Context(), w.provider, "repo", w.pin, "docs/deep", "b.md"); err != nil || !ok || entry.Name != "b.md" || w.base.reads != 2 {
+				t.Fatalf("left-out entry = %v, %v, %v after %d provider reads", entry, ok, err, w.base.reads)
+			}
+			if tree, err := scm.ListTree(t.Context(), w.provider, "repo", w.pin, "docs/deep"); err != nil || len(tree) != 1 || tree[0].Name != "b.md" || w.base.reads != 3 {
+				t.Fatalf("left-out listing = %v, %v after %d provider reads", tree, err, w.base.reads)
 			}
 		})
 	}

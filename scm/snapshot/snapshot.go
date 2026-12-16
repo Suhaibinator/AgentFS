@@ -130,7 +130,7 @@ type key struct {
 type tree struct {
 	key   key
 	size  int64
-	dirs  map[string][]scm.Entry
+	dirs  map[string][]scm.TreeEntry // verified entries sorted by name
 	files map[string][]byte
 	// blobs holds the blob IDs of the files that the commit's tree has and
 	// the archive does not serve, because it left them out or rewrote them.
@@ -427,22 +427,58 @@ func (p *provider) remember(k key, reason error) {
 	p.rejected[k] = p.rejections.PushFront(rejected{key: k, reason: reason})
 }
 
-func (p *provider) ReadDir(ctx context.Context, repo, commit, name string) ([]scm.Entry, error) {
+// archivedDir returns an immutable listing. A miss delegates to the wrapped
+// provider only if the archive or this part of it is unavailable.
+func (p *provider) archivedDir(ctx context.Context, repo, commit, dir string) ([]scm.TreeEntry, bool, error) {
 	if err := p.check(ctx, repo); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if archived := p.get(key{repo: repo, commit: commit}); archived != nil {
-		if name != "" && !validPath(name) {
-			return nil, fs.ErrInvalid
+		if dir != "" && !validPath(dir) {
+			return nil, false, fs.ErrInvalid
 		}
-		if entries, ok := archived.dirs[name]; ok {
-			return slices.Clone(entries), nil
+		if entries, ok := archived.dirs[dir]; ok {
+			return entries, true, nil
 		}
-		if !archived.leftOut(name) {
-			return nil, fs.ErrNotExist
+		if !archived.leftOut(dir) {
+			return nil, false, fs.ErrNotExist
 		}
 	}
-	return p.Provider.ReadDir(ctx, repo, commit, name)
+	return nil, false, nil
+}
+
+func (p *provider) ReadDir(ctx context.Context, repo, commit, dir string) ([]scm.Entry, error) {
+	entries, ok, err := p.archivedDir(ctx, repo, commit, dir)
+	if err != nil || ok {
+		return scm.DirEntries(entries), err
+	}
+	return p.Provider.ReadDir(ctx, repo, commit, dir)
+}
+
+func (p *provider) ListTree(ctx context.Context, repo, commit, dir string) ([]scm.TreeEntry, error) {
+	entries, ok, err := p.archivedDir(ctx, repo, commit, dir)
+	if err != nil || ok {
+		return slices.Clone(entries), err
+	}
+	return scm.ListTree(ctx, p.Provider, repo, commit, dir)
+}
+
+// LookupEntry searches the verified listing without cloning the directory.
+func (p *provider) LookupEntry(ctx context.Context, repo, commit, dir, name string) (scm.Entry, bool, error) {
+	entries, ok, err := p.archivedDir(ctx, repo, commit, dir)
+	if err != nil {
+		return scm.Entry{}, false, err
+	}
+	if !ok {
+		return scm.LookupEntry(ctx, p.Provider, repo, commit, dir, name)
+	}
+	i, found := slices.BinarySearchFunc(entries, name, func(e scm.TreeEntry, name string) int {
+		return strings.Compare(e.Name, name)
+	})
+	if !found {
+		return scm.Entry{}, false, nil
+	}
+	return entries[i].Entry(), true, nil
 }
 
 func (p *provider) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {

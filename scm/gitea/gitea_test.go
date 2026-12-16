@@ -71,6 +71,15 @@ func TestPinnedTreeAndBlob(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(entries, want) {
 		t.Fatalf("root = %v, %v; want %v", entries, err, want)
 	}
+	tree, err := p.ListTree(ctx, repo, pin, "")
+	wantTree := []scm.TreeEntry{
+		{Name: "link", Mode: fs.ModeSymlink | 0o777, OID: "link-target"},
+		{Name: "run", Mode: 0o755, OID: "executable"},
+		{Name: "sub #dir", Mode: fs.ModeDir | 0o755, OID: "subtree"},
+	}
+	if err != nil || !reflect.DeepEqual(tree, wantTree) {
+		t.Fatalf("ListTree = %v, %v; want %v", tree, err, wantTree)
+	}
 	entries, err = p.ReadDir(ctx, repo, pin, "sub #dir")
 	if err != nil || !reflect.DeepEqual(entries, []scm.Entry{{Name: "binary?.txt", Mode: 0644}}) {
 		t.Fatalf("subdirectory = %v, %v", entries, err)

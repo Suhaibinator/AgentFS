@@ -149,6 +149,12 @@ func TestRecursiveSearchUsesVerifiedArchiveAndRespectsOverlay(t *testing.T) {
 	if _, err := provider.ReadDir(ctx, repo, pin, ""); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("cached directory after grant revocation: %v", err)
 	}
+	if _, _, err := scm.LookupEntry(ctx, provider, repo, pin, "", "nest"); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("cached entry after grant revocation: %v", err)
+	}
+	if _, err := scm.ListTree(ctx, provider, repo, pin, ""); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("cached tree after grant revocation: %v", err)
+	}
 	if _, err := provider.ReadFile(ctx, repo, pin, "nest.ext"); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("cached file after grant revocation: %v", err)
 	}

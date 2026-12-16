@@ -17,7 +17,8 @@ type cacheKey struct {
 type cacheItem struct {
 	key     cacheKey
 	content []byte
-	entries []Entry
+	entries []TreeEntry
+	byName  map[string]int
 	size    int
 }
 
@@ -32,14 +33,14 @@ type objectCache struct {
 	items map[cacheKey]*list.Element
 }
 
-// NewCache wraps immutable ReadFile and ReadDir operations. Call Resolve first
+// NewCache wraps immutable file and directory reads. Call Resolve first
 // and pass the pinned commit ID to these methods. Create a separate wrapper
 // for each provider and access scope. authorize must check that the caller
 // can read the entire repository on each access, including cache hits.
 // Other provider operations retain their original authorization behavior.
 //
-// maxBytes budgets content, names, keys and estimated bookkeeping. The cache
-// evicts least recently used entries and skips objects larger than its budget.
+// maxBytes budgets content, names, object IDs, keys and estimated bookkeeping.
+// The cache evicts least recently used entries and skips oversized objects.
 // A nil authorize disables the wrapper. A nonpositive budget disables storage
 // while still running the supplied check.
 func NewCache(provider Provider, maxBytes int, authorize func(context.Context, string) error) Provider {
@@ -109,22 +110,60 @@ func (c *objectCache) ReadFile(ctx context.Context, repo, commit, name string) (
 }
 
 func (c *objectCache) ReadDir(ctx context.Context, repo, commit, name string) ([]Entry, error) {
+	item, err := c.directory(ctx, repo, commit, name)
+	if err != nil {
+		return nil, err
+	}
+	return DirEntries(item.entries), nil
+}
+
+func (c *objectCache) ListTree(ctx context.Context, repo, commit, name string) ([]TreeEntry, error) {
+	item, err := c.directory(ctx, repo, commit, name)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Clone(item.entries), nil
+}
+
+func (c *objectCache) LookupEntry(ctx context.Context, repo, commit, dir, name string) (Entry, bool, error) {
+	item, err := c.directory(ctx, repo, commit, dir)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	i, ok := item.byName[name]
+	if item.byName == nil {
+		// Listings too large to cache are used only once.
+		i = slices.IndexFunc(item.entries, func(e TreeEntry) bool { return e.Name == name })
+		ok = i >= 0
+	}
+	if !ok {
+		return Entry{}, false, nil
+	}
+	return item.entries[i].Entry(), true, nil
+}
+
+// All three directory operations share one immutable, validated listing.
+func (c *objectCache) directory(ctx context.Context, repo, commit, name string) (*cacheItem, error) {
 	if err := c.check(ctx, repo); err != nil {
 		return nil, err
 	}
 	key := cacheKey{repo: repo, commit: commit, path: name, directory: true}
 	if item := c.get(key); item != nil {
-		return slices.Clone(item.entries), nil
+		return item, nil
 	}
-	entries, err := c.Provider.ReadDir(ctx, repo, commit, name)
+	entries, err := ListTree(ctx, c.Provider, repo, commit, name)
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c.put(cacheItem{key: key, entries: entries})
-	return entries, nil
+	for _, entry := range entries {
+		if err := ValidateEntryName(entry.Name); err != nil {
+			return nil, err
+		}
+	}
+	return c.put(cacheItem{key: key, entries: entries}), nil
 }
 
 func (c *objectCache) get(key cacheKey) *cacheItem {
@@ -138,18 +177,27 @@ func (c *objectCache) get(key cacheKey) *cacheItem {
 	return elem.Value.(*cacheItem)
 }
 
-func (c *objectCache) put(item cacheItem) {
+func (c *objectCache) put(item cacheItem) *cacheItem {
 	item.size = 256 + len(item.key.repo) + len(item.key.commit) + len(item.key.path) + len(item.content)
 	for _, entry := range item.entries {
-		item.size += 24 + len(entry.Name)
+		// TreeEntry plus an estimate for the name-to-offset map.
+		item.size += 40 + 64 + len(entry.Name) + len(entry.OID)
 	}
 	if item.size > c.budget {
-		return
+		return &item
 	}
 	item.content = bytes.Clone(item.content)
 	item.entries = slices.Clone(item.entries)
+	if len(item.entries) > 0 {
+		item.byName = make(map[string]int, len(item.entries))
+	}
 	for i := range item.entries {
-		item.entries[i].Name = strings.Clone(item.entries[i].Name)
+		e := &item.entries[i]
+		e.Name = strings.Clone(e.Name)
+		e.OID = strings.Clone(e.OID)
+		if _, exists := item.byName[e.Name]; !exists {
+			item.byName[e.Name] = i
+		}
 	}
 	item.key.repo = strings.Clone(item.key.repo)
 	item.key.commit = strings.Clone(item.key.commit)
@@ -159,7 +207,7 @@ func (c *objectCache) put(item cacheItem) {
 	defer c.mu.Unlock()
 	if elem := c.items[item.key]; elem != nil {
 		c.lru.MoveToFront(elem)
-		return
+		return elem.Value.(*cacheItem)
 	}
 	const maxEntries = 4096
 	for item.size > c.budget-c.used || c.lru.Len() >= maxEntries {
@@ -170,4 +218,5 @@ func (c *objectCache) put(item cacheItem) {
 	}
 	c.items[item.key] = c.lru.PushFront(&item)
 	c.used += item.size
+	return &item
 }

@@ -28,8 +28,9 @@ type Provider struct {
 }
 
 var (
-	_ scm.Provider  = (*Provider)(nil)
-	_ scm.TagLister = (*Provider)(nil)
+	_ scm.Provider   = (*Provider)(nil)
+	_ scm.TagLister  = (*Provider)(nil)
+	_ scm.TreeLister = (*Provider)(nil)
 )
 
 // New constructs a GitLab provider. baseURL is the REST API root, including
@@ -118,7 +119,7 @@ type treeEntry struct {
 	OID  string `json:"id"`
 }
 
-func (e treeEntry) entry() (githttp.TreeEntry, error) {
+func (e treeEntry) entry() (scm.TreeEntry, error) {
 	var mode fs.FileMode
 	switch e.Mode {
 	case "040000", "40000":
@@ -132,12 +133,12 @@ func (e treeEntry) entry() (githttp.TreeEntry, error) {
 	case "160000":
 		mode = fs.ModeIrregular
 	default:
-		return githttp.TreeEntry{}, fmt.Errorf("GitLab returned unsupported tree mode %q for %q", e.Mode, e.Name)
+		return scm.TreeEntry{}, fmt.Errorf("GitLab returned unsupported tree mode %q for %q", e.Mode, e.Name)
 	}
 	if !validPath(e.Name) || strings.Contains(e.Name, "/") {
-		return githttp.TreeEntry{}, fmt.Errorf("GitLab returned invalid tree entry name %q", e.Name)
+		return scm.TreeEntry{}, fmt.Errorf("GitLab returned invalid tree entry name %q", e.Name)
 	}
-	return githttp.TreeEntry{Name: e.Name, Mode: mode, OID: e.OID}, nil
+	return scm.TreeEntry{Name: e.Name, Mode: mode, OID: e.OID}, nil
 }
 
 func validPath(name string) bool {
@@ -149,16 +150,12 @@ func (p *Provider) ReadDir(ctx context.Context, repo, commit, dir string) ([]scm
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]scm.Entry, 0, len(children))
-	for _, child := range children {
-		entries = append(entries, scm.Entry{Name: child.Name, Mode: child.Mode})
-	}
-	return entries, nil
+	return scm.DirEntries(children), nil
 }
 
 // ListTree returns the immediate tree children, including their Git object
 // IDs, from the immutable commit.
-func (p *Provider) ListTree(ctx context.Context, repo, commit, dir string) ([]githttp.TreeEntry, error) {
+func (p *Provider) ListTree(ctx context.Context, repo, commit, dir string) ([]scm.TreeEntry, error) {
 	if commit == "" || (dir != "" && !validPath(dir)) {
 		return nil, &fs.PathError{Op: "readdir", Path: dir, Err: fs.ErrInvalid}
 	}
@@ -188,7 +185,7 @@ func (p *Provider) ListTree(ctx context.Context, repo, commit, dir string) ([]gi
 	return entries, nil
 }
 
-func (p *Provider) readTree(ctx context.Context, repo, commit, dir string) ([]githttp.TreeEntry, error) {
+func (p *Provider) readTree(ctx context.Context, repo, commit, dir string) ([]scm.TreeEntry, error) {
 	query := url.Values{"ref": {commit}}
 	if dir != "" {
 		query.Set("path", dir)
@@ -197,7 +194,7 @@ func (p *Provider) readTree(ctx context.Context, repo, commit, dir string) ([]gi
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]githttp.TreeEntry, 0, len(records))
+	entries := make([]scm.TreeEntry, 0, len(records))
 	for _, record := range records {
 		entry, err := record.entry()
 		if err != nil {

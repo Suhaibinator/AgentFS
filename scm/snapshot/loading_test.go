@@ -210,9 +210,9 @@ func TestVerificationDoesNotBlockOtherRepositories(t *testing.T) {
 	r.accepted(t)
 }
 
-// oneArchive is a cache with room for one whole archive of repositories,
-// and not for a second beside one that is being verified.
-var oneArchive = snapshot.Config{MaxCacheBytes: cacheBytes(len("base\n")+len("x\n"), "only", "gone") + 300}
+// oneArchive fits one archive, even while reconciling the extra "added"
+// entry in junk, but cannot hold a second beside one being verified.
+var oneArchive = snapshot.Config{MaxCacheBytes: cacheBytes(len("base\n")+len("x\n"), "only", "gone", "added")}
 
 // A search that is cancelled while its archive is verified gives the
 // archive's room back and leaves a search that waited for it to load the

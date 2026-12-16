@@ -18,11 +18,7 @@ import (
 
 // TreeEntry describes an immediate child in an immutable Git tree.
 // Gitlinks use fs.ModeIrregular, and symlinks use fs.ModeSymlink.
-type TreeEntry struct {
-	Name string
-	Mode fs.FileMode
-	OID  string
-}
+type TreeEntry = scm.TreeEntry
 
 type changeNode struct {
 	change   *scm.Change

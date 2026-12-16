@@ -855,29 +855,45 @@ func (r gitRepo) printCommit(id, message string, parents []string, author scm.Si
 		_, err := fmt.Fprintf(r.call.Stdout, "%s %s\n", gitAbbrev(id), gitSubject(message))
 		return err
 	}
-	identity := "(unknown)"
-	if author.Name != "" || author.Email != "" {
-		identity = author.Name + " <" + author.Email + ">"
-	}
-	date := "(unknown)"
-	if !author.When.IsZero() {
-		date = author.When.Format("Mon Jan 2 15:04:05 2006 -0700")
-	}
-	var text strings.Builder
-	fmt.Fprintf(&text, "commit %s\n", id)
+	// Reserve space for the headers and common case of a short message.
+	size := len(id) + len(message) + len(author.Name) + len(author.Email) + 96
 	if len(parents) > 1 {
-		text.WriteString("Merge:")
+		size += 13 * len(parents) // Space and up to 12 digits per parent.
+	}
+	text := make([]byte, 0, size)
+	text = append(text, "commit "...)
+	text = append(text, id...)
+	text = append(text, '\n')
+	if len(parents) > 1 {
+		text = append(text, "Merge:"...)
 		for _, parent := range parents {
-			text.WriteString(" ")
-			text.WriteString(gitAbbrev(parent))
+			text = append(text, ' ')
+			text = append(text, gitAbbrev(parent)...)
 		}
-		text.WriteString("\n")
+		text = append(text, '\n')
 	}
-	fmt.Fprintf(&text, "Author: %s\nDate:   %s\n\n", identity, date)
+	text = append(text, "Author: "...)
+	if author.Name == "" && author.Email == "" {
+		text = append(text, "(unknown)"...)
+	} else {
+		text = append(text, author.Name...)
+		text = append(text, " <"...)
+		text = append(text, author.Email...)
+		text = append(text, '>')
+	}
+	text = append(text, "\nDate:   "...)
+	if author.When.IsZero() {
+		text = append(text, "(unknown)"...)
+	} else {
+		text = author.When.AppendFormat(text, "Mon Jan 2 15:04:05 2006 -0700")
+	}
+	text = append(text, '\n', '\n')
 	for line := range strings.SplitSeq(strings.TrimSuffix(message, "\n"), "\n") {
-		fmt.Fprintf(&text, "    %s\n", line)
+		text = append(text, "    "...)
+		text = append(text, line...)
+		text = append(text, '\n')
 	}
-	_, err := io.WriteString(r.call.Stdout, text.String())
+	_, err := r.call.Stdout.Write(text)
 	return err
 }
 

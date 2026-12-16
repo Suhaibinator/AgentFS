@@ -166,8 +166,8 @@ func (v view) remoteDir(ctx context.Context, relative string) ([]scm.Entry, erro
 		return nil, err
 	}
 	for _, e := range entries {
-		if !fs.ValidPath(e.Name) || strings.ContainsAny(e.Name, "/\x00") || e.Name == "." {
-			return nil, fmt.Errorf("invalid repository entry %q", e.Name)
+		if err := scm.ValidateEntryName(e.Name); err != nil {
+			return nil, err
 		}
 	}
 	return entries, nil
@@ -189,20 +189,14 @@ func (v view) remoteStat(ctx context.Context, p string) (scm.Entry, error) {
 		if !entry.Mode.IsDir() {
 			return scm.Entry{}, pathErr("stat", p, fs.ErrNotExist)
 		}
-		entries, err := v.remoteDir(ctx, dir)
+		child, found, err := scm.LookupEntry(ctx, v.provider(), v.mount.Repository, v.mount.Commit, dir, part)
 		if err != nil {
 			return scm.Entry{}, err
-		}
-		found := false
-		for _, child := range entries {
-			if child.Name == part {
-				found, entry = true, child
-				break
-			}
 		}
 		if !found {
 			return scm.Entry{}, pathErr("stat", p, fs.ErrNotExist)
 		}
+		entry = child
 		dir = path.Join(dir, part)
 	}
 	return entry, nil

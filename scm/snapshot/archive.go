@@ -85,7 +85,7 @@ func parse(ctx context.Context, k key, archive Archive, config Config) (*verifie
 	t := &tree{
 		key:    key{repo: strings.Clone(k.repo), commit: strings.Clone(k.commit)},
 		size:   512 + int64(len(k.repo)) + int64(len(k.commit)),
-		dirs:   map[string][]scm.Entry{"": nil},
+		dirs:   map[string][]scm.TreeEntry{"": nil},
 		files:  make(map[string][]byte),
 		blobs:  make(map[string][]byte),
 		absent: make(map[string]struct{}),
@@ -290,8 +290,12 @@ func (b *archiveBuilder) ensureDir(name string) error {
 	return nil
 }
 
+// Charge each entry for its bookkeeping and the retained Git object ID
+// (a string header and up to 64 hexadecimal digits).
+func entryOverhead(name string) int64 { return 256 + 16 + 64 + int64(len(name)) }
+
 func (b *archiveBuilder) addEntry(name string, mode fs.FileMode, size int64) error {
-	overhead := 256 + int64(len(name))
+	overhead := entryOverhead(name)
 	if len(b.modes) >= b.config.MaxEntries {
 		return rejectf("the archive has more than %d entries", b.config.MaxEntries)
 	}
@@ -301,7 +305,7 @@ func (b *archiveBuilder) addEntry(name string, mode fs.FileMode, size int64) err
 	b.size += overhead + size
 	b.modes[name] = mode
 	parent := parentDir(name)
-	b.dirs[parent] = append(b.dirs[parent], scm.Entry{Name: path.Base(name), Mode: mode &^ fs.ModeTemporary})
+	b.dirs[parent] = append(b.dirs[parent], scm.TreeEntry{Name: path.Base(name), Mode: mode &^ fs.ModeTemporary})
 	return nil
 }
 
@@ -360,7 +364,7 @@ func (v *verifier) hash(dir string) error {
 		return treeName(entries[i]) < treeName(entries[j])
 	})
 	var data []byte
-	for _, entry := range entries {
+	for i, entry := range entries {
 		if err := v.ctx.Err(); err != nil {
 			return err
 		}
@@ -384,6 +388,7 @@ func (v *verifier) hash(dir string) error {
 			}
 			digest = objectID(v.newHash, "blob", v.files[name])
 		}
+		entries[i].OID = hex.EncodeToString(digest)
 		data = append(data, mode...)
 		data = append(data, ' ')
 		data = append(data, entry.Name...)
@@ -428,13 +433,14 @@ func (v *verifier) reconcileDir(dir string, want []byte) error {
 	if err != nil {
 		return err
 	}
-	archived := make(map[string]scm.Entry, len(v.dirs[dir]))
+	archived := make(map[string]scm.TreeEntry, len(v.dirs[dir]))
 	for _, entry := range v.dirs[dir] {
 		archived[entry.Name] = entry
 	}
-	merged := make([]scm.Entry, 0, len(items))
+	merged := make([]scm.TreeEntry, 0, len(items))
 	for _, item := range items {
 		name := path.Join(dir, item.name)
+		entry := item.treeEntry()
 		have, present := archived[item.name]
 		delete(archived, item.name)
 		switch {
@@ -458,7 +464,7 @@ func (v *verifier) reconcileDir(dir string, want []byte) error {
 			if err := v.reconcileDir(name, item.id); err != nil {
 				return err
 			}
-		case !bytes.Equal(objectID(v.newHash, "blob", v.files[name]), item.id):
+		case have.OID != entry.OID:
 			// The archive's bytes are not the commit's, so they are not
 			// served. The file is read by its blob ID instead.
 			if item.mode.Type() == fs.ModeSymlink {
@@ -473,7 +479,7 @@ func (v *verifier) reconcileDir(dir string, want []byte) error {
 			delete(v.files, name)
 			v.onDemand(name, item.id)
 		}
-		merged = append(merged, scm.Entry{Name: item.name, Mode: item.mode})
+		merged = append(merged, entry)
 	}
 	if len(archived) != 0 {
 		extra := make([]string, 0, len(archived))
@@ -615,7 +621,7 @@ func (v *verifier) fits(dir string, id []byte, entries *int, size *int64) bool {
 	for _, item := range items {
 		name := dir + "/" + item.name
 		*entries--
-		*size -= 256 + int64(len(name))
+		*size -= entryOverhead(name)
 		if len(name) > 4096 || *entries < 0 || *size < 0 {
 			return false
 		}
@@ -629,11 +635,11 @@ func (v *verifier) fits(dir string, id []byte, entries *int, size *int64) bool {
 // expand lists the left-out directory dir from tree objects that fits found.
 func (v *verifier) expand(dir string, id []byte) {
 	items := v.trees[string(id)]
-	entries := make([]scm.Entry, 0, len(items))
+	entries := make([]scm.TreeEntry, 0, len(items))
 	for _, item := range items {
 		name := dir + "/" + item.name
 		v.entries++
-		v.size += 256 + int64(len(name))
+		v.size += entryOverhead(name)
 		switch {
 		case item.gitlink:
 		case item.mode.IsDir():
@@ -641,7 +647,7 @@ func (v *verifier) expand(dir string, id []byte) {
 		default:
 			v.onDemand(name, item.id)
 		}
-		entries = append(entries, scm.Entry{Name: item.name, Mode: item.mode})
+		entries = append(entries, item.treeEntry())
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	v.dirs[dir] = entries
@@ -659,7 +665,7 @@ func (v *verifier) onDemand(name string, id []byte) {
 
 // account charges an entry that the tree has and the archive lacks.
 func (v *verifier) account(name string) error {
-	overhead := 256 + int64(len(name))
+	overhead := entryOverhead(name)
 	if v.entries >= v.config.MaxEntries {
 		return rejectf("the commit's tree has more than %d entries", v.config.MaxEntries)
 	}
@@ -679,6 +685,10 @@ type listedEntry struct {
 	gitlink bool
 }
 
+func (item listedEntry) treeEntry() scm.TreeEntry {
+	return scm.TreeEntry{Name: item.name, Mode: item.mode, OID: hex.EncodeToString(item.id)}
+}
+
 // listing validates the entries a provider returned for the tree object
 // want, and requires that they hash to want.
 func (v *verifier) listing(listed []TreeEntry, want []byte) ([]listedEntry, error) {
@@ -693,7 +703,7 @@ func (v *verifier) listing(listed []TreeEntry, want []byte) ([]listedEntry, erro
 		id, err := hex.DecodeString(entry.ID)
 		_, duplicate := seen[entry.Name]
 		if err != nil || len(id) != len(want) || duplicate || len(entry.Name) > 4096 ||
-			entry.Name == "" || entry.Name == "." || entry.Name == ".." || strings.ContainsAny(entry.Name, "/\x00") {
+			scm.ValidateEntryName(entry.Name) != nil {
 			return nil, rejectf("the provider returned an invalid listing of tree %x", want)
 		}
 		seen[entry.Name] = struct{}{}
@@ -737,7 +747,7 @@ func (v *verifier) listing(listed []TreeEntry, want []byte) ([]listedEntry, erro
 	return items, nil
 }
 
-func treeName(entry scm.Entry) string {
+func treeName(entry scm.TreeEntry) string {
 	if entry.Mode.IsDir() {
 		return entry.Name + "/"
 	}

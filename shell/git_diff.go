@@ -155,15 +155,11 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 			if parent == "." {
 				parent = ""
 			}
-			entries, err := r.provider.ReadDir(ctx, r.mount.Repository, id, parent)
+			entry, found, err := scm.LookupEntry(ctx, r.provider, r.mount.Repository, id, parent, path.Base(file))
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
-			for _, entry := range entries {
-				if entry.Name == path.Base(file) && entry.Mode.IsDir() {
-					isTree = true
-				}
-			}
+			isTree = found && entry.Mode.IsDir()
 		}
 		if isTree {
 			entries, err := r.provider.ReadDir(ctx, r.mount.Repository, id, file)
@@ -316,16 +312,14 @@ func (r gitRepo) localFile(ctx context.Context, commits []vfs.LocalCommit, p str
 			return r.nodeFile(node)
 		}
 	}
-	entries, err := r.provider.ReadDir(ctx, r.mount.Repository, r.mount.Commit, r.relative(path.Dir(p)))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	entry, found, err := scm.LookupEntry(ctx, r.provider, r.mount.Repository, r.mount.Commit, r.relative(path.Dir(p)), path.Base(p))
+	if errors.Is(err, fs.ErrNotExist) {
+		return gitFile{}, nil
+	}
+	if err != nil || !found {
 		return gitFile{}, err
 	}
-	for _, entry := range entries {
-		if entry.Name == path.Base(p) {
-			return r.remoteFile(ctx, r.mount.Commit, r.relative(p), entry)
-		}
-	}
-	return gitFile{}, nil
+	return r.remoteFile(ctx, r.mount.Commit, r.relative(p), entry)
 }
 
 func (r gitRepo) remoteFile(ctx context.Context, commit, p string, entry scm.Entry) (gitFile, error) {
@@ -341,22 +335,15 @@ func (r gitRepo) remoteFile(ctx context.Context, commit, p string, entry scm.Ent
 
 // treeDeltas collects the file changes between two commits below dir.
 func (r gitRepo) treeDeltas(ctx context.Context, parent, commit, dir string, deltas *[]gitDelta) error {
-	list := func(ref string) (map[string]scm.Entry, error) {
-		out := make(map[string]scm.Entry)
+	list := func(ref string) ([]scm.TreeEntry, error) {
 		if ref == "" {
-			return out, nil
+			return nil, nil
 		}
-		entries, err := r.provider.ReadDir(ctx, r.mount.Repository, ref, dir)
+		entries, err := scm.ListTree(ctx, r.provider, r.mount.Repository, ref, dir)
 		if errors.Is(err, fs.ErrNotExist) {
-			return out, nil
+			return nil, nil
 		}
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range entries {
-			out[entry.Name] = entry
-		}
-		return out, nil
+		return entries, err
 	}
 	oldEntries, err := list(parent)
 	if err != nil {
@@ -366,33 +353,44 @@ func (r gitRepo) treeDeltas(ctx context.Context, parent, commit, dir string, del
 	if err != nil {
 		return err
 	}
-	names := make(map[string]vfs.Node)
-	for name := range oldEntries {
-		names[name] = vfs.Node{}
+	type pair struct{ old, new scm.TreeEntry }
+	entries := make(map[string]pair, max(len(oldEntries), len(newEntries)))
+	for _, e := range oldEntries {
+		entries[e.Name] = pair{old: e}
 	}
-	for name := range newEntries {
-		names[name] = vfs.Node{}
+	for _, e := range newEntries {
+		entries[e.Name] = pair{old: entries[e.Name].old, new: e}
 	}
-	for _, name := range gitPaths(names) {
+	var names []string
+	for name, p := range entries {
+		// An identical Git object covers an entire subtree or blob. The
+		// executable bit lives in the parent tree, outside the blob ID.
+		if p.old.OID != "" && p.old.OID == p.new.OID && p.old.Mode == p.new.Mode {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		p := path.Join(dir, name)
-		oldEntry, newEntry := oldEntries[name], newEntries[name]
-		old, err := r.remoteFile(ctx, parent, p, oldEntry)
+		entry := entries[name]
+		old, err := r.remoteFile(ctx, parent, p, entry.old.Entry())
 		if err != nil {
 			return err
 		}
-		new, err := r.remoteFile(ctx, commit, p, newEntry)
+		new, err := r.remoteFile(ctx, commit, p, entry.new.Entry())
 		if err != nil {
 			return err
 		}
 		if gitChange(old, new) != ' ' {
 			*deltas = append(*deltas, gitDelta{path: p, old: old, new: new})
 		}
-		if oldEntry.Mode.IsDir() || newEntry.Mode.IsDir() {
+		if entry.old.Mode.IsDir() || entry.new.Mode.IsDir() {
 			oldRef, newRef := parent, commit
-			if !oldEntry.Mode.IsDir() {
+			if !entry.old.Mode.IsDir() {
 				oldRef = ""
 			}
-			if !newEntry.Mode.IsDir() {
+			if !entry.new.Mode.IsDir() {
 				newRef = ""
 			}
 			if err := r.treeDeltas(ctx, oldRef, newRef, p, deltas); err != nil {

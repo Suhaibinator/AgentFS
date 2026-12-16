@@ -253,7 +253,7 @@ const pinBytes = 64
 func cacheBytes(data int, entries ...string) int64 {
 	size := 512 + len("repo") + pinBytes + data
 	for _, name := range entries {
-		size += 256 + len(name)
+		size += 256 + 16 + 64 + len(name)
 	}
 	return int64(size)
 }

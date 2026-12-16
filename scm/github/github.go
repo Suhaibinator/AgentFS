@@ -29,8 +29,9 @@ type Provider struct {
 }
 
 var (
-	_ scm.Provider  = (*Provider)(nil)
-	_ scm.TagLister = (*Provider)(nil)
+	_ scm.Provider   = (*Provider)(nil)
+	_ scm.TagLister  = (*Provider)(nil)
+	_ scm.TreeLister = (*Provider)(nil)
 )
 
 // New uses api.github.com when baseURL is empty. An enterprise API root
@@ -242,13 +243,32 @@ func (entry treeEntry) fileMode() fs.FileMode {
 }
 
 func (p *Provider) ReadDir(ctx context.Context, repo, commit, dir string) ([]scm.Entry, error) {
+	entries, err := p.ListTree(ctx, repo, commit, dir)
+	if err != nil {
+		return nil, err
+	}
+	return scm.DirEntries(entries), nil
+}
+
+// ListTree lists the immediate children at a pinned commit with their Git object IDs.
+func (p *Provider) ListTree(ctx context.Context, repo, commit, dir string) ([]scm.TreeEntry, error) {
+	return p.listTree(ctx, repo, commit, dir, false)
+}
+
+func (p *Provider) listTree(ctx context.Context, repo, commit, dir string, forPublish bool) ([]scm.TreeEntry, error) {
 	children, err := p.directory(ctx, repo, commit, dir)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]scm.Entry, 0, len(children))
+	result := make([]scm.TreeEntry, 0, len(children))
 	for _, child := range children {
-		result = append(result, scm.Entry{Name: child.Path, Mode: child.fileMode()})
+		mode := child.fileMode()
+		// Reads display unknown modes as irregular files. A new tree must
+		// never encode one of those entries as a gitlink.
+		if forPublish && mode == fs.ModeIrregular && child.Mode != "160000" {
+			return nil, fmt.Errorf("unsupported Git tree mode %q for %q", child.Mode, child.Path)
+		}
+		result = append(result, scm.TreeEntry{Name: child.Path, Mode: mode, OID: child.SHA})
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result, nil
@@ -408,19 +428,7 @@ func (p *Provider) WithGitHTTP(repo string, config githttp.Config) error {
 		return err
 	}
 	config.ListTree = func(ctx context.Context, commit, dir string) ([]githttp.TreeEntry, error) {
-		children, err := p.directory(ctx, repo, commit, dir)
-		if err != nil {
-			return nil, err
-		}
-		entries := make([]githttp.TreeEntry, 0, len(children))
-		for _, child := range children {
-			mode := child.fileMode()
-			if mode == fs.ModeIrregular && child.Mode != "160000" {
-				return nil, fmt.Errorf("unsupported Git tree mode %q for %q", child.Mode, child.Path)
-			}
-			entries = append(entries, githttp.TreeEntry{Name: child.Path, Mode: mode, OID: child.SHA})
-		}
-		return entries, nil
+		return p.listTree(ctx, repo, commit, dir, true)
 	}
 	if config.IsAncestor == nil {
 		config.IsAncestor = githttp.AncestorFromLog(func(ctx context.Context, tip string, limit int) ([]scm.Commit, error) {

@@ -215,6 +215,14 @@ func (g *gitHubRemote) Tags(ctx context.Context, repo string) ([]scm.Tag, error)
 	return scm.ListTags(ctx, g.Provider, repo)
 }
 
+func (g *gitHubRemote) ListTree(ctx context.Context, repo, commit, dir string) ([]scm.TreeEntry, error) {
+	return scm.ListTree(ctx, g.Provider, repo, commit, dir)
+}
+
+func (g *gitHubRemote) LookupEntry(ctx context.Context, repo, commit, dir, name string) (scm.Entry, bool, error) {
+	return scm.LookupEntry(ctx, g.Provider, repo, commit, dir, name)
+}
+
 func (g *gitHubRemote) PrepareSearch(ctx context.Context, repo, commit string) error {
 	if preparer, ok := g.Provider.(scm.SearchPreparer); ok {
 		return preparer.PrepareSearch(ctx, repo, commit)
