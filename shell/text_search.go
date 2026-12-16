@@ -11,6 +11,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 )
@@ -206,17 +207,17 @@ const (
 	binaryGrep
 )
 
-// splitSearchLines yields lines without their terminators as the search needs them.
-func splitSearchLines(data []byte, terminators string) iter.Seq2[int, string] {
-	return func(yield func(int, string) bool) {
+// splitSearchLines yields slices of data without their line terminators.
+func splitSearchLines(data []byte, terminators string) iter.Seq2[int, []byte] {
+	return func(yield func(int, []byte) bool) {
 		rest := data
 		for i := 0; len(rest) > 0; i++ {
 			end := bytes.IndexAny(rest, terminators)
 			if end < 0 {
-				yield(i, string(rest))
+				yield(i, rest)
 				return
 			}
-			if !yield(i, string(rest[:end])) {
+			if !yield(i, rest[:end]) {
 				return
 			}
 			rest = rest[end+1:]
@@ -352,6 +353,14 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 		patterns = append(patterns, compiled)
 	}
+	// A single case-sensitive rg -F pattern must occur verbatim, except
+	// that a regexp can match U+FFFD on malformed UTF-8. Unlike grep -c,
+	// rg -c prints nothing when the file has no matches.
+	var literal []byte
+	if ripgrep && flags['F'] && !flags['i'] && !flags['v'] && len(options.patterns) == 1 &&
+		!strings.ContainsRune(options.patterns[0], utf8.RuneError) {
+		literal = []byte(options.patterns[0])
+	}
 	paths := options.paths
 	recursive := ripgrep || flags['r']
 	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin) {
@@ -367,9 +376,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		outputErr = writeText(c.Stdout, value)
 		return outputErr
 	}
-	selects := func(line string) bool {
+	selects := func(line []byte) bool {
 		for _, pattern := range patterns {
-			if pattern.MatchString(line) {
+			if pattern.Match(line) {
 				return !flags['v']
 			}
 		}
@@ -379,6 +388,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	// match, which ends the whole search.
 	search := func(name string, data []byte, prefix bool, mode binarySearch, streamed bool) error {
 		searched = true
+		if len(literal) != 0 && !bytes.Contains(data, literal) {
+			return ctx.Err()
+		}
 		header := ""
 		if !flags['h'] && (prefix || flags['H']) {
 			header = name + ":"
@@ -414,7 +426,6 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			}
 			return nil
 		}
-		binaryNote := fmt.Sprintf("(found \"\\0\" byte around offset %d)\n", nul)
 		if mode == binaryGrep {
 			for _, line := range splitSearchLines(data, "\n\x00") {
 				if err := ctx.Err(); err != nil {
@@ -452,12 +463,13 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					prefix += strconv.Itoa(i+1) + ":"
 				}
 				if needPositions {
-					err := patterns[0].visitMatches(ctx, line, func(start, end int) error {
+					lineText := string(line)
+					err := patterns[0].visitMatches(ctx, lineText, func(start, end int) error {
 						if start == end {
 							return nil
 						}
 						printed = true
-						return output(prefix + line[start:end] + "\n")
+						return output(prefix + lineText[start:end] + "\n")
 					})
 					if err != nil {
 						return printed, true, err
@@ -468,7 +480,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					continue // GNU grep selects inverted lines without printing their text.
 				}
 				printed = true
-				if err := output(prefix + line + "\n"); err != nil {
+				if err := output(prefix + string(line) + "\n"); err != nil {
 					return printed, true, err
 				}
 			}
@@ -503,6 +515,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if header != "" {
 			notePrefix = name + ": "
 		}
+		binaryNote := fmt.Sprintf("(found \"\\0\" byte around offset %d)\n", nul)
 		// During a directory walk ripgrep stops searching a binary file,
 		// discarding any count, and warns if it already printed a line.
 		if mode == binaryQuit {

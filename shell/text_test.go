@@ -130,6 +130,8 @@ func TestTextCommands(t *testing.T) {
 		{command: "grep", args: []string{"-r", "Special", "./sub/"}, want: "./sub/log:Special child\n"},
 		{command: "grep", args: []string{"unmatched"}, stdin: "a\nSpecial\n", exit: 1},
 		{command: "grep", args: []string{"-qc", "unmatched"}, stdin: "a\nSpecial\n", exit: 1},
+		{command: "grep", args: []string{"-Fc", "unmatched"}, stdin: "a\nSpecial\n", want: "0\n", exit: 1},
+		{command: "grep", args: []string{"-Fon", "é"}, stdin: "a\nété", want: "2:é\n2:é\n"},
 		{command: "grep", args: []string{"["}, exit: 2},
 		{command: "rg", args: []string{"-n", "Special", "."}, want: "./notes.txt:2:Special note\n./sub/log:1:Special child\n"},
 		{command: "rg", args: []string{"-n", "Special"}, want: "notes.txt:2:Special note\nsub/log:1:Special child\n"},
@@ -138,6 +140,14 @@ func TestTextCommands(t *testing.T) {
 		{command: "rg", args: []string{"-cl", "Special"}, stdin: "Special\n", want: "<stdin>\n"},
 		{command: "rg", args: []string{"-lc", "Special"}, stdin: "Special\n", want: "1\n"},
 		{command: "rg", args: []string{"-In", "Special", "."}, want: "2:Special note\n1:Special child\n"},
+		{command: "rg", args: []string{"-Fc", "missing"}, exit: 1},
+		{command: "rg", args: []string{"-Fc", "child"}, want: "sub/log:1\n"},
+		{command: "rg", args: []string{"-Fv", "missing"}, stdin: "keep", want: "keep\n"},
+		{command: "rg", args: []string{"-Fi", "A"}, stdin: "a\n", want: "a\n"},
+		{command: "rg", args: []string{"-F", "-e", "a", "-e", "b"}, stdin: "b\n", want: "b\n"},
+		{command: "rg", args: []string{"-F", "\ufffd"}, stdin: "a\xffb", want: "a\xffb\n"},
+		{command: "rg", args: []string{"-F", ""}, stdin: "\nabc", want: "\nabc\n"},
+		{command: "rg", args: []string{"-Fc", "a"}, stdin: "a\x00a\n", want: "2\n"},
 		{command: "wc", args: []string{"-l"}, stdin: strings.Repeat("text", 10_000) + "\nlast", want: "1\n"},
 		{command: "wc", args: []string{"-l", "missing", "sub/log"}, want: "1 sub/log\n1 total\n", exit: 1},
 		{command: "wc", args: []string{"-lwmc"}, stdin: "tête à\n deux", want: "1 3 12 14\n"},
@@ -165,6 +175,25 @@ func TestTextCommands(t *testing.T) {
 				t.Errorf("output = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+type cancelSearchInput struct{ cancel context.CancelFunc }
+
+func (r cancelSearchInput) Read(p []byte) (int, error) {
+	r.cancel()
+	return copy(p, "other\n"), io.EOF
+}
+
+func TestRipgrepMissingLiteralPreservesCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	call := &Call{
+		Args: []string{"-F", "needle"}, Stdin: cancelSearchInput{cancel}, HasStdin: true,
+		Stdout: io.Discard, Stderr: io.Discard,
+	}
+	if err := rgCommand(ctx, call); !errors.Is(err, context.Canceled) {
+		t.Fatalf("rg error = %v, want cancellation", err)
 	}
 }
 
