@@ -96,10 +96,14 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 	var stats *searchStats
 	var reportJSON *jsonReport
 	if s.stats != nil {
+		options.styleBytes = 0
 		start := time.Now()
 		stats = &searchStats{searches: 1, searched: int64(len(data))}
 		defer func() {
 			stats.elapsed = time.Since(start)
+			if stats.printed > 0 {
+				stats.printed -= options.styleBytes
+			}
 			if stats.lines > 0 {
 				stats.withMatch = 1
 			}
@@ -129,7 +133,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		}
 	}
 	if options.heading && header != "" && !flags['c'] && !flags['l'] && !s.without {
-		output = headingOutput(output, name+s.nameEnd, &s.printedHeading)
+		output = headingOutput(output, options.style(pathStyle, name)+s.nameEnd, &s.printedHeading)
 		header = ""
 		s.printedGroup = false
 	}
@@ -189,14 +193,14 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			return true, stopTextSearch
 		}
 		if flags['l'] {
-			return true, output(name + s.nameEnd)
+			return true, output(options.style(pathStyle, name) + s.nameEnd)
 		}
 		return false, nil
 	}
 	finish := func() error {
 		if stats != nil && selected > 0 {
 			if flags['l'] && !flags['q'] {
-				return output(name + s.nameEnd)
+				return output(options.style(pathStyle, name) + s.nameEnd)
 			}
 			if s.without {
 				return nil
@@ -206,14 +210,14 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			if s.ripgrep {
 				s.matched = true
 			}
-			return output(name + s.nameEnd)
+			return output(options.style(pathStyle, name) + s.nameEnd)
 		}
 		if flags['c'] && !flags['q'] && !flags['l'] && (selected != 0 || !s.ripgrep || options.includeZero) {
 			end := "\n"
 			if s.ripgrep {
 				end = options.recordEnd
 			}
-			return output(header + strconv.Itoa(count) + end)
+			return output(options.styleHeader(header) + strconv.Itoa(count) + end)
 		}
 		return nil
 	}
@@ -222,19 +226,19 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			return nil
 		}
 		report := found
-		if mode == binaryConvert && !flags['c'] {
+		if mode == binaryConvert && !flags['c'] && !flags['q'] && !flags['l'] && !s.without {
 			report = func() (bool, error) {
 				if stop, err := found(); stop || err != nil {
 					return stop, err
 				}
 				prefix := ""
 				if header != "" {
-					prefix = name + ": "
+					prefix = options.style(pathStyle, name) + ": "
 				}
 				return true, output(fmt.Sprintf("%sbinary file matches (found \"\\0\" byte around offset %d)\n", prefix, nul))
 			}
 		}
-		stop, err := options.searchMultiline(ctx, s.patterns[0], data, header, &s.printedGroup, output, report, stats, reportJSON)
+		stop, err := s.searchMultiline(ctx, data, header, output, report, stats, reportJSON)
 		if stop || err != nil {
 			return err
 		}
@@ -268,7 +272,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		showContext := options.showContext && !s.without && !flags['l'] && !flags['q'] && !flags['c']
 		var around contextLines
 		if showContext {
-			around = options.contextLines(text, &s.printedGroup, header, output)
+			around = s.contextLines(ctx, text, header, output)
 			around.json = reportJSON
 		}
 		offset := 0
@@ -392,7 +396,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 	}
 	notePrefix := ""
 	if header != "" {
-		notePrefix = name + ": "
+		notePrefix = options.style(pathStyle, name) + ": "
 	}
 	binaryNote := fmt.Sprintf("(found \"\\0\" byte around offset %d)\n", nul)
 	// During a directory walk ripgrep stops searching a binary file,

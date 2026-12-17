@@ -11,6 +11,7 @@ import (
 // A huge -B value never causes a proportional allocation. The group marker
 // spans inputs, but the cursor and pending after-context belong to one file.
 type contextLines struct {
+	highlight         func(string, bool) (string, error)
 	json              *jsonReport
 	options           *textSearch
 	data              []byte
@@ -26,14 +27,23 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 	if c.json != nil {
 		return c.json.record("context", i, offset, offset+len(b)+1, false)
 	}
-	prefix := c.header
+	prefix := c.options.styleHeader(c.header)
 	if c.numbers {
-		prefix += strconv.Itoa(i+1) + "-"
+		prefix += c.options.style(lineStyle, strconv.Itoa(i+1)) + "-"
 	}
 	if c.offsets {
-		prefix += strconv.Itoa(offset) + "-"
+		prefix += c.options.style("", strconv.Itoa(offset)) + "-"
 	}
-	return c.output(prefix + c.options.lineBody(string(b), offset+len(b) < len(c.data), true) + c.options.recordEnd)
+	terminated := offset+len(b) < len(c.data)
+	body := c.options.lineBody(string(b), terminated, true)
+	if c.highlight != nil {
+		var err error
+		body, err = c.highlight(string(b), terminated)
+		if err != nil {
+			return err
+		}
+	}
+	return c.output(prefix + body + c.options.recordEnd)
 }
 
 func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
@@ -64,9 +74,22 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 	return nil
 }
 
-func (o *textSearch) contextLines(data []byte, printed *bool, header string, output func(string) error) contextLines {
-	if header != "" {
+func (s *searchRun) contextLines(ctx context.Context, data []byte, header string, output func(string) error) contextLines {
+	o := s.options
+	if strings.HasSuffix(header, ":") {
 		header = strings.TrimSuffix(header, ":") + "-"
 	}
-	return contextLines{options: o, data: data, last: -1, printed: printed, header: header, separator: o.groupSeparator, numbers: o.flags['n'], offsets: o.flags['b'], output: output}
+	c := contextLines{options: o, data: data, last: -1, printed: &s.printedGroup, header: header, separator: o.groupSeparator, numbers: o.flags['n'], offsets: o.flags['b'], output: output}
+	if o.color && o.flags['v'] {
+		c.highlight = func(text string, terminated bool) (string, error) {
+			h := o.highlight(text, terminated)
+			for start, end := range s.patterns[0].matchOffsets(ctx, text, terminated) {
+				if err := h.add(start, end); err != nil {
+					return "", err
+				}
+			}
+			return h.body(), ctx.Err()
+		}
+	}
+	return c
 }

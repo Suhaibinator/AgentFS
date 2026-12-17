@@ -14,6 +14,8 @@ type globArgument struct {
 }
 
 type textSearch struct {
+	color                                bool
+	styleBytes                           int64
 	json                                 bool
 	stats                                bool
 	mmap                                 *bool
@@ -123,7 +125,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			}
 			allowed := "abniFvclqHhxwo"
 			if ripgrep {
-				allowed += "IsUSN0u.L"
+				allowed += "IsUSN0u.Lp"
 			} else {
 				allowed += "rREsILZGz"
 			}
@@ -151,6 +153,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 	}
 	if options.json {
 		options.stats = true
+		options.color = false
 		options.template = nil
 		options.heading = false
 		options.groupSeparator = ""
@@ -205,7 +208,7 @@ var searchAliases = map[string]byte{
 }
 
 var rgAliases = map[string]byte{
-	"--smart-case": 'S', "--case-sensitive": 's', "--no-line-number": 'N',
+	"--pretty": 'p', "--smart-case": 'S', "--case-sensitive": 's', "--no-line-number": 'N',
 	"--no-filename": 'I', "--multiline": 'U', "--follow": 'L', "--null": '0',
 	"--unrestricted": 'u', "--help": 'h', "--hidden": '.',
 }
@@ -373,6 +376,10 @@ func (o *textSearch) setShort(flag byte, ripgrep bool) {
 	}
 	if ripgrep {
 		switch flag {
+		case 'p':
+			o.color, o.heading = true, true
+			o.setShort('n', true)
+			return
 		case 'L':
 			o.follow = true
 			return
@@ -525,8 +532,13 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		options.reverse = flag == 'P' && value != "none"
 		return nil
 	case 'K':
-		if value != "auto" && value != "never" {
-			return fmt.Errorf("unsupported color mode: %s", value)
+		switch value {
+		case "auto", "never":
+			options.color = false
+		case "always", "ansi":
+			options.color = true
+		default:
+			return fmt.Errorf("error parsing flag %s: choice '%s' is unrecognized", name, value)
 		}
 		return nil
 	}

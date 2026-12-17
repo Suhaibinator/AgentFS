@@ -10,6 +10,9 @@ import (
 func TestLinuxCacheStatistics(t *testing.T) {
 	duration := regexp.MustCompile("(?m)^[0-9]+[.][0-9]{6} seconds")
 	for _, script := range []string{
+		"printf '\\033[0malpha\\n' | rg --color=always --stats alpha",
+		"rg --color=always --stats -nH a a.txt", "rg --color=always --stats -cH a a.txt",
+		"rg --pretty --stats --sort path beta a.txt b.txt", "rg --color=always --stats -v -C1 beta a.txt",
 		"rg --stats alpha a.txt", "rg --stats absent a.txt",
 		"rg --stats -n -o a a.txt", "rg --stats -v alpha a.txt",
 		"rg --stats -m1 -A1 . a.txt", "rg --stats --no-mmap -m1 alpha a.txt",
@@ -42,6 +45,7 @@ func TestLinuxCacheJSON(t *testing.T) {
 	for _, script := range []string{
 		"rg --json --files a.txt", "rg --files --json alpha a.txt",
 		"rg --type-list --json alpha a.txt", "rg --files --json --no-json alpha a.txt",
+		"rg --json --color=always alpha a.txt", "rg -p --json alpha a.txt",
 		"rg --json alpha a.txt", "rg --json absent a.txt",
 		"rg --json -n -o a a.txt", "rg --json -N -r ignored alpha a.txt",
 		"rg --json -v alpha a.txt", "rg --json -v -C1 alpha a.txt",

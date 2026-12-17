@@ -448,3 +448,35 @@ func TestLinuxCacheLateBinaryData(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheColors(t *testing.T) {
+	for _, script := range []string{
+		"rg --color=always alpha a.txt", "rg --color=ansi -nHb a a.txt",
+		"rg --color=always --column -H alpha a.txt", "rg --color=always -Hn -C1 beta a.txt",
+		"rg --color=always -v -nH -C1 beta a.txt", "rg --color=always -v -nH beta a.txt",
+		"rg --color=always --column -b -C1 -H0 beta a.txt",
+		"rg --color=always -o a a.txt", "rg --color=always -w -cH alpha a.txt",
+		"rg --color=always -l0 alpha a.txt", "rg --color=always --files-without-match empty a.txt",
+		"rg --color=always --files -0 --sort path .", "rg --color=always --files -",
+		"rg --color=always --type-list", "rg --color=always -n -H --heading a a.txt",
+		"rg --color=always --vimgrep a a.txt", "rg --color=always -r X a a.txt",
+		"rg --color=always -r '' a a.txt", "rg --color=always -r '$1' '(a)' a.txt",
+		"rg --color=always -M2 alpha a.txt", "rg --color=always -M3 --max-columns-preview alpha a.txt",
+		"rg --color=always -o -M2 alpha a.txt", "rg --color=always -o -M3 --max-columns-preview alpha a.txt",
+		"rg --color=always -o '^' a.txt", "rg --color=always '^' a.txt",
+		"rg --color=always -n -U 'a\\nb' a.txt", "rg --color=always -n -U 'a\\nb|l' a.txt",
+		"rg --color=always -no -U 'a\\nb' a.txt", "rg --color=always -H alpha binary",
+		"printf 'aaaa-aa\\n' | rg --color=always a", "printf 'aa\\n' | rg --color=always -o a",
+		"rg --color=always -nH alpha a.txt >saved; cat saved",
+		"rg --color=auto alpha a.txt", "rg --color=never alpha a.txt",
+		"rg --color=always --color=auto alpha a.txt", "rg --color=bad alpha a.txt",
+		"rg --pretty --sort path beta a.txt b.txt", "rg -p --color=never --sort path beta a.txt b.txt",
+		"rg -p --no-heading --sort path beta a.txt b.txt", "rg -p -N --sort path beta a.txt b.txt",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "binary", data: "alpha\x00beta\n"},
+			}})
+		})
+	}
+}

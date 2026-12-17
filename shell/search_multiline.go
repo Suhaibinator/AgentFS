@@ -33,7 +33,8 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 // Merge the stream of non-overlapping match spans with the stream of
 // input lines. Hold one pending span, even for matches covering the whole
 // file. A match ending in a newline belongs to the preceding line.
-func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, data []byte, header string, printedGroup *bool, output func(string) error, found func() (bool, error), stats *searchStats, reportJSON *jsonReport) (bool, error) {
+func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header string, output func(string) error, found func() (bool, error), stats *searchStats, reportJSON *jsonReport) (bool, error) {
+	o, pattern := s.options, s.patterns[0]
 	flags := o.flags
 	summary := flags['c'] || flags['l'] || flags['L'] || flags['q']
 	if flags['v'] && summary {
@@ -53,7 +54,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 	next, stop := iter.Pull2(matches)
 	defer stop()
 	start, end, ok := next()
-	around := o.contextLines(data, printedGroup, header, output)
+	around := s.contextLines(ctx, data, header, output)
 	around.json = reportJSON
 	// JSON combines adjacent matching records into one multiline event.
 	groupLine, groupStart, groupEnd := -1, 0, 0
@@ -92,7 +93,12 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 		if !hit {
 			column = -1
 		}
-		prefix := o.matchPrefix(header, i, column, pos)
+		firstColumn := column
+		var colored highlightedLine
+		highlight := o.color && hit && !flags['v'] && !summary && !flags['o']
+		if highlight {
+			colored = o.highlight(string(line), offset <= len(data))
+		}
 		if selected {
 			if stats != nil {
 				stats.lines++
@@ -121,6 +127,11 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 						return stop, err
 					}
 				}
+				if highlight {
+					if err := colored.add(max(0, start-pos), min(len(line), end-pos)); err != nil {
+						return false, err
+					}
+				}
 				if flags['o'] && !summary {
 					lo, hi := max(start, pos), min(end, offset-1)
 					if hi > lo {
@@ -141,7 +152,11 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 			}
 			groupEnd = offset
 		} else if selected && !summary && (!flags['o'] || flags['v']) {
-			if err := output(prefix + o.lineBody(string(line), offset <= len(data), false) + o.recordEnd); err != nil {
+			body := o.lineBody(string(line), offset <= len(data), false)
+			if highlight {
+				body = colored.body()
+			}
+			if err := output(o.matchPrefix(header, i, firstColumn, pos) + body + o.recordEnd); err != nil {
 				return false, err
 			}
 		} else if !selected && !summary && (around.after > 0 || o.passthru) {

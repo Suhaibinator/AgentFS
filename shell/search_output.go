@@ -10,14 +10,15 @@ import (
 // Column numbers and byte offsets are in bytes, even in UTF-8 mode.
 // A whole-line result uses the offset of its line. -o uses the match.
 func (o *textSearch) matchPrefix(header string, line, column, offset int) string {
+	header = o.styleHeader(header)
 	if o.flags['n'] {
-		header += strconv.Itoa(line+1) + ":"
+		header += o.style(lineStyle, strconv.Itoa(line+1)) + ":"
 	}
 	if o.column && column >= 0 {
-		header += strconv.Itoa(column+1) + ":"
+		header += o.style("", strconv.Itoa(column+1)) + ":"
 	}
 	if o.flags['b'] {
-		header += strconv.Itoa(offset) + ":"
+		header += o.style("", strconv.Itoa(offset)) + ":"
 	}
 	return header
 }
@@ -27,10 +28,26 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 	matches := pattern.matchOffsets(ctx, text, !ripgrep || terminated)
 	if o.template != nil {
 		var err error
-		text, matches, err = o.replaceMatches(ctx, pattern, text, o.flags['o'] || o.vimgrep || o.maxColumns > 0, terminated)
+		text, matches, err = o.replaceMatches(ctx, pattern, text, o.flags['o'] || o.color || o.vimgrep || o.maxColumns > 0, terminated)
 		if err != nil {
 			return false, err
 		}
+	}
+	if o.color && !o.flags['o'] && !o.vimgrep {
+		h := o.highlight(text, terminated)
+		column := -1
+		for start, end := range matches {
+			if column == -1 {
+				column = start
+			}
+			if err := h.add(start, end); err != nil {
+				return false, err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return true, output(o.matchPrefix(header, line, column, offset) + h.body() + o.recordEnd)
 	}
 	whole := text
 	if !o.flags['o'] && o.tooLong(text, terminated) {
@@ -52,6 +69,8 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 		if o.flags['o'] {
 			body = o.matchBody(text[start:end])
 			pos += start
+		} else if o.color && o.vimgrep && !o.tooLong(text, terminated) {
+			body = text[:start] + o.style(matchStyle, text[start:end]) + text[end:]
 		}
 		printed = true
 		if err := output(o.matchPrefix(header, line, start, pos) + body + o.recordEnd); err != nil {
@@ -133,7 +152,10 @@ func (o *textSearch) lineBody(text string, terminated, contextLine bool) string 
 
 func (o *textSearch) matchBody(text string) string {
 	if o.preview && o.tooLong(text, false) {
-		return o.omission(o.linePreview(text), false, 0)
+		return o.omission(o.style(matchStyle, o.linePreview(text)), false, 0)
 	}
-	return o.lineBody(text, false, false)
+	if o.tooLong(text, false) {
+		return o.omission("", false, -1)
+	}
+	return o.style(matchStyle, text)
 }

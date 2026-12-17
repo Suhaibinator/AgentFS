@@ -60,6 +60,8 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -w, --word-regexp        Match whole words
   -x, --line-regexp        Match whole lines
   -b, --byte-offset        Show zero-based byte offsets
+      --color WHEN         Set color to auto, never, always or ansi
+  -p, --pretty             Enable colors, headings and line numbers
       --column             Show one-based byte columns
       --vimgrep            Print a location for each match
       --heading            Group results under file names
@@ -151,8 +153,8 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
-	needPositions := ((flags['o'] || options.column || options.vimgrep || options.template != nil) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
-	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats)
+	needPositions := ((flags['o'] || options.column || options.vimgrep || options.color || options.template != nil) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
+	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || options.color && options.showContext)
 	if err != nil {
 		return failure(err)
 	}
@@ -200,6 +202,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if run.outputErr != nil {
 			return run.outputErr
 		}
+		if isLimitError(err) {
+			return err
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -230,7 +235,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if flags['q'] {
 				return stopTextSearch
 			}
-			return run.writeResult(displayName + nameEnd)
+			return run.writeResult(options.style(pathStyle, displayName) + nameEnd)
 		}
 		// With a regular file, ripgrep can inspect the bytes directly or
 		// stream them via its decoder. Stdin is always a stream.
@@ -278,7 +283,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					if flags['q'] {
 						return stopTextSearch
 					}
-					return run.writeResult("<stdin>" + nameEnd)
+					return run.writeResult(options.style(pathStyle, displayName) + nameEnd)
 				}
 				if !ripgrep {
 					displayName = "(standard input)"
@@ -304,6 +309,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 		if run.outputErr != nil {
 			return run.outputErr
+		}
+		if isLimitError(err) {
+			return err
 		}
 		return failure(err)
 	}
