@@ -72,8 +72,6 @@ func (e *expansion) lookupParameter(name string) (string, bool) {
 		return strings.Join(e.positionals, e.ifsSeparator()), true
 	case name == "$":
 		return processID, true
-	case name == "PWD":
-		return e.fs.State.Cwd, true
 	case positionalName(name):
 		index, err := strconv.Atoi(name)
 		if err == nil && index > 0 && index <= len(e.positionals) {
@@ -85,6 +83,9 @@ func (e *expansion) lookupParameter(name string) (string, bool) {
 		return value, true
 	}
 	value, ok := e.fs.State.Env[name]
+	if !ok && name == "PWD" {
+		return e.fs.State.Cwd, true
+	}
 	return value, ok
 }
 

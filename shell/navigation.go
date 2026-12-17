@@ -54,12 +54,21 @@ func cd(ctx context.Context, call *Call) error {
 		return usageErrorf("expected at most one path")
 	}
 	env := call.FS.State.Env
+	fail := func(message string) error {
+		if call.Stderr == nil {
+			return errors.New(message)
+		}
+		if err := writeText(call.Stderr, fmt.Sprintf("bash: line %d: cd: %s\n", max(1, call.line), message)); err != nil {
+			return err
+		}
+		return Exit(1)
+	}
 	var target string
 	switch {
 	case previous:
 		oldpwd, ok := env["OLDPWD"]
 		if !ok {
-			return fmt.Errorf("OLDPWD not set")
+			return fail("OLDPWD not set")
 		}
 		target = oldpwd
 	case len(args) == 1:
@@ -67,25 +76,72 @@ func cd(ctx context.Context, call *Call) error {
 	default:
 		home, ok := env["HOME"]
 		if !ok {
-			return fmt.Errorf("HOME not set")
+			return fail("HOME not set")
 		}
 		target = home
 	}
 	if target == "" {
-		return nil
+		target = "."
 	}
-	from := call.FS.State.Cwd
-	if err := call.FS.Chdir(ctx, target); err != nil {
-		return err
+	from, ok := env["PWD"]
+	if !ok {
+		from = call.FS.State.Cwd
 	}
-	if call.FS.State.Env == nil {
-		call.FS.State.Env = make(map[string]string)
+	search := ""
+	first, _, _ := strings.Cut(target, "/")
+	if !previous && len(args) == 1 && first != "" && first != "." && first != ".." {
+		search = env["CDPATH"]
 	}
-	call.FS.State.Env["OLDPWD"] = from
+	found, err := cdSearch(ctx, call, search, target)
+	if err != nil {
+		if ctx.Err() != nil || isLimitError(err) {
+			return err
+		}
+		reason, _ := linuxError(err)
+		return fail(target + ": " + reason)
+	}
+	if env == nil {
+		env = make(map[string]string)
+		call.FS.State.Env = env
+	}
+	env["OLDPWD"] = from
+	// Clear any explicit PWD assignment to expose the new working
+	// directory. Also retain both changes after a prefixed cd.
+	delete(env, "PWD")
+	delete(call.temporaryAssignments, "PWD")
+	delete(call.temporaryAssignments, "OLDPWD")
 	if previous {
+		return writeText(call.Stdout, target+"\n")
+	}
+	if found {
 		return writeText(call.Stdout, call.FS.State.Cwd+"\n")
 	}
 	return nil
+}
+
+// Bash tries CDPATH entries in order, then the original path. Only
+// successful lookups through a nonempty entry print the new directory.
+func cdSearch(ctx context.Context, call *Call, search, target string) (bool, error) {
+	if search != "" {
+		for base := range strings.SplitSeq(search, ":") {
+			if call.shell != nil {
+				if err := call.shell.budget.take(ctx); err != nil {
+					return false, err
+				}
+			}
+			name := target
+			if base != "" {
+				// Keep parent components for the VFS to check.
+				name = base + "/" + target
+			}
+			if err := call.FS.Chdir(ctx, name); err == nil {
+				return base != "", nil
+			} else if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+		}
+	}
+	return false, call.FS.Chdir(ctx, target)
 }
 
 func ls(ctx context.Context, call *Call) error {

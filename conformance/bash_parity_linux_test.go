@@ -55,3 +55,29 @@ func TestLinuxCacheBashFields(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxCacheBashDirectories(t *testing.T) {
+	for _, script := range []string{
+		`CDPATH=dir cd sub; echo "$PWD/$OLDPWD"`,
+		`CDPATH=missing:dir cd sub; pwd`,
+		`CDPATH=dir cd emptydir; pwd`,
+		`CDPATH=dir cd sub/..; pwd`,
+		`mkdir sub; CDPATH=:dir cd sub; pwd`,
+		`mkdir sub; CDPATH=dir: cd sub; pwd`,
+		`mkdir sub; CDPATH=.:dir cd sub; pwd`,
+		`mkdir sub; CDPATH=dir cd ./sub; pwd`,
+		`mkdir sub; CDPATH=dir HOME=sub cd; pwd`,
+		`mkdir dir/.hidden; CDPATH=dir cd .hidden; pwd`,
+		`CDPATH=dir cd missing`, `CDPATH=dir cd a.txt`,
+		`CDPATH=dir cd sub; cd -; echo "$PWD/$OLDPWD"`,
+		`PWD=custom; echo "$PWD"; pwd; cd dir; echo "$PWD/$OLDPWD"`,
+		`PWD=custom cd dir; echo "$PWD/$OLDPWD"; pwd`,
+		`OLDPWD=dir cd -; echo "$PWD/$OLDPWD"`,
+		`cd ''; echo "$PWD/$OLDPWD"`,
+		`cd -`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
