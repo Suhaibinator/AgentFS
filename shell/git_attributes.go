@@ -83,16 +83,24 @@ func (r gitRepo) attributeFile(ctx context.Context, dir string) ([]byte, error) 
 	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return nil, err
 	}
-	var file gitFile
 	if node, ok := r.call.FS.State.Index[name]; ok {
-		file, err = r.nodeFile(node)
-	} else {
-		file, err = r.base(ctx, name)
+		if !node.Mode.IsRegular() {
+			return nil, nil
+		}
+		file, err := r.nodeFile(node)
+		return file.data, err
 	}
-	if errors.Is(err, syscall.ENOTDIR) || !file.mode.IsRegular() {
+	entry, err = r.call.FS.BaseStat(ctx, name)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil, nil
 	}
-	return file.data, err
+	if err != nil {
+		return nil, err
+	}
+	if !entry.Mode.IsRegular() {
+		return nil, nil
+	}
+	return r.call.FS.BaseFile(ctx, name)
 }
 
 func gitDiffRules(ctx context.Context, data []byte) ([]gitDiffRule, error) {

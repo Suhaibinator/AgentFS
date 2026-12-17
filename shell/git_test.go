@@ -430,3 +430,42 @@ func TestGitShowBranchWithoutTags(t *testing.T) {
 		}
 	}
 }
+
+type gitUnreadableAttributes struct{ scm.Provider }
+
+func (p gitUnreadableAttributes) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	if name == ".gitattributes" {
+		return nil, fs.ErrPermission
+	}
+	return p.Provider.ReadFile(ctx, repo, commit, name)
+}
+
+func TestGitAttributeReadErrors(t *testing.T) {
+	ctx := t.Context()
+	ws, provider, first := gitFixture(t)
+	mount := ws.State.Mounts["/project"]
+	changes := []scm.Change{{Path: ".gitattributes", Data: []byte("file.txt -diff\n")}}
+	id, err := provider.Publish(ctx, "project", "main", first, changes, "add attributes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount.Commit = id
+	ws.State.Mounts["/project"] = mount
+	ws, err = vfs.Open(ws.State, map[string]scm.Provider{"memory": gitUnreadableAttributes{provider}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attrs := gitRepo{call: &Call{FS: ws}, root: "/project"}.diffAttributes()
+	const path = "/project/.gitattributes"
+	if _, err := attrs.mode(ctx, "file.txt"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("working attributes error = %v", err)
+	}
+	ws.State.Overlay[path] = vfs.Node{Kind: vfs.Delete}
+	if _, err := attrs.mode(ctx, "file.txt"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("base attributes error = %v", err)
+	}
+	ws.State.Index[path] = vfs.Node{Kind: vfs.File, Ref: "missing"}
+	if _, err := attrs.mode(ctx, "file.txt"); err == nil || !strings.Contains(err.Error(), "missing Git blob") {
+		t.Errorf("index attributes error = %v", err)
+	}
+}
