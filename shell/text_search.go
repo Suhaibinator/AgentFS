@@ -87,6 +87,10 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -v, --invert-match       Select lines that do not match
   -w, --word-regexp        Match whole words
   -x, --line-regexp        Match whole lines
+  -b, --byte-offset        Show zero-based byte offsets
+      --column             Show one-based byte columns
+      --vimgrep            Print a location for each match
+      --heading            Group results under file names
   -n, --line-number        Show line numbers
   -N, --no-line-number     Suppress line numbers
       --count-matches      Count occurrences
@@ -146,7 +150,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
-	needPositions := (flags['o'] && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
+	needPositions := ((flags['o'] || options.column || options.vimgrep) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
 	var expressions []string
 	utf8Locale := true
 	if options.files {
@@ -259,11 +263,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if options.maxCount == 0 {
 		return Exit(1)
 	}
-	printedGroup := false
+	printedGroup, printedHeading := false, false
 	matched := false
 	searched := false
 	var outputErr error
-	output := func(value string) error {
+	writeResult := func(value string) error {
 		outputErr = writeText(c.Stdout, value)
 		return outputErr
 	}
@@ -288,6 +292,12 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if flags['0'] {
 				header = name + nameEnd
 			}
+		}
+		output := writeResult
+		if options.heading && header != "" && !flags['c'] && !flags['l'] && !without {
+			output = headingOutput(output, name+nameEnd, &printedHeading)
+			header = ""
+			printedGroup = false
 		}
 		// ripgrep sniffs a byte-order mark and drops a UTF-8 one before
 		// it searches, so line 1 starts after the mark. GNU grep keeps it.
@@ -402,7 +412,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				if limited && !ripgrep || !selects(line) {
 					if around.after > 0 {
 						around.after--
-						if err := around.line(i, line); err != nil {
+						if err := around.line(i, line, start); err != nil {
 							return printed, true, err
 						}
 					}
@@ -432,19 +442,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				if flags['c'] {
 					continue
 				}
-				prefix := header
-				if flags['n'] {
-					prefix += strconv.Itoa(i+1) + ":"
-				}
 				if needPositions {
-					lineText := string(line)
-					err := patterns[0].visitMatches(ctx, lineText, func(start, end int) error {
-						if start == end && !ripgrep {
-							return nil
-						}
-						printed = true
-						return output(prefix + lineText[start:end] + "\n")
-					})
+					wrote, err := options.printMatches(ctx, patterns[0], string(line), header, i, start, ripgrep, output)
+					printed = printed || wrote
 					if err != nil {
 						return printed, true, err
 					}
@@ -454,7 +454,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					continue // GNU grep selects inverted lines without printing their text.
 				}
 				printed = true
-				if err := output(prefix + string(line) + "\n"); err != nil {
+				if err := output(options.matchPrefix(header, i, -1, start) + string(line) + "\n"); err != nil {
 					return printed, true, err
 				}
 			}
@@ -596,7 +596,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				if flags['q'] {
 					return stopTextSearch
 				}
-				return output(displayName + nameEnd)
+				return writeResult(displayName + nameEnd)
 			}
 			return readFile(name, displayName, len(paths) > 1 || depth > 0, depth == 0)
 		},
@@ -609,7 +609,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if flags['q'] {
 				return nil
 			}
-			searchErr = output("<stdin>" + nameEnd)
+			searchErr = writeResult("<stdin>" + nameEnd)
 		case target == "-":
 			name := "(standard input)"
 			if ripgrep {

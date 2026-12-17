@@ -9,6 +9,7 @@ import (
 )
 
 type textSearch struct {
+	column, heading, vimgrep             bool
 	dotall                               bool
 	grepFilters                          grepFilters
 	files, typeList, reverse, binary     bool
@@ -34,6 +35,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 	options := textSearch{flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, maxDepth: -1, groupSeparator: "--\n"}
 	contextLines := -1
 	var operands []string
+	var noColumn bool
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
@@ -78,6 +80,19 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 		if ripgrep {
 			switch arg {
+			case "--heading", "--no-heading":
+				options.heading = arg == "--heading"
+				continue
+			case "--column", "--no-column":
+				options.column = arg == "--column"
+				noColumn = !options.column
+				continue
+			case "--vimgrep":
+				options.vimgrep = true
+				continue
+			case "--no-byte-offset":
+				delete(options.flags, 'b')
+				continue
 			case "--follow":
 				options.follow = true
 				continue
@@ -228,6 +243,8 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			}
 		case "--line-number":
 			arg = "-n"
+		case "--byte-offset":
+			arg = "-b"
 		case "--ignore-case":
 			arg = "-i"
 		case "--case-sensitive":
@@ -277,7 +294,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 				}
 				break
 			}
-			allowed := "aniFvclqHhxw"
+			allowed := "abniFvclqHhxw"
 			if ripgrep {
 				allowed += "IsUSoN0u.L"
 			} else {
@@ -372,6 +389,13 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 	}
 parsed:
+	if options.vimgrep {
+		options.column = !noColumn
+		options.flags['H'] = !options.flags['h']
+	}
+	if (options.column || options.vimgrep) && !options.flags['N'] {
+		options.flags['n'] = true
+	}
 	// Per-side options override -C regardless of flag order.
 	if options.before < 0 {
 		options.before = contextLines

@@ -4,7 +4,6 @@ import (
 	"context"
 	"iter"
 	"regexp/syntax"
-	"strconv"
 )
 
 // Like ripgrep, use ordinary line counting when -U has no effect on the
@@ -43,6 +42,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 	start, end, ok := next()
 	around := o.contextLines(data, printedGroup, header, output)
 	offset, groups, last := 0, 0, -2
+	column := -1
 	for i, line := range splitSearchLines(data, "\n") {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -57,11 +57,14 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 		if o.maxCount >= 0 && groups > o.maxCount {
 			break
 		}
-		prefix := header
+		if hit && start >= pos {
+			column = start - pos
+		}
+		if !hit {
+			column = -1
+		}
+		prefix := o.matchPrefix(header, i, column, pos)
 		if selected {
-			if flags['n'] {
-				prefix += strconv.Itoa(i+1) + ":"
-			}
 			if o.showContext && !summary {
 				if err := around.before(ctx, i, pos, o.before); err != nil {
 					return false, err
@@ -78,6 +81,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 		for ok && start < offset {
 			if !flags['v'] {
 				if start >= pos {
+					column = start - pos
 					if stop, err := found(); stop || err != nil {
 						return stop, err
 					}
@@ -85,7 +89,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 				if flags['o'] && !summary {
 					lo, hi := max(start, pos), min(end, offset-1)
 					if hi > lo {
-						if err := output(prefix + string(data[lo:hi]) + "\n"); err != nil {
+						if err := output(o.matchPrefix(header, i, column, start) + string(data[lo:hi]) + "\n"); err != nil {
 							return false, err
 						}
 					}
@@ -102,7 +106,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 			}
 		} else if !selected && around.after > 0 {
 			around.after--
-			if err := around.line(i, line); err != nil {
+			if err := around.line(i, line, pos); err != nil {
 				return false, err
 			}
 		}

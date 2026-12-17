@@ -15,14 +15,17 @@ type contextLines struct {
 	last, after       int
 	printed           *bool
 	header, separator string
-	numbers           bool
+	numbers, offsets  bool
 	output            func(string) error
 }
 
-func (c *contextLines) line(i int, b []byte) error {
+func (c *contextLines) line(i int, b []byte, offset int) error {
 	prefix := c.header
 	if c.numbers {
 		prefix += strconv.Itoa(i+1) + "-"
+	}
+	if c.offsets {
+		prefix += strconv.Itoa(offset) + "-"
 	}
 	c.last = i
 	return c.output(prefix + string(b) + "\n")
@@ -47,9 +50,10 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := c.line(first+j, b); err != nil {
+		if err := c.line(first+j, b, start); err != nil {
 			return err
 		}
+		start += len(b) + 1
 	}
 	c.last = i
 	return nil
@@ -59,5 +63,5 @@ func (o textSearch) contextLines(data []byte, printed *bool, header string, outp
 	if header != "" {
 		header = strings.TrimSuffix(header, ":") + "-"
 	}
-	return contextLines{data: data, last: -1, printed: printed, header: header, separator: o.groupSeparator, numbers: o.flags['n'], output: output}
+	return contextLines{data: data, last: -1, printed: printed, header: header, separator: o.groupSeparator, numbers: o.flags['n'], offsets: o.flags['b'], output: output}
 }

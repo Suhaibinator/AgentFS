@@ -172,3 +172,28 @@ func TestLinuxCacheRegexErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheMatchLocations(t *testing.T) {
+	for _, script := range []string{
+		"rg --column alpha positions", "rg --column -N alpha positions",
+		"rg --column -o alpha positions", "rg --column -v alpha positions",
+		"rg -b alpha positions", "rg -nbH alpha positions", "rg -nbo alpha positions",
+		"rg --column -nboH alpha positions", "rg --column -nHb -C1 alpha positions",
+		"rg --column -nboH alpha bom", "rg -b --no-byte-offset alpha positions",
+		"rg --vimgrep alpha positions", "rg --vimgrep -o alpha positions",
+		"rg --vimgrep --no-filename alpha positions", "rg --vimgrep --no-column alpha positions",
+		"rg -j1 --heading -n alpha positions bom", "rg -j1 --heading -nC1 alpha positions bom",
+		"rg --heading -Hn alpha positions", "rg --heading -n alpha positions",
+		"rg --heading --sort path -H -0 alpha positions", "rg --no-heading -Hn alpha positions",
+		`rg -Uno --column -b 'ha\nend' positions`, `rg -Un --column -b 'ha\nend' positions`,
+		"grep -nHb -C1 alpha positions", "grep -onHb alpha positions",
+		"grep --byte-offset -n -B1 last positions",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "positions", data: "start\né alpha alpha\nend\nlast alpha\n"},
+				{name: "bom", data: "\ufeffone alpha\ntest alpha\n"},
+			}})
+		})
+	}
+}
