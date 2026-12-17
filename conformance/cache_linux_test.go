@@ -1,6 +1,9 @@
 package conformance
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Single-file commands keep defined ordering. Where traversal order is
 // unspecified, sort in both shells with pipefail enabled.
@@ -388,6 +391,43 @@ func TestLinuxCacheNullData(t *testing.T) {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
 				{name: "records", data: "alpha\nbeta\x00xx\x00yy\x00zz\x00alpha\x00last"},
+			}})
+		})
+	}
+}
+
+func TestLinuxCacheBinaryBuffers(t *testing.T) {
+	for _, script := range []string{
+		"rg --no-config --no-mmap a buf/file", "rg --mmap a buf/file",
+		"rg --mmap -n a buf", "rg --no-mmap -n a buf",
+		"rg --mmap --no-mmap a buf/file", "rg --no-mmap --mmap a buf/file",
+		"rg --no-mmap --binary a buf", "rg --mmap --binary a buf",
+		"rg --no-mmap -m1 a buf/file", "rg --no-mmap -m2 a buf/file",
+		"rg --no-mmap -l a buf/file", "rg --no-mmap -c a buf/file",
+		"rg --no-mmap -a a buf", "rg --mmap -a a buf",
+		"rg --mmap a <buf/file", "rg --no-mmap a <buf/file",
+		"cat buf/file | rg --mmap a", "cat buf/file | rg --no-mmap a",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "buf/file", data: "a\nx\x00nothing\n"},
+			}})
+		})
+	}
+}
+
+func TestLinuxCacheLateBinaryData(t *testing.T) {
+	for _, script := range []string{
+		"rg --mmap hit large", "rg --no-mmap hit large",
+		"rg --mmap -c hit large", "rg --no-mmap -c hit large",
+		"rg --mmap hit large/file", "rg --no-mmap hit large/file",
+		"rg --mmap -c hit large/file", "rg --no-mmap -c hit large/file",
+		"rg --mmap tail large/file", "rg --no-mmap tail large/file",
+		"rg --mmap tail large", "rg --no-mmap tail large",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "large/file", data: "hit\n" + strings.Repeat("x\n", 35000) + "hit\n\x00hit\ntail\n"},
 			}})
 		})
 	}

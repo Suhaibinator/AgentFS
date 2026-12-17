@@ -107,6 +107,15 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 	if mode != binaryAsText {
 		nul = bytes.IndexByte(data, 0)
 	}
+	// A mapped file is sampled once. Beyond that sample ripgrep only
+	// inspects the lines selected by the matcher for binary bytes.
+	const bufferSize = 64 << 10
+	if !streamed && s.ripgrep && nul >= bufferSize {
+		nul = s.mappedNUL(ctx, data, nul)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if nul < 0 {
 		mode = binaryAsText
 	}
@@ -268,24 +277,26 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		}
 		return finish()
 	}
-	// ripgrep checks each buffer it reads for a NUL byte before it
-	// searches that buffer. A stream (stdin, or a file found while
-	// walking a directory) passes through a decoder that first sniffs
-	// at most three bytes for a byte-order mark, so complete lines in
-	// those bytes are searched as text before the NUL is seen. A named
-	// file is memory-mapped on Linux and checked as a whole. AgentFS
-	// treats the rest of each input as one buffer. When the sniffed
-	// bytes were a byte-order mark there is no line before the check.
+	// Streams sniff three bytes for a BOM, then consume complete lines
+	// in 64 KiB buffers. Do not print any line in the buffer containing
+	// the NUL. A mapped reader can print up to the selected binary line.
 	early := 0
-	if streamed && !bom && !(mode == binaryQuit && flags['c']) {
-		head := data[:min(3, len(data))]
-		if bytes.IndexByte(head, 0) < 0 {
-			early = bytes.LastIndexByte(head, '\n') + 1
+	if !(mode == binaryQuit && flags['c']) {
+		switch {
+		case !streamed && nul >= bufferSize:
+			early = bytes.LastIndexByte(data[:nul], '\n') + 1
+		case streamed && nul >= bufferSize:
+			early = bytes.LastIndexByte(data[:nul/bufferSize*bufferSize], '\n') + 1
+		case streamed && !bom && nul >= 3:
+			early = bytes.LastIndexByte(data[:3], '\n') + 1
 		}
 	}
 	printed, stop, err := searchLines(data[:early])
 	if stop || err != nil {
 		return err
+	}
+	if selected == options.maxCount && options.after == 0 {
+		return finish()
 	}
 	notePrefix := ""
 	if header != "" {
@@ -299,6 +310,9 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			return output(notePrefix + "WARNING: stopped searching binary file after match " + binaryNote)
 		}
 		return nil
+	}
+	if printed {
+		return output(notePrefix + "binary file matches " + binaryNote)
 	}
 	// A named input is searched with NUL as a line terminator, and the
 	// first match is reported in place of the line.
@@ -333,4 +347,25 @@ func (s *searchRun) inputMode(explicit bool) binarySearch {
 		return binaryConvert
 	}
 	return binaryQuit
+}
+
+func (s *searchRun) mappedNUL(ctx context.Context, data []byte, nul int) int {
+	for {
+		if ctx.Err() != nil {
+			return -1
+		}
+		start := bytes.LastIndexByte(data[:nul], '\n') + 1
+		end := len(data)
+		if n := bytes.IndexByte(data[nul:], '\n'); n >= 0 {
+			end = nul + n
+		}
+		if s.selects(data[start:end]) {
+			return nul
+		}
+		next := bytes.IndexByte(data[end:], 0)
+		if next < 0 {
+			return -1
+		}
+		nul = end + next
+	}
 }

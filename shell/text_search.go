@@ -220,7 +220,13 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			}
 			return run.writeResult(displayName + nameEnd)
 		}
-		return run.search(ctx, displayName, data, prefix, explicit, !explicit)
+		// With a regular file, ripgrep can inspect the bytes directly or
+		// stream them via its decoder. Stdin is always a stream.
+		streamed := !explicit
+		if options.mmap != nil {
+			streamed = !*options.mmap
+		}
+		return run.search(ctx, displayName, data, prefix, explicit, streamed)
 	}
 	var prepareSearch func(context.Context, string) error
 	prepareDir := func(name string) error {

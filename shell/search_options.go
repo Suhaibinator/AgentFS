@@ -14,6 +14,7 @@ type globArgument struct {
 }
 
 type textSearch struct {
+	mmap                                 *bool
 	recordEnd                            string
 	template                             *string
 	replacement                          []replacementPart
@@ -242,6 +243,11 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		return true
 	}
 	switch arg {
+	case "--no-config":
+		// The embedded command never loads host configuration.
+	case "--mmap", "--no-mmap":
+		enabled := arg == "--mmap"
+		o.mmap = &enabled
 	case "--max-columns-preview", "--no-max-columns-preview":
 		o.preview = arg == "--max-columns-preview"
 	case "--no-context-separator":

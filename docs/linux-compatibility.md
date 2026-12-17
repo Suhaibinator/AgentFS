@@ -20,7 +20,6 @@ also occur without a disk cache.
 | `rg --stats alpha a.txt` | Print the match followed by counts and timings | Reject the flag with status 2 |
 | `rg --color=always alpha a.txt` | Include ANSI escape sequences even through a pipe | Reject forced color with status 2 |
 | `rg --sort modified alpha a.txt` | Print `alpha` and order multiple inputs by modification time | Reject this sort key with status 2 |
-| `rg --no-mmap alpha a.txt` | Print `alpha` | Reject the flag with status 2 |
 | `rg --version` | Report ripgrep 14.1.1 and build features | Reject the flag with status 2 |
 | `rg --help` and `help test` | Print the native command documentation | Print shorter help for the implemented options |
 | `ls -l a.txt` | Include link count, ownership, size and modification time | Show only mode and name |
