@@ -14,8 +14,8 @@ type globArgument struct {
 }
 
 type textSearch struct {
-	maxColumns int
-	preview bool
+	maxColumns                           int
+	preview                              bool
 	maxFileSize                          *uint64
 	passthru                             bool
 	ignoreDiagnostic                     func(string, bool) error
