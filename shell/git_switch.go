@@ -126,7 +126,9 @@ func (r gitRepo) tagCommit(ctx context.Context, tag string) (string, bool, error
 		return "", false, nil
 	}
 	id, err := r.provider.Resolve(ctx, r.mount.Repository, "refs/tags/"+tag)
-	if errors.Is(err, fs.ErrNotExist) {
+	// A branch-only provider can explicitly decline tag resolution.
+	// Keep branch reads available without suppressing real lookup errors.
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, scm.ErrUnsupported) {
 		return "", false, nil
 	}
 	return id, err == nil, err

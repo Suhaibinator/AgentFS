@@ -402,3 +402,31 @@ func TestGitAddingMissingChildDoesNotStageReplacingParent(t *testing.T) {
 		t.Fatalf("pushed sibling = %q, %v", got, err)
 	}
 }
+
+type branchOnlyProvider struct{ scm.Provider }
+
+func (p branchOnlyProvider) Resolve(ctx context.Context, repo, ref string) (string, error) {
+	if strings.HasPrefix(ref, "refs/tags/") {
+		return "", fmt.Errorf("no tags: %w", scm.ErrUnsupported)
+	}
+	return p.Provider.Resolve(ctx, repo, ref)
+}
+
+func TestGitShowBranchWithoutTags(t *testing.T) {
+	ctx := t.Context()
+	ws, provider, _ := gitFixture(t)
+	ws, err := vfs.Open(ws.State, map[string]scm.Provider{"memory": branchOnlyProvider{provider}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.WriteFile(ctx, "file.txt", []byte("local\n")); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ctx, ws, "add", "file.txt")
+	gitRun(t, ctx, ws, "commit", "-m", "local")
+	for ref, want := range map[string]string{"HEAD": "local\n", "main": "local\n", "other": "base\n"} {
+		if got := gitRun(t, ctx, ws, "show", ref+":file.txt"); got != want {
+			t.Errorf("show %s: got %q, want %q", ref, got, want)
+		}
+	}
+}
