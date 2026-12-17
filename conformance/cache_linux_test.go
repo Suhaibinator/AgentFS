@@ -269,3 +269,29 @@ func TestLinuxCacheIgnoreFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheSearchLimits(t *testing.T) {
+	for _, script := range []string{
+		"rg --passthru -nH alpha data", "rg --passthrough -n absent data",
+		"rg --passthru -nv alpha data", "rg --passthru -n -o alpha data",
+		"rg --passthru -nm1 alpha data", "rg --passthru -nC1 alpha data",
+		"rg -nC1 --passthru alpha data", "rg --passthru -c alpha data",
+		"rg --passthru --files-without-match absent data",
+		"rg --passthru -nU 'one\\ntwo' data",
+		"rg -xw alpha data", "rg -wx alpha data",
+		"rg --max-filesize=3 -l alpha data", "rg --max-filesize=3 --files data",
+		"rg --max-filesize=0 --sort path --files .",
+		"rg --max-filesize=4 --sort path --files .",
+		"rg --max-filesize 1K --sort path -l alpha .",
+		"printf a > data; rg --max-filesize 1 --sort path -l a .",
+		"rg --max-filesize=0 alpha", "rg --max-filesize=2k alpha .",
+		"rg --max-filesize=18446744073709551615K alpha .",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "data", data: "one\ntwo\nalpha beta alpha\nthree\nfour\nalpha\nlast\n"},
+				{name: "tiny", data: "tiny"}, {name: "empty"},
+			}})
+		})
+	}
+}

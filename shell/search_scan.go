@@ -191,7 +191,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 	}
 	// searchLines searches text lines and reports whether it printed one.
 	searchLines := func(text []byte) (printed, stop bool, err error) {
-		showContext := options.showContext && !flags['l'] && !flags['q'] && !flags['c']
+		showContext := options.showContext && !s.without && !flags['l'] && !flags['q'] && !flags['c']
 		var around contextLines
 		if showContext {
 			around = options.contextLines(text, &s.printedGroup, header, output)
@@ -208,8 +208,8 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				break
 			}
 			if limited && !s.ripgrep || !s.selects(line) {
-				if around.after > 0 {
-					around.after--
+				if around.after > 0 || showContext && options.passthru {
+					around.after = max(0, around.after-1)
 					if err := around.line(i, line, start); err != nil {
 						return printed, true, err
 					}

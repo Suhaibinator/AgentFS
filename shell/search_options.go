@@ -14,6 +14,8 @@ type globArgument struct {
 }
 
 type textSearch struct {
+	maxFileSize                          *uint64
+	passthru                             bool
 	ignoreDiagnostic                     func(string, bool) error
 	noIgnoreMessages                     bool
 	ignoreFiles                          []string
@@ -81,6 +83,11 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			break
 		}
 		if strings.HasPrefix(arg, "--") {
+			if ripgrep && (arg == "--passthru" || arg == "--passthrough") {
+				options.passthru = true
+				options.before, options.after, contextLines = -1, -1, -1
+				continue
+			}
 			if options.setLong(arg, ripgrep) {
 				continue
 			}
@@ -140,7 +147,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 	if options.after < 0 {
 		options.after = contextLines
 	}
-	options.showContext = options.before > 0 || options.after > 0 || !ripgrep && (options.before == 0 || options.after == 0)
+	options.showContext = options.passthru || options.before > 0 || options.after > 0 || !ripgrep && (options.before == 0 || options.after == 0)
 	if !ripgrep && options.flags['o'] {
 		options.showContext = false
 	}
@@ -408,7 +415,7 @@ var grepValueFlags = map[string]byte{
 }
 
 var ripgrepValueFlags = map[string]byte{
-	"--ignore-file": 'X', "--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
+	"--max-filesize": 'Z', "--ignore-file": 'X', "--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
 	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K',
 }
 
@@ -442,6 +449,13 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		return nil
 	case 'E':
 		return options.encoding.set(name, value)
+	case 'Z':
+		size, err := parseSearchSize(value)
+		if err != nil {
+			return fmt.Errorf("error parsing flag %s: invalid size: %w", name, err)
+		}
+		options.maxFileSize = &size
+		return nil
 	case 'X':
 		options.ignoreFiles = append(options.ignoreFiles, value)
 		return nil
@@ -477,6 +491,9 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		}
 		return fmt.Errorf("%s: invalid context length argument", value)
 	}
+	if flag == 'A' || flag == 'B' || flag == 'C' {
+		options.passthru = false
+	}
 	switch flag {
 	case 'B':
 		options.before = n
@@ -492,4 +509,24 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		options.maxDepth = n
 	}
 	return nil
+}
+
+func parseSearchSize(value string) (uint64, error) {
+	digits, shift := value, 0
+	if len(value) > 0 {
+		if i := strings.IndexByte("KMG", value[len(value)-1]); i >= 0 {
+			digits, shift = value[:len(value)-1], 10*(i+1)
+		}
+	}
+	n, err := strconv.ParseUint(digits, 10, 64)
+	if errors.Is(err, strconv.ErrRange) {
+		return 0, fmt.Errorf("invalid integer found in size '%s': number too large to fit in target type", value)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("invalid format for size '%s', which should be a non-empty sequence of digits followed by an optional 'K', 'M' or 'G' suffix", value)
+	}
+	if n<<shift>>shift != n {
+		return 0, fmt.Errorf("size too big in '%s'", value)
+	}
+	return n << shift, nil
 }

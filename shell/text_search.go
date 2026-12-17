@@ -31,7 +31,9 @@ When multiline mode is enabled, new line characters can be matched.`)
 const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
        rg [OPTIONS] -e PATTERN ... [PATH ...]
 
-      --files              List paths without searching their contents
+      --files              List candidate file paths
+      --max-filesize SIZE  Skip larger files during recursive traversal
+      --passthru           Print nonmatches as context
   -g, --glob GLOB          Include or exclude paths
   -t, --type TYPE          Include a file type (-T to exclude)
   -L, --follow             Follow symbolic links
@@ -149,7 +151,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	// from its bytes. U+FFFD can match malformed UTF-8. An inverted
 	// search or --include-zero still needs to process a nonmatch.
 	var literal []byte
-	if ripgrep && !options.files && !flags['v'] && !options.includeZero && !without {
+	if ripgrep && !options.files && !flags['v'] && !options.includeZero && !options.passthru && !without {
 		prefix, _ := patterns[0].re.LiteralPrefix()
 		if !strings.ContainsRune(prefix, utf8.RuneError) {
 			literal = []byte(prefix)
@@ -190,9 +192,26 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		return writeText(c.Stderr, fmt.Sprintf("%s: %s\n", command, diagnostic))
 	}
 	readFile := func(name, displayName string, prefix, explicit bool) error {
-		data, err := c.FS.ReadFile(ctx, name)
-		if err != nil {
-			return unreadable(displayName, false, err)
+		// VFS entries need not carry a size. Use the effective bytes before
+		// decoding, including for private edits and --files with a limit.
+		limited := !explicit && options.maxFileSize != nil
+		var data []byte
+		if !options.files || limited {
+			var err error
+			data, err = c.FS.ReadFile(ctx, name)
+			if err != nil {
+				return unreadable(displayName, false, err)
+			}
+			if limited && uint64(len(data)) > *options.maxFileSize {
+				return nil
+			}
+		}
+		if options.files {
+			run.matched = true
+			if flags['q'] {
+				return stopTextSearch
+			}
+			return run.writeResult(displayName + nameEnd)
 		}
 		return run.search(ctx, displayName, data, prefix, explicit, !explicit)
 	}
@@ -230,13 +249,6 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		file: func(name, displayName string, depth int) error {
 			if len(options.paths) == 0 {
 				displayName = strings.TrimPrefix(displayName, "./")
-			}
-			if options.files {
-				run.matched = true
-				if flags['q'] {
-					return stopTextSearch
-				}
-				return run.writeResult(displayName + nameEnd)
 			}
 			return readFile(name, displayName, len(paths) > 1 || depth > 0, depth == 0)
 		},

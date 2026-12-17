@@ -104,8 +104,8 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 			if err := output(prefix + string(line) + "\n"); err != nil {
 				return false, err
 			}
-		} else if !selected && around.after > 0 {
-			around.after--
+		} else if !selected && !summary && (around.after > 0 || o.passthru) {
+			around.after = max(0, around.after-1)
 			if err := around.line(i, line, pos); err != nil {
 				return false, err
 			}
