@@ -39,7 +39,7 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 func (m *lineRegexp) excludedLines(ctx context.Context, text string, separator byte) iter.Seq2[int, int] {
 	return func(yield func(int, int) bool) {
 		input := text
-		var offsets []int
+		var offsets byteOffsets
 		if m.byteMode {
 			input, offsets = encodeByteInput(text, true, m.byteBias)
 		}
@@ -64,7 +64,7 @@ func (m *lineRegexp) excludedLines(ctx context.Context, text string, separator b
 			}
 			pos = end
 			if offsets != nil {
-				start, end = offsets[start], offsets[end]
+				start, end = offsets.original(start), offsets.original(end)
 			}
 			if !yield(start, end) {
 				return

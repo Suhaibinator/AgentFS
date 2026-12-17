@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"slices"
@@ -156,36 +157,58 @@ func (m *lineRegexp) NumSubexp() int { return m.numGroup }
 // The C locale treats each input byte as one character. Go regular
 // expressions operate on runes, so give each byte its own rune and retain
 // source offsets for sed captures. ASCII input needs no translation.
-func regexpByteInput(input string, wantOffsets bool) (string, []int) {
+func regexpByteInput(input string, wantOffsets bool) (string, byteOffsets) {
 	return encodeByteInput(input, wantOffsets, 0)
 }
 
-func encodeByteInput(input string, wantOffsets bool, bias rune) (string, []int) {
-	if !slices.ContainsFunc([]byte(input), func(b byte) bool { return b >= utf8.RuneSelf }) {
+// Every translated rune represents one source byte. For each 64 bytes
+// of encoded input keep a bit at each rune start and the count of earlier
+// runes. Counting set bits before a capture boundary recovers its original
+// offset in constant time without storing an integer for every byte.
+type byteOffsets []struct {
+	earlier int
+	starts  uint64
+}
+
+func (offsets byteOffsets) original(pos int) int {
+	block := offsets[pos/64]
+	before := uint64(1)<<(pos%64) - 1
+	return block.earlier + bits.OnesCount64(block.starts&before)
+}
+
+func encodeByteInput(input string, wantOffsets bool, bias rune) (string, byteOffsets) {
+	high := 0
+	for i := range len(input) {
+		high += int(input[i] >> 7)
+	}
+	if high == 0 {
 		return input, nil
 	}
-	encoded := make([]byte, 0, len(input))
-	var offsets []int
+	// Both supported mappings have a fixed width for bytes 0x80..0xff.
+	size := len(input) + high*(utf8.RuneLen(bias+utf8.RuneSelf)-1)
+	var encoded strings.Builder
+	encoded.Grow(size)
+	var offsets byteOffsets
 	if wantOffsets {
-		offsets = make([]int, 0, len(input)+1)
+		offsets = make(byteOffsets, size/64+1) // include the final boundary
 	}
 	for i := range len(input) {
-		before := len(encoded)
+		if wantOffsets {
+			pos := encoded.Len()
+			offsets[pos/64].starts |= uint64(1) << (pos % 64)
+		}
 		r := rune(input[i])
 		if r >= utf8.RuneSelf {
 			r += bias
 		}
-		encoded = utf8.AppendRune(encoded, r)
-		if wantOffsets {
-			for range len(encoded) - before {
-				offsets = append(offsets, i)
-			}
-		}
+		encoded.WriteRune(r)
 	}
-	if wantOffsets {
-		offsets = append(offsets, len(input))
+	count := 0
+	for i := range offsets {
+		offsets[i].earlier = count
+		count += bits.OnesCount64(offsets[i].starts)
 	}
-	return string(encoded), offsets
+	return encoded.String(), offsets
 }
 
 func (m *lineRegexp) useVM(input string) bool {
@@ -227,7 +250,7 @@ func (m *lineRegexp) matchOffsets(ctx context.Context, text string, includeEnd b
 func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, includeEnd bool) iter.Seq[[]int] {
 	return func(yield func([]int) bool) {
 		input := text
-		var offsets []int
+		var offsets byteOffsets
 		if m.byteMode {
 			input, offsets = encodeByteInput(input, true, m.byteBias)
 		}
@@ -266,7 +289,7 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 				if offsets != nil {
 					for i, at := range match {
 						if at >= 0 {
-							match[i] = offsets[at]
+							match[i] = offsets.original(at)
 						}
 					}
 				}
@@ -289,7 +312,7 @@ func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
 		return m.re.FindAllSubmatchIndex(b, n)
 	}
 	input := string(b)
-	var offsets []int
+	var offsets byteOffsets
 	if m.byteMode {
 		input, offsets = encodeByteInput(input, true, m.byteBias)
 	}
@@ -303,7 +326,7 @@ func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
 		for _, match := range matches {
 			for i, pos := range match {
 				if pos >= 0 {
-					match[i] = offsets[pos]
+					match[i] = offsets.original(pos)
 				}
 			}
 		}
