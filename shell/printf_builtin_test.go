@@ -65,3 +65,14 @@ func TestPrintfRespectsContext(t *testing.T) {
 		t.Fatalf("printf wrote %q with error %v", &out, err)
 	}
 }
+
+func TestPrintfBoundsReescapedUnicode(t *testing.T) {
+	ws := syntaxWorkspace(t)
+	ws.State.Env["LC_ALL"] = "C"
+	var out, diagnostics bytes.Buffer
+	input := strings.Repeat("a", maxPrintfFieldBytes-4) + `\u80`
+	err := printfBuiltin(t.Context(), &Call{FS: ws, Args: []string{"%b", input}, Stdout: &out, Stderr: &diagnostics})
+	if !errors.Is(err, ErrIntermediateLimit) || out.Len() != 0 {
+		t.Fatalf("overflowing escape wrote %d bytes with error %v", out.Len(), err)
+	}
+}

@@ -24,3 +24,22 @@ func TestLinuxCachePrintfConversions(t *testing.T) {
 	}
 	runOracle(t, oracleCase{linuxMatrix: true, utf8: true, script: `printf '%d:%i:%x' "'é" "'界" "'☺"`})
 }
+
+func TestLinuxCachePrintfUnicodeEscapes(t *testing.T) {
+	for _, locale := range []string{"C", "C.UTF-8"} {
+		for _, script := range []string{
+			`printf '\u41\u0000\x7f\u57'`,
+			`printf '%b' '\ue9\u00E9\U1f642\U000000e9'`,
+			`printf '\u00e9:%b\n' '\U0001F642' '\u754c'`,
+			`printf '<%06.4b>' '\u2603'`,
+			`printf '%b' '\ua\u4142c\U1F642\cstop' skipped`,
+			`printf '\x\uQQ\U|%b' '\u\U\x!'`,
+			`printf '\uD800\U00110000\U00200000\U04000000\U7FFFFFFF\UFFFFFFFF'`,
+			`printf '\xEF\xBB\xBFalpha\n\u00E9\n' > unicode; rg -n alpha unicode; cat unicode`,
+		} {
+			t.Run(locale+"/"+script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, utf8: locale == "C.UTF-8", script: script})
+			})
+		}
+	}
+}
