@@ -45,6 +45,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -e, --regexp PATTERN     Add a search pattern
   -F, --fixed-strings      Match literal strings
   -a, --text               Search text containing NUL bytes
+  -r, --replace TEXT      Replace matches in the output
   -o, --only-matching      Print each match on its own line
   -U, --multiline          Allow matches to cross line boundaries
       --multiline-dotall   Let . match newlines in multiline mode
@@ -144,10 +145,13 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
-	needPositions := ((flags['o'] || options.column || options.vimgrep) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
+	needPositions := ((flags['o'] || options.column || options.vimgrep || options.template != nil) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
 	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions)
 	if err != nil {
 		return failure(err)
+	}
+	if !options.files && options.template != nil && needPositions {
+		options.replacement = patterns[0].replacement(*options.template)
 	}
 	// Skip a file only if every match requires a literal prefix absent
 	// from its bytes. U+FFFD can match malformed UTF-8. An inverted

@@ -355,3 +355,15 @@ func TestReadFailuresRemainVisibleOnlyToHost(t *testing.T) {
 		}
 	}
 }
+
+func TestRipgrepBoundsReplacement(t *testing.T) {
+	m, err := compileLineRegexpMode("(.+)", unicodeWordRune, false, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := textSearch{replacement: m.replacement(strings.Repeat("$1", 1025))}
+	got, _, err := o.replaceMatches(t.Context(), m, strings.Repeat("a", defaultIntermediateBytes/1024), false)
+	if !errors.Is(err, errReplacementLimit) || len(got) != 0 {
+		t.Fatalf("oversized replacement: %d bytes, %v", len(got), err)
+	}
+}

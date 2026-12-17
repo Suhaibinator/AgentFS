@@ -24,19 +24,27 @@ func (o *textSearch) matchPrefix(header string, line, column, offset int) string
 
 func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, output func(string) error) (bool, error) {
 	printed := false
+	matches := pattern.matchOffsets(ctx, text)
+	if o.template != nil {
+		var err error
+		text, matches, err = o.replaceMatches(ctx, pattern, text, o.flags['o'] || o.vimgrep || o.maxColumns > 0)
+		if err != nil {
+			return false, err
+		}
+	}
 	whole := text
 	if !o.flags['o'] && o.tooLong(text, terminated) {
 		// Count once even if --vimgrep will repeat the line for every match.
 		preview := o.linePreview(text)
 		count := 0
-		for start := range pattern.matchOffsets(ctx, text) {
+		for start := range matches {
 			if start >= len(preview) {
 				count++
 			}
 		}
 		whole = o.omission(preview, false, count)
 	}
-	for start, end := range pattern.matchOffsets(ctx, text) {
+	for start, end := range matches {
 		if start == end && !ripgrep {
 			continue
 		}

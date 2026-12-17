@@ -37,7 +37,16 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 		// ranges. Inverted ranges contain no occurrences.
 		return false, nil
 	}
-	next, stop := iter.Pull2(pattern.matchOffsets(ctx, string(data)))
+	text := string(data)
+	matches := pattern.matchOffsets(ctx, text)
+	if o.template != nil && !summary && !flags['v'] {
+		replaced, spans, err := o.replaceMatches(ctx, pattern, text, true)
+		if err != nil {
+			return false, err
+		}
+		data, matches = []byte(replaced), spans
+	}
+	next, stop := iter.Pull2(matches)
 	defer stop()
 	start, end, ok := next()
 	around := o.contextLines(data, printedGroup, header, output)

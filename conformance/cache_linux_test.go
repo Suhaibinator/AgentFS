@@ -339,3 +339,29 @@ func TestLinuxCacheCharacterClasses(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxCacheReplacements(t *testing.T) {
+	for _, script := range []string{
+		"rg -r X alpha source; cat source",
+		"rg -r X --column alpha source", "rg -r X --vimgrep alpha source",
+		"rg -bor X alpha source", "rg --column -or X alpha source",
+		"rg --replace='[$txt:$2:$0:$$]' '(?P<txt>alpha)([0-9]+)' source",
+		"rg -or '$txt/$2' '(?<txt>alpha)([0-9]+)' source",
+		"rg -r '$1X$3 ${1}X $00 $$ $0 $a' '(a)lpha' source",
+		"rg -or '$1' '\\b(alpha)\\d+\\b' source", "rg -wr '$1' '(alpha)\\d+' source",
+		"rg -or '$2|$1' '(alpha)([0-9]+)?' source",
+		"rg -on -r '' alpha source", "rg -n -r '' alpha source",
+		"rg -v -r X alpha source", "rg -c -r X alpha source",
+		"rg --passthru -n -r X alpha source",
+		"rg -r X -nC1 alpha source", "rg -r '[$0]' -o 'alpha|$' source",
+		"rg -n -r X -U 'x\\na' source", "rg -on -r X -U 'x\\na' source",
+		"rg -n -r '[$1]' -U '(x\\na)' source", "rg -n -r '[$1]' -o -U '(x\\na)' source",
+		"rg -or '$1' 'alpha(\\d+)' source > extracted; cat extracted; cat source",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "source", data: "prefix alpha123 other alpha4 suffix\nx\nabc\nalpha\n"},
+			}})
+		})
+	}
+}

@@ -212,6 +212,18 @@ func (m *lineRegexp) visitMatches(ctx context.Context, input string, visit func(
 
 func (m *lineRegexp) matchOffsets(ctx context.Context, text string) iter.Seq2[int, int] {
 	return func(yield func(int, int) bool) {
+		for match := range m.matchIndices(ctx, text, false) {
+			if !yield(match[0], match[1]) {
+				return
+			}
+		}
+	}
+}
+
+// Yield one match at a time, optionally retaining internal submatch offsets
+// for ripgrep replacement. Word assertions stay in the internal numbering.
+func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures bool) iter.Seq[[]int] {
+	return func(yield func([]int) bool) {
 		input := text
 		var offsets []int
 		if m.byteMode {
@@ -227,9 +239,17 @@ func (m *lineRegexp) matchOffsets(ctx context.Context, text string) iter.Seq2[in
 			var match []int
 			if useVM {
 				match = m.exec(input, pos, true)
-			} else if match = m.re.FindStringIndex(input[pos:]); match != nil {
-				match[0] += pos
-				match[1] += pos
+			} else {
+				if captures {
+					match = m.re.FindStringSubmatchIndex(input[pos:])
+				} else {
+					match = m.re.FindStringIndex(input[pos:])
+				}
+				for i, index := range match {
+					if index >= 0 {
+						match[i] += pos
+					}
+				}
 			}
 			if match == nil {
 				return
@@ -237,14 +257,14 @@ func (m *lineRegexp) matchOffsets(ctx context.Context, text string) iter.Seq2[in
 			start, end := match[0], match[1]
 			if start != end || end != previousEnd {
 				if offsets != nil {
-					start, end = offsets[start], offsets[end]
+					match[0], match[1] = offsets[start], offsets[end]
 				}
-				if !yield(start, end) {
+				if !yield(match) {
 					return
 				}
 			}
-			pos, previousEnd = match[1], match[1]
-			if match[0] == match[1] {
+			pos, previousEnd = end, end
+			if start == end {
 				_, width := utf8.DecodeRuneInString(input[pos:])
 				pos += max(width, 1)
 			}
