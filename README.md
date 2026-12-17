@@ -4,7 +4,7 @@ AgentFS is an embeddable Go workspace for coding agents. A host exposes one tool
 
 The module path is `github.com/Suhaibinator/AgentFS` and the minimum Go version is 1.27.4. Run `go test -run Example -v .` from this checkout for a working example that mounts a repository, searches it, and reads a second output page. A host can add the checkout to its local Go workspace with `go work use /path/to/AgentFS`.
 
-## Try it interactively
+## Try AgentFS interactively
 
 `cmd/agentfs-shell` lets you type commands into a workspace as an agent would, from a terminal:
 
