@@ -118,6 +118,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			s.stats.add(stats)
 		}()
 	}
+	name = options.displayPath(name)
 	header := ""
 	if !flags['h'] && (prefix || flags['H']) {
 		header = name + ":"
@@ -217,7 +218,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			if s.ripgrep {
 				end = options.outputEnd()
 			}
-			return output(options.styleHeader(header) + strconv.Itoa(count) + end)
+			return output(options.styleHeader(header, ":") + strconv.Itoa(count) + end)
 		}
 		return nil
 	}

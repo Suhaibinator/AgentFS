@@ -11,11 +11,11 @@ import (
 // Column numbers and byte offsets are in bytes, even in UTF-8 mode.
 // A whole-line result uses the offset of its line. -o uses the match.
 func (o *textSearch) matchPrefix(header string, line, column, offset int) string {
-	return o.linePrefix(header, line, column, offset, ":")
+	return o.linePrefix(header, line, column, offset, o.matchSeparator)
 }
 
 func (o *textSearch) linePrefix(header string, line, column, offset int, separator string) string {
-	header = o.styleHeader(header)
+	header = o.styleHeader(header, separator)
 	if o.flags['n'] {
 		header += o.style(lineStyle, strconv.Itoa(line+1)) + separator
 	}
@@ -29,14 +29,17 @@ func (o *textSearch) linePrefix(header string, line, column, offset int, separat
 }
 
 func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, output func(string) error) (bool, error) {
-	return o.printLineMatches(ctx, pattern, text, header, line, offset, ripgrep, terminated, ":", output)
+	return o.printLineMatches(ctx, pattern, text, header, line, offset, ripgrep, terminated, false, output)
 }
 
 // Inverted searches print matches on context lines. In multiline mode
 // the matcher sees the record terminator even though the printer elides it.
-func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, separator string, output func(string) error) (bool, error) {
+func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated, contextLine bool, output func(string) error) (bool, error) {
 	printed := false
-	contextLine := separator == "-"
+	separator := o.matchSeparator
+	if contextLine {
+		separator = o.contextSeparator
+	}
 	includeEnd := !ripgrep || terminated
 	original := text
 	crlf := o.crlf && terminated && strings.HasSuffix(text, "\r")

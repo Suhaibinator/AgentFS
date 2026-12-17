@@ -3,7 +3,6 @@ package shell
 import (
 	"bytes"
 	"context"
-	"strings"
 )
 
 // contextLines walks back only through the unprinted part of this input.
@@ -31,7 +30,7 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 			return err
 		}
 	}
-	prefix := c.options.linePrefix(c.header, i, -1, offset, "-")
+	prefix := c.options.linePrefix(c.header, i, -1, offset, c.options.contextSeparator)
 	body := c.options.lineBody(string(b), terminated, true)
 	return c.output(prefix + body + c.options.lineEnd(terminated, c.options.tooLong(string(b), terminated)))
 }
@@ -66,13 +65,10 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 
 func (s *searchRun) contextLines(ctx context.Context, data []byte, header string, output func(string) error) contextLines {
 	o := s.options
-	if strings.HasSuffix(header, ":") {
-		header = strings.TrimSuffix(header, ":") + "-"
-	}
 	c := contextLines{options: o, data: data, last: -1, printed: &s.printedGroup, header: header, separator: o.groupSeparator, output: output}
 	if s.ripgrep && o.flags['v'] && (o.colorMatches() || o.column || o.vimgrep || o.flags['o'] || o.template != nil) {
 		c.matches = func(i, offset int, text string, terminated bool) (bool, error) {
-			return o.printLineMatches(ctx, s.patterns[0], text, header, i, offset, true, terminated, "-", output)
+			return o.printLineMatches(ctx, s.patterns[0], text, header, i, offset, true, terminated, true, output)
 		}
 	}
 	return c

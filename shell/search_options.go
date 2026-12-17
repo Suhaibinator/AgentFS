@@ -58,10 +58,12 @@ type textSearch struct {
 	before, after, maxCount              int
 	showContext                          bool
 	groupSeparator                       string
+	matchSeparator, contextSeparator     string
+	pathSeparator                        string
 }
 
 func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
-	options := textSearch{recordEnd: "\n", flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, maxDepth: -1, groupSeparator: "--\n"}
+	options := textSearch{recordEnd: "\n", flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, maxDepth: -1, groupSeparator: "--\n", matchSeparator: ":", contextSeparator: "-"}
 	contextLines := -1
 	var operands []string
 	for len(args) > 0 {
@@ -485,6 +487,7 @@ var grepValueFlags = map[string]byte{
 var ripgrepValueFlags = map[string]byte{
 	"--replace": 'r', "--max-columns": 'M', "--max-filesize": 'Z', "--ignore-file": 'X', "--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
 	"--type-add": 'a', "--type-clear": 'y',
+	"--path-separator": '/', "--field-match-separator": '=', "--field-context-separator": '-',
 	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K', "--colors": 'k',
 }
 
@@ -500,7 +503,23 @@ func missingSearchValue(name string, rg bool) error {
 
 func (options *textSearch) setValue(flag byte, name, value string, rg bool, contextLines *int) error {
 	switch flag {
+	case '/':
+		sep := searchSeparator(value)
+		if len(sep) > 1 {
+			return fmt.Errorf("error parsing flag %s: A path separator must be exactly one byte, but the given separator is %d bytes: %s\nIn some shells on Windows '/' is automatically expanded. Use '//' instead.", name, len(sep), value)
+		}
+		options.pathSeparator = sep
+		return nil
+	case '=':
+		options.matchSeparator = searchSeparator(value)
+		return nil
+	case '-':
+		options.contextSeparator = searchSeparator(value)
+		return nil
 	case ':':
+		if rg {
+			value = searchSeparator(value)
+		}
 		options.groupSeparator = value + "\n"
 		return nil
 	case 'i', 'x':

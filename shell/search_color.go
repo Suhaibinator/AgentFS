@@ -173,11 +173,14 @@ func (o *textSearch) style(field colorField, value string) string {
 	return resetStyle + code + value + resetStyle
 }
 
-func (o *textSearch) styleHeader(header string) string {
-	if !o.color || header == "" {
-		return header
+func (o *textSearch) styleHeader(header, separator string) string {
+	if header == "" {
+		return ""
 	}
-	return o.style(pathStyle, header[:len(header)-1]) + header[len(header)-1:]
+	if strings.HasSuffix(header, "\x00") {
+		separator = "\x00"
+	}
+	return o.style(pathStyle, header[:len(header)-1]) + separator
 }
 
 // Highlight non-overlapping byte ranges without keeping a match list.

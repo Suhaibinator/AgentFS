@@ -69,6 +69,9 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
       --column             Show one-based byte columns
       --vimgrep            Print a location for each match
       --heading            Group results under file names
+      --path-separator SEP Set the displayed path separator
+      --field-match-separator SEP   Separate fields on matching lines
+      --field-context-separator SEP Separate fields on context lines
   -n, --line-number        Show line numbers
   -N, --no-line-number     Suppress line numbers
       --json               Write JSON Lines with matches and search statistics
@@ -249,7 +252,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if flags['q'] {
 				return stopTextSearch
 			}
-			return run.writeResult(options.style(pathStyle, displayName) + nameEnd)
+			return run.writeResult(options.style(pathStyle, options.displayPath(displayName)) + nameEnd)
 		}
 		// With a regular file, ripgrep can inspect the bytes directly or
 		// stream them via its decoder. Stdin is always a stream.
@@ -297,7 +300,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					if flags['q'] {
 						return stopTextSearch
 					}
-					return run.writeResult(options.style(pathStyle, displayName) + nameEnd)
+					return run.writeResult(options.style(pathStyle, options.displayPath(displayName)) + nameEnd)
 				}
 				if !ripgrep {
 					displayName = "(standard input)"
