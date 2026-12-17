@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/internal/searchscope"
@@ -62,6 +63,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
       --heading            Group results under file names
   -n, --line-number        Show line numbers
   -N, --no-line-number     Suppress line numbers
+      --stats              Report search statistics
       --count-matches      Count occurrences
   -A, --after-context N    Show N following lines
   -B, --before-context N   Show N preceding lines
@@ -147,7 +149,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
 	needPositions := ((flags['o'] || options.column || options.vimgrep || options.template != nil) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
-	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions)
+	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats)
 	if err != nil {
 		return failure(err)
 	}
@@ -158,7 +160,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	// from its bytes. U+FFFD can match malformed UTF-8. An inverted
 	// search or --include-zero still needs to process a nonmatch.
 	var literal []byte
-	if ripgrep && !options.files && !flags['v'] && !options.includeZero && !options.passthru && !without {
+	if ripgrep && !options.files && !options.stats && !flags['v'] && !options.includeZero && !options.passthru && !without {
 		prefix, _ := patterns[0].re.LiteralPrefix()
 		if !strings.ContainsRune(prefix, utf8.RuneError) {
 			literal = []byte(prefix)
@@ -180,6 +182,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		call: c, options: &options, ripgrep: ripgrep,
 		patterns: patterns, literal: literal, multiline: multiline,
 		nameEnd: nameEnd, without: without, needPositions: needPositions, countMatches: countMatches,
+	}
+	if options.stats && !options.files {
+		run.started = time.Now()
+		run.stats = new(searchStats)
 	}
 	stdin := c.Stdin
 	if stdin == nil {
@@ -312,6 +318,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if err := unreadable(target, len(paths) == 1, searchErr); err != nil {
 				return err
 			}
+		}
+	}
+	if run.stats != nil {
+		if err := run.summary(); err != nil {
+			return err
 		}
 	}
 	if searchFailure != nil {

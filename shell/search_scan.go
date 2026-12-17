@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"strconv"
+	"time"
 )
 
 // binarySearch selects how a search treats input that contains a NUL byte.
@@ -45,6 +46,8 @@ func splitSearchLines(data []byte, terminators string) iter.Seq2[int, []byte] {
 // searchRun keeps the compiled query and output state shared by all inputs
 // in one invocation. Each call to search has its own counts and context.
 type searchRun struct {
+	started                                         time.Time
+	stats                                           *searchStats
 	call                                            *Call
 	options                                         *textSearch
 	ripgrep                                         bool
@@ -90,6 +93,18 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 	if len(s.literal) != 0 && !bytes.Contains(data, s.literal) {
 		return ctx.Err()
 	}
+	var stats *searchStats
+	if s.stats != nil {
+		start := time.Now()
+		stats = &searchStats{searches: 1, searched: int64(len(data))}
+		defer func() {
+			stats.elapsed = time.Since(start)
+			if stats.lines > 0 {
+				stats.withMatch = 1
+			}
+			s.stats.add(stats)
+		}()
+	}
 	header := ""
 	if !flags['h'] && (prefix || flags['H']) {
 		header = name + ":"
@@ -98,6 +113,12 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		}
 	}
 	output := s.writeResult
+	if stats != nil && !flags['c'] && !flags['q'] && !flags['l'] && !s.without {
+		output = func(value string) error {
+			stats.printed += int64(len(value))
+			return s.writeResult(value)
+		}
+	}
 	if options.heading && header != "" && !flags['c'] && !flags['l'] && !s.without {
 		output = headingOutput(output, name+s.nameEnd, &s.printedHeading)
 		header = ""
@@ -118,11 +139,24 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 	}
 	if nul < 0 {
 		mode = binaryAsText
+	} else if stats != nil {
+		stats.searched = int64(nul)
+		if mode == binaryQuit && nul < 64<<10 {
+			stats.searched = 0
+		}
 	}
 	count, selected := 0, 0
 	found := func() (bool, error) {
 		// GNU grep -L reports the ordinary match status. Ripgrep
 		// --files-without-match succeeds when a name was emitted.
+		if stats != nil {
+			if !s.without {
+				s.matched = true
+			}
+			selected++
+			count++
+			return false, nil
+		}
 		if s.without {
 			if !s.ripgrep {
 				s.matched = true
@@ -141,6 +175,14 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		return false, nil
 	}
 	finish := func() error {
+		if stats != nil && selected > 0 {
+			if flags['l'] && !flags['q'] {
+				return output(name + s.nameEnd)
+			}
+			if s.without {
+				return nil
+			}
+		}
 		if s.without {
 			if s.ripgrep {
 				s.matched = true
@@ -173,7 +215,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				return true, output(fmt.Sprintf("%sbinary file matches (found \"\\0\" byte around offset %d)\n", prefix, nul))
 			}
 		}
-		stop, err := options.searchMultiline(ctx, s.patterns[0], data, header, &s.printedGroup, output, report)
+		stop, err := options.searchMultiline(ctx, s.patterns[0], data, header, &s.printedGroup, output, report, stats)
 		if stop || err != nil {
 			return err
 		}
@@ -244,13 +286,28 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 					around.after = options.after
 				}
 			}
-			if s.countMatches {
-				count-- // count occurrences instead of the selected line
-				if err := s.patterns[0].visitMatches(ctx, string(line), func(_, _ int) error { count++; return nil }); err != nil {
-					return printed, true, err
+			if !limited && (s.countMatches || stats != nil) {
+				hits := 0
+				if !flags['v'] {
+					for range s.patterns[0].matchOffsets(ctx, string(line)) {
+						hits++
+					}
+					if err := ctx.Err(); err != nil {
+						return printed, true, err
+					}
+				}
+				if stats != nil {
+					stats.lines++
+					stats.matches += hits
+					if selected == options.maxCount {
+						stats.searched = min(stats.searched, int64(offset))
+					}
+				}
+				if s.countMatches {
+					count += hits - 1
 				}
 			}
-			if flags['c'] {
+			if flags['c'] || flags['l'] || flags['q'] || s.without {
 				continue
 			}
 			if s.needPositions {
@@ -329,7 +386,11 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		if stop, err := found(); stop || err != nil {
 			return err
 		}
-		if !flags['c'] {
+		if stats != nil {
+			stats.lines++
+			stats.matches++
+		}
+		if !flags['c'] && !flags['q'] && !flags['l'] && !s.without {
 			return output(notePrefix + "binary file matches " + binaryNote)
 		}
 	}

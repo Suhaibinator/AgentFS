@@ -198,18 +198,9 @@ func (m *lineRegexp) Match(b []byte) bool {
 	return m.MatchString(string(b))
 }
 
-// visitMatches streams non-overlapping matches using offsets in the original
+// matchOffsets streams non-overlapping matches using offsets in the original
 // input. Keeping the whole line in the VM preserves anchors and word borders
 // while advancing past each match.
-func (m *lineRegexp) visitMatches(ctx context.Context, input string, visit func(int, int) error) error {
-	for start, end := range m.matchOffsets(ctx, input) {
-		if err := visit(start, end); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
 func (m *lineRegexp) matchOffsets(ctx context.Context, text string) iter.Seq2[int, int] {
 	return func(yield func(int, int) bool) {
 		for match := range m.matchIndices(ctx, text, false) {

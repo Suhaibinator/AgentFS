@@ -14,6 +14,7 @@ type globArgument struct {
 }
 
 type textSearch struct {
+	stats                                bool
 	mmap                                 *bool
 	recordEnd                            string
 	template                             *string
@@ -243,6 +244,8 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		return true
 	}
 	switch arg {
+	case "--stats", "--no-stats":
+		o.stats = arg == "--stats"
 	case "--no-config":
 		// The embedded command never loads host configuration.
 	case "--mmap", "--no-mmap":

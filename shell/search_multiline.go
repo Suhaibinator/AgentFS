@@ -33,7 +33,7 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 // Merge the stream of non-overlapping match spans with the stream of
 // input lines. Hold one pending span, even for matches covering the whole
 // file. A match ending in a newline belongs to the preceding line.
-func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, data []byte, header string, printedGroup *bool, output func(string) error, found func() (bool, error)) (bool, error) {
+func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, data []byte, header string, printedGroup *bool, output func(string) error, found func() (bool, error), stats *searchStats) (bool, error) {
 	flags := o.flags
 	summary := flags['c'] || flags['l'] || flags['L'] || flags['q']
 	if flags['v'] && summary {
@@ -78,6 +78,9 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 		}
 		prefix := o.matchPrefix(header, i, column, pos)
 		if selected {
+			if stats != nil {
+				stats.lines++
+			}
 			if o.showContext && !summary {
 				if err := around.before(ctx, i, pos, o.before); err != nil {
 					return false, err
@@ -94,6 +97,9 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 		for ok && start < offset {
 			if !flags['v'] {
 				if start >= pos {
+					if stats != nil {
+						stats.matches++
+					}
 					column = start - pos
 					if stop, err := found(); stop || err != nil {
 						return stop, err
