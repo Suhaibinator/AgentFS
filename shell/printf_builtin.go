@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // A field can add padding without consuming an input of comparable size.
@@ -173,9 +174,10 @@ func (p *printfRun) render(ctx context.Context, f printfField) (string, bool, er
 	case 's':
 		return f.text(value), false, nil
 	case 'c':
-		if len(value) > 0 {
-			value = value[:1]
+		if value == "" {
+			value = "\x00"
 		}
+		value = value[:1]
 		f.precision = -1
 		return f.text(value), false, nil
 	case 'b':
@@ -210,6 +212,11 @@ func (p *printfRun) number(raw string, unsigned bool) (uint64, error) {
 		if len(raw) == 1 {
 			return 0, nil
 		}
+		if p.call.FS != nil && usesUTF8Locale(p.call.FS.State.Env) {
+			if r, width := utf8.DecodeRuneInString(raw[1:]); width > 1 {
+				return uint64(r), nil
+			}
+		}
 		return uint64(raw[1]), nil
 	}
 	s := strings.TrimLeft(raw, " \t\r\n\v\f")
@@ -218,23 +225,53 @@ func (p *printfRun) number(raw string, unsigned bool) (uint64, error) {
 		s = s[1:]
 	}
 	base := 10
-	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+	switch {
+	case strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X"):
 		base, s = 16, s[2:]
-	} else if len(s) > 1 && s[0] == '0' {
+	case strings.HasPrefix(s, "0b") || strings.HasPrefix(s, "0B"):
+		base, s = 2, s[2:]
+	case len(s) > 1 && s[0] == '0':
 		base = 8
 	}
-	value, err := strconv.ParseUint(s, base, 64)
-	const maxSigned = uint64(1<<63 - 1)
-	limit := maxSigned
+
+	// Bash's strtoimax/strtoumax conversions keep the valid prefix of a
+	// malformed number. Range errors clamp the value but do not set $?.
+	end := 0
+	for end < len(s) {
+		digit := strings.IndexByte("0123456789abcdef", s[end])
+		if digit < 0 && s[end] >= 'A' && s[end] <= 'F' {
+			digit = int(s[end]-'A') + 10
+		}
+		if digit < 0 || digit >= base {
+			break
+		}
+		end++
+	}
+	value, err := strconv.ParseUint(s[:end], base, 64)
+	limit := uint64(1<<63 - 1)
 	if negative {
 		limit++
 	}
-	if err != nil || !unsigned && value > limit {
-		p.status = 1
-		return 0, writeText(p.call.Stderr, fmt.Sprintf("printf: %s: invalid number\n", raw))
+	overflow := end > 0 && err != nil
+	if !unsigned && value > limit {
+		value, overflow = limit, true
 	}
-	if negative {
+	if negative && !(unsigned && overflow) {
 		value = -value
+	}
+	line := max(1, p.call.line)
+	switch {
+	case end == 0 || end != len(s):
+		p.status = 1
+		kind := ""
+		if strings.HasPrefix(raw, "0x") {
+			kind = "hex "
+		} else if len(raw) > 1 && raw[0] == '0' && raw[1] >= '0' && raw[1] <= '9' {
+			kind = "octal "
+		}
+		return value, writeText(p.call.Stderr, fmt.Sprintf("bash: line %d: printf: %s: invalid %snumber\n", line, raw, kind))
+	case overflow:
+		return value, writeText(p.call.Stderr, fmt.Sprintf("bash: line %d: printf: warning: %s: Numerical result out of range\n", line, raw))
 	}
 	return value, nil
 }
@@ -243,7 +280,7 @@ func (f printfField) text(s string) string {
 	if f.precision >= 0 && len(s) > f.precision {
 		s = s[:f.precision]
 	}
-	return f.pad("", s, strings.Contains(f.flags, "0"))
+	return f.pad("", s, false)
 }
 
 func (f printfField) integer(n uint64) string {
