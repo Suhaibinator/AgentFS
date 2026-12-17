@@ -32,7 +32,7 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 		prefix += c.options.style(lineStyle, strconv.Itoa(i+1)) + "-"
 	}
 	if c.offsets {
-		prefix += c.options.style("", strconv.Itoa(offset)) + "-"
+		prefix += c.options.style(columnStyle, strconv.Itoa(offset)) + "-"
 	}
 	terminated := offset+len(b) < len(c.data)
 	body := c.options.lineBody(string(b), terminated, true)
@@ -80,7 +80,7 @@ func (s *searchRun) contextLines(ctx context.Context, data []byte, header string
 		header = strings.TrimSuffix(header, ":") + "-"
 	}
 	c := contextLines{options: o, data: data, last: -1, printed: &s.printedGroup, header: header, separator: o.groupSeparator, numbers: o.flags['n'], offsets: o.flags['b'], output: output}
-	if o.color && o.flags['v'] {
+	if o.colorMatches() && o.flags['v'] {
 		c.highlight = func(text string, terminated bool) (string, error) {
 			h := o.highlight(text, terminated)
 			for start, end := range s.patterns[0].matchOffsets(ctx, text, terminated) {

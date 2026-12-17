@@ -15,10 +15,10 @@ func (o *textSearch) matchPrefix(header string, line, column, offset int) string
 		header += o.style(lineStyle, strconv.Itoa(line+1)) + ":"
 	}
 	if o.column && column >= 0 {
-		header += o.style("", strconv.Itoa(column+1)) + ":"
+		header += o.style(columnStyle, strconv.Itoa(column+1)) + ":"
 	}
 	if o.flags['b'] {
-		header += o.style("", strconv.Itoa(offset)) + ":"
+		header += o.style(columnStyle, strconv.Itoa(offset)) + ":"
 	}
 	return header
 }

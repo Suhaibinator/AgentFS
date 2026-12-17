@@ -61,6 +61,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -x, --line-regexp        Match whole lines
   -b, --byte-offset        Show zero-based byte offsets
       --color WHEN         Set color to auto, never, always or ansi
+      --colors SPEC        Set path, line, column or match styling
   -p, --pretty             Enable colors, headings and line numbers
       --column             Show one-based byte columns
       --vimgrep            Print a location for each match
@@ -153,8 +154,8 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
-	needPositions := ((flags['o'] || options.column || options.vimgrep || options.color || options.template != nil) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
-	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || options.color && options.showContext)
+	needPositions := ((flags['o'] || options.column || options.vimgrep || options.colorMatches() || options.template != nil) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
+	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || options.colorMatches() && options.showContext)
 	if err != nil {
 		return failure(err)
 	}

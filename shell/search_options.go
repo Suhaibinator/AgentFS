@@ -14,6 +14,7 @@ type globArgument struct {
 }
 
 type textSearch struct {
+	palette                              *searchPalette
 	color                                bool
 	styleBytes                           int64
 	json                                 bool
@@ -158,6 +159,9 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		options.heading = false
 		options.groupSeparator = ""
 		delete(options.flags, 'o')
+	}
+	if options.color {
+		options.colors().compile()
 	}
 	// Per-side options override -C regardless of flag order.
 	if options.before < 0 {
@@ -472,7 +476,7 @@ var grepValueFlags = map[string]byte{
 
 var ripgrepValueFlags = map[string]byte{
 	"--replace": 'r', "--max-columns": 'M', "--max-filesize": 'Z', "--ignore-file": 'X', "--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
-	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K',
+	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K', "--colors": 'k',
 }
 
 func missingSearchValue(name string, rg bool) error {
@@ -530,6 +534,11 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		options.singleThread = value != "none"
 		options.modified = value == "modified"
 		options.reverse = flag == 'P' && value != "none"
+		return nil
+	case 'k':
+		if err := options.setColors(value); err != nil {
+			return fmt.Errorf("error parsing flag %s: %w", name, err)
+		}
 		return nil
 	case 'K':
 		switch value {
