@@ -8,7 +8,17 @@ import (
 	"unicode"
 )
 
+type globArgument struct {
+	value string
+	fold  bool
+}
+
 type textSearch struct {
+	ignoreFiles                          []string
+	extraRules                           []ignoreRule
+	globArgs                             []globArgument
+	foldGlobs, foldIgnore                bool
+	noFiles, noExclude                   bool
 	encoding                             searchEncoding
 	column, noColumn, heading, vimgrep   bool
 	dotall                               bool
@@ -106,6 +116,12 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 				return options, fmt.Errorf("invalid option -- '%c'\n%s", flag, grepUsage)
 			}
 			options.setShort(flag, ripgrep)
+		}
+	}
+	for _, arg := range options.globArgs {
+		glob, negate := strings.CutPrefix(arg.value, "!")
+		if err := options.globs.add(glob, !negate, arg.fold || options.foldGlobs); err != nil {
+			return options, err
 		}
 	}
 	if options.vimgrep {
@@ -224,6 +240,16 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		o.files = true
 	case "--type-list":
 		o.typeList = true
+	case "--ignore-file-case-insensitive", "--no-ignore-file-case-insensitive":
+		o.foldIgnore = arg == "--ignore-file-case-insensitive"
+	case "--glob-case-insensitive", "--no-glob-case-insensitive":
+		o.foldGlobs = arg == "--glob-case-insensitive"
+	case "--ignore-files", "--no-ignore-files":
+		o.noFiles = arg == "--no-ignore-files"
+	case "--ignore-exclude", "--no-ignore-exclude":
+		o.noExclude = arg == "--no-ignore-exclude"
+	case "--ignore-global", "--no-ignore-global":
+		// The reference's private HOME has no global Git configuration.
 	case "--ignore-dot", "--no-ignore-dot":
 		o.noDot = arg == "--no-ignore-dot"
 	case "--ignore-vcs", "--no-ignore-vcs":
@@ -378,7 +404,7 @@ var grepValueFlags = map[string]byte{
 }
 
 var ripgrepValueFlags = map[string]byte{
-	"--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
+	"--ignore-file": 'X', "--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
 	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K',
 }
 
@@ -412,9 +438,12 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		return nil
 	case 'E':
 		return options.encoding.set(name, value)
+	case 'X':
+		options.ignoreFiles = append(options.ignoreFiles, value)
+		return nil
 	case 'g', 'G':
-		glob, negate := strings.CutPrefix(value, "!")
-		return options.globs.add(glob, !negate, flag == 'G')
+		options.globArgs = append(options.globArgs, globArgument{value, flag == 'G'})
+		return nil
 	case 't', 'T':
 		return options.addType(value, flag == 't')
 	case 'p', 'P':

@@ -105,6 +105,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -H, --with-filename      Prefix matches with the file name
   -I, --no-filename        Suppress file name prefixes
       --hidden             Include hidden files and directories
+      --ignore-file FILE   Read additional ignore patterns
       --no-ignore          Search without applying ignore rules
   -h, --help               Show this help
 `
@@ -144,6 +145,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		return writeText(c.Stdout, ripgrepTypes)
 	}
 	flags := options.flags
+	if err := options.loadIgnoreFiles(ctx, c); err != nil {
+		return failure(err)
+	}
 	var rawPatterns []string
 	var patternStdin bool
 	if !options.files {

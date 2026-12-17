@@ -239,3 +239,25 @@ func TestLinuxCachePatternFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheIgnoreFiles(t *testing.T) {
+	for _, script := range []string{
+		"rg --sort path --ignore-file extra -l alpha .",
+		"rg --sort path --ignore-file missing -l alpha .",
+		"rg --sort path --ignore-file extra --no-ignore -l alpha .",
+		"rg --sort path --ignore-file extra --no-ignore-files -l alpha .",
+		"rg --sort path --ignore-file extra --ignore-file more -l alpha .",
+		"echo '!a.txt' >.rgignore; rg --sort path --ignore-file extra -l alpha .",
+		"echo 'A.TXT' >.ignore; rg --sort path --ignore-file-case-insensitive -l alpha .",
+		"rg --sort path -g 'A.TXT' --glob-case-insensitive -l alpha .",
+		"mkdir -p .git/info; echo 'a.txt' >.git/info/exclude; rg --sort path -l alpha .",
+		"mkdir -p .git/info; echo 'a.txt' >.git/info/exclude; rg --sort path --no-ignore-exclude -l alpha .",
+		"mkdir -p .git/info; echo '*.txt' >.git/info/exclude; echo '!a.txt' >.gitignore; rg --sort path -l alpha .",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "extra", data: "*.txt\n"}, {name: "more", data: "!/a.txt\n"},
+			}})
+		})
+	}
+}
