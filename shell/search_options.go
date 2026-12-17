@@ -36,6 +36,7 @@ type textSearch struct {
 	foldGlobs, foldIgnore                bool
 	noFiles, noExclude                   bool
 	encoding                             searchEncoding
+	byteMode                             bool
 	column, noColumn, heading, vimgrep   bool
 	dotall                               bool
 	grepFilters                          grepFilters
@@ -302,6 +303,8 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		o.groupSeparator = ""
 	case "--no-encoding":
 		o.encoding = searchEncoding{}
+	case "--unicode", "--no-unicode":
+		o.byteMode = arg == "--no-unicode"
 	case "--heading", "--no-heading":
 		o.heading = arg == "--heading"
 	case "--column", "--no-column":

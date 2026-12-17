@@ -27,6 +27,7 @@ type lineRegexp struct {
 	longest       bool
 	numGroup      int
 	byteMode      bool
+	byteBias      rune // offset for non-ASCII bytes when matching raw ripgrep patterns
 	rejectInvalid bool
 	strictNonWord bool // ripgrep requires a valid rune on the non-word side of -w and \B
 	hasAssertions bool
@@ -156,6 +157,10 @@ func (m *lineRegexp) NumSubexp() int { return m.numGroup }
 // expressions operate on runes, so give each byte its own rune and retain
 // source offsets for sed captures. ASCII input needs no translation.
 func regexpByteInput(input string, wantOffsets bool) (string, []int) {
+	return encodeByteInput(input, wantOffsets, 0)
+}
+
+func encodeByteInput(input string, wantOffsets bool, bias rune) (string, []int) {
 	if !slices.ContainsFunc([]byte(input), func(b byte) bool { return b >= utf8.RuneSelf }) {
 		return input, nil
 	}
@@ -166,7 +171,11 @@ func regexpByteInput(input string, wantOffsets bool) (string, []int) {
 	}
 	for i := range len(input) {
 		before := len(encoded)
-		encoded = utf8.AppendRune(encoded, rune(input[i]))
+		r := rune(input[i])
+		if r >= utf8.RuneSelf {
+			r += bias
+		}
+		encoded = utf8.AppendRune(encoded, r)
 		if wantOffsets {
 			for range len(encoded) - before {
 				offsets = append(offsets, i)
@@ -185,7 +194,7 @@ func (m *lineRegexp) useVM(input string) bool {
 
 func (m *lineRegexp) MatchString(s string) bool {
 	if m.byteMode {
-		s, _ = regexpByteInput(s, false)
+		s, _ = encodeByteInput(s, false, m.byteBias)
 	}
 	if m.useVM(s) {
 		return m.exec(s, 0, false) != nil
@@ -220,7 +229,7 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 		input := text
 		var offsets []int
 		if m.byteMode {
-			input, offsets = regexpByteInput(input, true)
+			input, offsets = encodeByteInput(input, true, m.byteBias)
 		}
 		useVM := m.useVM(input) || slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
 			return inst.Op == syntax.InstEmptyWidth
@@ -255,7 +264,11 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 			}
 			if start != end || end != previousEnd {
 				if offsets != nil {
-					match[0], match[1] = offsets[start], offsets[end]
+					for i, at := range match {
+						if at >= 0 {
+							match[i] = offsets[at]
+						}
+					}
 				}
 				if !yield(match) {
 					return
@@ -278,7 +291,7 @@ func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
 	input := string(b)
 	var offsets []int
 	if m.byteMode {
-		input, offsets = regexpByteInput(input, true)
+		input, offsets = encodeByteInput(input, true, m.byteBias)
 	}
 	var matches [][]int
 	if m.useVM(input) {

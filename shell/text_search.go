@@ -182,7 +182,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	// from its decoded bytes. An inverted search or --include-zero
 	// still needs to process a nonmatch.
 	var literal []byte
-	if ripgrep && !options.files && !options.stats && !flags['v'] && !options.includeZero && !options.passthru && !without {
+	if ripgrep && !options.files && !options.byteMode && !options.stats && !flags['v'] && !options.includeZero && !options.passthru && !without {
 		prefix, _ := patterns[0].re.LiteralPrefix()
 		literal = []byte(prefix)
 	}

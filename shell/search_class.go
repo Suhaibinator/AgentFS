@@ -90,6 +90,7 @@ func classDelimiter(s string, i int, first bool) int {
 type classParser struct {
 	pattern string
 	fold    bool
+	raw     bool
 	budget  int
 }
 
@@ -100,7 +101,7 @@ func (p *classParser) simple(raw string) (runeClass, error) {
 	if strings.HasPrefix(raw, "^") {
 		raw = "\\" + raw
 	}
-	expr, err := ripgrepEscapes("["+raw+"]", p.budget, p.fold)
+	expr, err := ripgrepEscapes("["+raw+"]", p.budget, p.fold, p.raw)
 	if err != nil {
 		return nil, err
 	}

@@ -156,9 +156,9 @@ func (options *textSearch) compilePatterns(c *Call, rawPatterns []string, ripgre
 			pattern = wordMarker(previousNonWordAssertion, 0) + "(?:" + pattern + ")" + wordMarker(nextNonWordAssertion, 0)
 		} else if flags['w'] {
 			word := "[:alnum:]_"
-			if ripgrep {
+			if ripgrep && !options.byteMode {
 				word = ripgrepWordClass
-			} else if utf8Locale {
+			} else if !ripgrep && utf8Locale {
 				word = `\p{L}\p{Nd}_`
 			}
 			delimiter := "[^" + word + "]"
@@ -182,10 +182,17 @@ func (options *textSearch) compilePatterns(c *Call, rawPatterns []string, ripgre
 			// Go decodes an invalid byte as U+FFFD. Rust's Unicode matcher
 			// skips those bytes, but can still select the rest of the line.
 			// A plain fixed string without U+FFFD cannot consume a bad byte.
-			rejectInvalid := !flags['F'] || flags['w'] || strings.ContainsRune(pattern, utf8.RuneError)
-			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, rejectInvalid, needPositions || flags['U'] || options.crlf)
+			word := unicodeWordRune
+			if options.byteMode {
+				word = asciiWordRune
+			}
+			rejectInvalid := !options.byteMode && (!flags['F'] || flags['w'] || strings.ContainsRune(pattern, utf8.RuneError))
+			compiled, err = compileLineRegexpMode(pattern, word, options.byteMode, rejectInvalid, needPositions || flags['U'] || options.crlf)
 			if err == nil {
-				compiled.strictNonWord = true
+				compiled.strictNonWord = !options.byteMode
+				if options.byteMode {
+					compiled.byteBias = rawByteBias
+				}
 			}
 			if err == nil && options.crlf {
 				compiled.crlf = true

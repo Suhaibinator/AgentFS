@@ -9,15 +9,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 var ripgrepPatternTooLarge = fmt.Errorf("search patterns exceed %d bytes after translation. Run smaller searches separately", maxExpansionBytes)
 
 func (o *textSearch) ripgrepPattern(patterns []string) (string, error) {
+	defaultBytes := o.byteMode
 	remaining := maxExpansionBytes
 	alternatives := make([]string, 0, len(patterns))
 	at := len("(?:")
-	for _, pattern := range patterns {
+	for n, pattern := range patterns {
 		start := at
 		at += len(pattern) + len(")|(?:")
 		remaining -= len("(?:)|")
@@ -26,9 +28,18 @@ func (o *textSearch) ripgrepPattern(patterns []string) (string, error) {
 		}
 		if o.flags['F'] {
 			pattern = regexp.QuoteMeta(pattern)
+			if o.byteMode {
+				pattern, _ = encodeByteInput(pattern, false, rawByteBias)
+			}
 		} else {
+			value, raw := leadingUnicodeMode(pattern, defaultBytes)
+			if n != 0 && raw != o.byteMode {
+				return "", errors.New("cannot mix byte and Unicode patterns in one search")
+			}
+			o.byteMode = raw
+			start += len(pattern) - len(value)
 			var err error
-			pattern, err = ripgrepEscapes(pattern, remaining, o.flags['i'])
+			pattern, err = ripgrepEscapes(value, remaining, o.flags['i'], raw)
 			if issue, ok := errors.AsType[regexProblem](err); ok {
 				return "", regexDiagnostic(patterns, start+issue.at, issue.width, issue.message)
 			}
@@ -177,7 +188,7 @@ func ripgrepCountedRepetition(pattern string, start int) (int, string, error) {
 }
 
 // Validate escape syntax and translate Unicode escapes into Go spellings.
-func ripgrepEscapes(pattern string, limit int, fold bool) (string, error) {
+func ripgrepEscapes(pattern string, limit int, fold, raw bool) (string, error) {
 	var converted strings.Builder
 	start := 0
 	replace := func(begin, end int, value string) error {
@@ -190,9 +201,20 @@ func ripgrepEscapes(pattern string, limit int, fold bool) (string, error) {
 		return nil
 	}
 	inClass, firstMember, markers := false, 0, 0
-	parser := classParser{pattern: pattern, fold: fold, budget: limit}
+	parser := classParser{pattern: pattern, fold: fold, raw: raw, budget: limit}
 	var folds []bool
 	for i := 0; i < len(pattern); i++ {
+		if raw && pattern[i] >= utf8.RuneSelf {
+			if inClass {
+				return "", regexProblem{i, 1, "Unicode not allowed here"}
+			}
+			_, size := utf8.DecodeRuneInString(pattern[i:])
+			if err := replace(i, i+size, rawByteLiteral(pattern[i:i+size])); err != nil {
+				return "", err
+			}
+			i += size - 1
+			continue
+		}
 		if pattern[i] == '[' {
 			if !inClass {
 				inClass, firstMember = true, i+1
@@ -268,6 +290,19 @@ func ripgrepEscapes(pattern string, limit int, fold bool) (string, error) {
 		}
 		i++
 		escape := pattern[i]
+		if raw {
+			value, end, err := rawEscape(pattern, i, inClass)
+			if err != nil {
+				return "", err
+			}
+			if end > i {
+				if err := replace(i-1, end, value); err != nil {
+					return "", err
+				}
+				i = end - 1
+				continue
+			}
+		}
 		if strings.IndexByte("pPx", escape) >= 0 && i+1 < len(pattern) && pattern[i+1] == '{' {
 			// Skip the braces of \p{...} and \x{...}, which are not repetitions.
 			if close := strings.IndexByte(pattern[i+1:], '}'); close >= 0 {
@@ -311,7 +346,7 @@ func ripgrepEscapes(pattern string, limit int, fold bool) (string, error) {
 		case escape == 'Q' || escape == 'E':
 			return "", regexProblem{i - 1, 2, "unrecognized escape sequence"}
 		}
-		if replacement, ok := ripgrepShorthand(escape, inClass); ok {
+		if replacement, ok := ripgrepShorthand(escape, inClass); ok && !raw {
 			if err := replace(i-1, i+1, replacement); err != nil {
 				return "", err
 			}

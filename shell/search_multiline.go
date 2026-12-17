@@ -38,29 +38,37 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 // lines, even if it would extend beyond the end of the first match.
 func (m *lineRegexp) excludedLines(ctx context.Context, text string, separator byte) iter.Seq2[int, int] {
 	return func(yield func(int, int) bool) {
-		useVM := m.useVM(text)
-		for pos := 0; pos < len(text) && ctx.Err() == nil; {
+		input := text
+		var offsets []int
+		if m.byteMode {
+			input, offsets = encodeByteInput(text, true, m.byteBias)
+		}
+		useVM := m.useVM(input)
+		for pos := 0; pos < len(input) && ctx.Err() == nil; {
 			var match []int
 			if useVM {
-				match = m.exec(text[pos:], 0, true)
+				match = m.exec(input[pos:], 0, true)
 			} else {
-				match = m.re.FindStringIndex(text[pos:])
+				match = m.re.FindStringIndex(input[pos:])
 			}
 			if match == nil {
 				return
 			}
 			start, end := pos+match[0], pos+match[1]
-			if start == end || text[end-1] != separator {
-				if n := strings.IndexByte(text[end:], separator); n >= 0 {
+			if start == end || input[end-1] != separator {
+				if n := strings.IndexByte(input[end:], separator); n >= 0 {
 					end += n + 1
 				} else {
-					end = len(text)
+					end = len(input)
 				}
+			}
+			pos = end
+			if offsets != nil {
+				start, end = offsets[start], offsets[end]
 			}
 			if !yield(start, end) {
 				return
 			}
-			pos = end
 		}
 	}
 }
