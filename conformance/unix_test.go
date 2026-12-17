@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -325,6 +326,12 @@ func runOracle(t *testing.T, c oracleCase) {
 	args := []string{"-c", setup + "\n" + reference}
 	if c.linuxMatrix {
 		args = []string{"-c", setup + "; " + reference, "bash"}
+		// An embedding test runner may ignore SIGPIPE. Bash preserves
+		// that inherited setting, changing the observable pipefail status.
+		if signal.Ignored(syscall.SIGPIPE) {
+			args = append([]string{"--default-signal=PIPE", shellPath}, args...)
+			shellPath = "/usr/bin/env"
+		}
 	}
 	cmd := oracleCommand(t, ctx, base, shellPath, args...)
 	cmd.Dir = root

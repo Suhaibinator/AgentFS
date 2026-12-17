@@ -1,10 +1,6 @@
 package conformance
 
-import (
-	"os/signal"
-	"syscall"
-	"testing"
-)
+import "testing"
 
 func TestLinuxCacheBashAssignments(t *testing.T) {
 	for _, script := range []string{
@@ -134,8 +130,5 @@ func TestLinuxCacheBashByteExpansions(t *testing.T) {
 }
 
 func TestLinuxCacheBashPipefail(t *testing.T) {
-	if signal.Ignored(syscall.SIGPIPE) {
-		t.Skip("reference shell inherits ignored SIGPIPE")
-	}
 	runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: `set -o pipefail; printf '%300000s' hello | true; echo $?`})
 }
