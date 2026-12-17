@@ -129,6 +129,8 @@ workspaceProvider := snapshot.New(provider, snapshot.Config{
 
 ### Optional shared disk cache
 
+See [recursive search measurements](docs/search-benchmarks.md) for cold, resident and reopened searches compared with native ripgrep.
+
 A Go host can reuse verified snapshots after memory eviction and across sessions, including after restarting with an existing cache directory. Open one cache for the application and close it after all its users have finished. For example, after enabling archive downloads as above, the host can use a 2 GiB budget on a pod's ephemeral filesystem.
 
 ```go
