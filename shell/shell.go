@@ -369,12 +369,15 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		}
 		target := fields[0].value
 		if target == "" {
-			return report(call.Stderr, "", fmt.Errorf("empty redirect path"))
+			return redirectError(call, target, fs.ErrNotExist)
 		}
 		if redirect.operator == "<" {
-			resolved, _, err := resolveTextPath(ctx, fsys, target)
+			resolved, entry, err := resolveTextPath(ctx, fsys, target)
 			if err != nil {
 				return redirectError(call, target, err)
+			}
+			if entry.Mode.IsRegular() && entry.Mode.Perm()&0400 == 0 {
+				return redirectError(call, target, fs.ErrPermission)
 			}
 			contents, err := fsys.ReadFile(ctx, resolved)
 			if err != nil {
@@ -713,22 +716,21 @@ func redirectError(call *Call, target string, err error) (int, error) {
 }
 
 func openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput bool) error {
-	create := true
-	if appendOutput {
-		entry, err := fsys.Stat(ctx, target)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if err == nil && entry.Mode.IsDir() {
+	entry, err := fsys.Stat(ctx, target)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		switch {
+		case entry.Mode.IsDir():
 			return syscall.EISDIR
-		}
-		if err == nil && !entry.Mode.IsRegular() {
+		case !entry.Mode.IsRegular():
 			return fmt.Errorf("not a regular file")
+		case entry.Mode.Perm()&0200 == 0:
+			return fs.ErrPermission
+		case appendOutput:
+			return nil
 		}
-		create = err != nil
 	}
-	if create {
-		return fsys.WriteFile(ctx, target, nil)
-	}
-	return nil
+	return fsys.WriteFile(ctx, target, nil)
 }
