@@ -322,9 +322,6 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, he
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
-	if c.Stdin != nil {
-		c.Stdin = bufio.NewReader(c.Stdin)
-	}
 	var status error
 	for _, name := range paths {
 		if name != "-" {
@@ -362,7 +359,6 @@ func headCommand(ctx context.Context, c *Call) error {
 		return err
 	}
 	done := errors.New("line limit reached")
-	settle := inputPosition(c.Stdin)
 	index := 0
 	header := func(name string) error {
 		err := lineFileHeader(c, name, paths, index)
@@ -373,6 +369,9 @@ func headCommand(ctx context.Context, c *Call) error {
 		if count == 0 {
 			return nil
 		}
+		// A repeated "-" starts at the position left by the preceding
+		// operand. Discard its read-ahead buffer before seeking again.
+		settle := inputPosition(c.Stdin)
 		remaining, processed := count, int64(0)
 		err := textLines(ctx, r, func(line string) error {
 			if err := writeText(c.Stdout, line); err != nil {

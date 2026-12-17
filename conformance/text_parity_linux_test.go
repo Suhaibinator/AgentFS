@@ -52,3 +52,33 @@ func TestLinuxCacheRipgrepWordLineOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheSeqLeadingSpace(t *testing.T) {
+	for _, script := range []string{
+		"seq ' 1' 3", "seq '   3'", "seq 1 ' 2' ' 5'",
+		"seq -w '   +001' ' 003'", "seq -w ' -0' ' 2'",
+		"seq -ws, ' -02' ' 2' ' 4'", "seq '  3' ' -1' ' 1'",
+		"seq '\t1' '\r2' '\f5'", "seq '\v1' 2 '\n3'",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}
+
+func TestLinuxCacheHeadSharedInput(t *testing.T) {
+	for _, script := range []string{
+		`{ head -n 1 - -; cat; } <a.txt`,
+		`{ head -n 1 - b.txt -; cat; } <a.txt`,
+		`{ head -n 2 - -; cat; } <a.txt`,
+		`{ head -n 1 - - - -; cat; } <a.txt`,
+		`{ head -n 1 - -; cat; } <b.txt`,
+		`{ head -n 0 - -; cat; } <b.txt`,
+		`{ read first; head -n 1 - -; cat; } <a.txt`,
+		`printf 'one\ntwo\nthree\n' | { head -n 1 - -; cat; }`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}
