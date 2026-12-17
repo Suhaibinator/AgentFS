@@ -265,7 +265,7 @@ func TestUnixRipgrepUnicodeShorthand(t *testing.T) {
 	}
 	compareStatus(t, `rg -e 'a\b' a.txt`)
 	compareStatus(t, `rg -e 'a\B' a.txt`)
-	requireUnchangedFailure(t, `rg -e '[a-z&&[^b]]' a.txt`)
+	compareStatus(t, `rg -e '[a-z&&[^b]]' a.txt`)
 	compare(t, `grep -R alpha . | sort`)
 	compare(t, `grep -e '\141' a.txt; echo $?`)
 	compare(t, `grep -E -e '\141' a.txt; echo $?`)

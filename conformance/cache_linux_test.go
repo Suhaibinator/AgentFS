@@ -318,3 +318,24 @@ func TestLinuxCacheLongLines(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheCharacterClasses(t *testing.T) {
+	for _, pattern := range []string{
+		"[a-z&&b-d]", "[a-z--b-d]", "[a-z~~b-d]", "[[a]b]", "[a-z&&[^b]]",
+		"[^a-z&&b-d]", "[a-z--A]", "[a&&b]", "[^a&&b]", "[[:lower:]&&[^ab]]",
+		"[a&&]", "[--a]", "[---a]", "[-]", "[a--]", "[&&a]", "[~~a]", "[[abc]&&[bcd]~~[cde]]", "[a[b-c]d&&[^c]]",
+		"[a-z&&[a-z]--[b-d]]", "[[Éé]&&é]", "[[a-c][c-d][d-e]]", "[a-z--A-Z]",
+		"(?i)[a-z--A-Z]", "(?i:[a-z--A-Z])", "(?i:[a-z--a])(?-i:[a-z--A])",
+		"[a-z~~A-Z]", "[[a-z]--[aeiou]]+", "[[a-z]&&[aeiou]]+",
+		`[\p{Greek}&&\pL]`, `[\w--[\d_]]+`, `[[a-z]~~\d]`, `[\d&&[^0-9]]`,
+	} {
+		for _, flags := range []string{"-o", "-io"} {
+			script := "rg " + flags + " '" + pattern + "' classes"
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+					{name: "classes", data: "AaBbCcDdef-!\nÉéΣαΒ5٣_\n"},
+				}})
+			})
+		}
+	}
+}

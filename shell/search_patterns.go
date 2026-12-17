@@ -106,7 +106,7 @@ func (options *textSearch) compilePatterns(c *Call, rawPatterns []string, ripgre
 		return nil, nil // listing paths needs no matcher
 	}
 	if ripgrep {
-		pattern, err := ripgrepPattern(rawPatterns, flags['F'], flags['U'], flags['a'])
+		pattern, err := options.ripgrepPattern(rawPatterns)
 		if err != nil {
 			return nil, err
 		}

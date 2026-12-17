@@ -268,10 +268,6 @@ func TestRipgrepSearchUsageErrors(t *testing.T) {
 		{[]string{"--not-an-option", "a"}, "unrecognized flag"},
 		{[]string{"-e", `\141`}, "backreferences are not supported"},
 		{[]string{"-e", `\Qa\E`}, "unrecognized escape sequence"},
-		{[]string{"-e", `[a-z&&b-d]`}, "explicit characters or ranges"},
-		{[]string{"-e", `[a-z--b-d]`}, "explicit characters or ranges"},
-		{[]string{"-e", `[a-z~~b-d]`}, "explicit characters or ranges"},
-		{[]string{"-e", `[[a]b]`}, "explicit characters or ranges"},
 		{[]string{"-e", "["}, "unclosed character class"},
 	} {
 		var stdout, stderr bytes.Buffer
@@ -283,10 +279,10 @@ func TestRipgrepSearchUsageErrors(t *testing.T) {
 }
 
 func TestRipgrepBoundsPatternTranslation(t *testing.T) {
-	if _, err := ripgrepPattern([]string{strings.Repeat(`[\W]`, 10_000)}, false, false, false); err != ripgrepPatternTooLarge {
+	if _, err := (&textSearch{}).ripgrepPattern([]string{strings.Repeat(`[\W]`, 10_000)}); err != ripgrepPatternTooLarge {
 		t.Fatalf("expanding many Unicode complements returns %v, want the pattern limit error", err)
 	}
-	if _, err := ripgrepPattern([]string{strings.Repeat("[", 100_000)}, false, false, false); err == nil || !strings.Contains(err.Error(), "explicit characters or ranges") {
+	if _, err := (&textSearch{}).ripgrepPattern([]string{strings.Repeat("[", 100_000)}); err != ripgrepPatternTooLarge {
 		t.Fatalf("repeated opening brackets return %v, want a nested class diagnostic", err)
 	}
 }

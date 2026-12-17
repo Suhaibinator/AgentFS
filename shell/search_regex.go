@@ -13,7 +13,7 @@ import (
 
 var ripgrepPatternTooLarge = fmt.Errorf("search patterns exceed %d bytes after translation. Run smaller searches separately", maxExpansionBytes)
 
-func ripgrepPattern(patterns []string, fixed, multiline, text bool) (string, error) {
+func (o *textSearch) ripgrepPattern(patterns []string) (string, error) {
 	remaining := maxExpansionBytes
 	alternatives := make([]string, 0, len(patterns))
 	at := len("(?:")
@@ -24,13 +24,16 @@ func ripgrepPattern(patterns []string, fixed, multiline, text bool) (string, err
 		if len(pattern) > remaining {
 			return "", ripgrepPatternTooLarge
 		}
-		if fixed {
+		if o.flags['F'] {
 			pattern = regexp.QuoteMeta(pattern)
 		} else {
 			var err error
-			pattern, err = ripgrepEscapes(pattern, remaining)
+			pattern, err = ripgrepEscapes(pattern, remaining, o.flags['i'])
 			if issue, ok := errors.AsType[regexProblem](err); ok {
 				return "", regexDiagnostic(patterns, start+issue.at, issue.width, issue.message)
+			}
+			if _, ok := errors.AsType[*syntax.Error](err); ok {
+				return "", ripgrepSyntaxError(patterns, err)
 			}
 			if err != nil {
 				return "", err
@@ -47,10 +50,10 @@ func ripgrepPattern(patterns []string, fixed, multiline, text bool) (string, err
 	if err != nil {
 		return "", ripgrepSyntaxError(patterns, err)
 	}
-	if !multiline && containsLiteral(parsed, '\n') {
+	if !o.flags['U'] && containsLiteral(parsed, '\n') {
 		return "", unsupportedRipgrepMultiline
 	}
-	if !text && containsLiteral(parsed, 0) {
+	if !o.flags['a'] && containsLiteral(parsed, 0) {
 		return "", errors.New(`pattern contains "\0" but it is impossible to match
 
 Consider enabling text mode with the --text flag (or -a for short). Otherwise,
@@ -165,7 +168,7 @@ func ripgrepCountedRepetition(pattern string, start int) (int, string, error) {
 }
 
 // Validate escape syntax and translate Unicode escapes into Go spellings.
-func ripgrepEscapes(pattern string, limit int) (string, error) {
+func ripgrepEscapes(pattern string, limit int, fold bool) (string, error) {
 	var converted strings.Builder
 	start := 0
 	replace := func(begin, end int, value string) error {
@@ -178,12 +181,33 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 		return nil
 	}
 	inClass, firstMember, markers := false, 0, 0
+	parser := classParser{pattern: pattern, fold: fold, budget: limit}
+	var folds []bool
 	for i := 0; i < len(pattern); i++ {
 		if pattern[i] == '[' {
 			if !inClass {
 				inClass, firstMember = true, i+1
 				if firstMember < len(pattern) && pattern[firstMember] == '^' {
 					firstMember++
+				}
+				next := classDelimiter(pattern, firstMember, true)
+				if next < len(pattern) && pattern[next] != ']' {
+					set, end, err := parser.parse(i, 1)
+					if err != nil {
+						return "", err
+					}
+					expression := &syntax.Regexp{Op: syntax.OpCharClass, Rune: set}
+					if err := replace(i, end, expression.String()); err != nil {
+						return "", err
+					}
+					i, inClass = end-1, false
+				} else if strings.HasPrefix(pattern[firstMember:], "--") {
+					// Rust regex treats every leading hyphen as a literal.
+					end := len(pattern) - len(strings.TrimLeft(pattern[firstMember:], "-"))
+					if err := replace(firstMember, end, `\-`); err != nil {
+						return "", err
+					}
+					i = end - 1
 				}
 				continue
 			}
@@ -193,15 +217,24 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 					continue
 				}
 			}
-			return "", errors.New("nested regex character classes are unsupported. Use a single class with explicit characters or ranges")
 		}
 		if inClass && pattern[i] == ']' && i != firstMember {
 			inClass = false
 		}
-		if inClass && i+1 < len(pattern) && pattern[i] == pattern[i+1] && strings.ContainsRune("&~-", rune(pattern[i])) {
-			return "", errors.New("regex character class set operations are unsupported. Use a class with explicit characters or ranges")
+		if pattern[i] == ')' && !inClass && len(folds) > 0 {
+			parser.fold, folds = folds[len(folds)-1], folds[:len(folds)-1]
 		}
 		if pattern[i] == '(' && !inClass {
+			before := parser.fold
+			parser.fold = classFold(before, pattern[i:])
+			// A flag-only group such as (?i) affects the enclosing group.
+			if strings.HasPrefix(pattern[i:], "(?") {
+				rest := strings.TrimLeft(pattern[i+2:], "imsU-")
+				if len(rest) > 0 && rest[0] == ')' {
+					before = parser.fold
+				}
+			}
+			folds = append(folds, before)
 			for _, prefix := range []string{"(?=", "(?!", "(?<=", "(?<!"} {
 				if strings.HasPrefix(pattern[i:], prefix) {
 					return "", regexProblem{i, len(prefix), "look-around, including look-ahead and look-behind, is not supported" + pcreHint}
