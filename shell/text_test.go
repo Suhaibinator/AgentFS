@@ -145,7 +145,11 @@ func TestTextCommands(t *testing.T) {
 		{command: "rg", args: []string{"-Fv", "missing"}, stdin: "keep", want: "keep\n"},
 		{command: "rg", args: []string{"-Fi", "A"}, stdin: "a\n", want: "a\n"},
 		{command: "rg", args: []string{"-F", "-e", "a", "-e", "b"}, stdin: "b\n", want: "b\n"},
-		{command: "rg", args: []string{"-F", "\ufffd"}, stdin: "a\xffb", want: "a\xffb\n"},
+		// Malformed bytes only become U+FFFD when a decoder replaces them.
+		{command: "rg", args: []string{"-F", "\ufffd"}, stdin: "a\xffb", exit: 1},
+		{command: "rg", args: []string{"-F", "\ufffd"}, stdin: "a\xffb\na\ufffdb", want: "a\ufffdb\n"},
+		{command: "rg", args: []string{"-Eutf-8", "-F", "\ufffd"}, stdin: "a\xffb", want: "a\ufffdb\n"},
+		{command: "rg", args: []string{"--no-unicode", "\\xFF"}, stdin: "a\xffb", want: "a\xffb\n"},
 		{command: "rg", args: []string{"-F", ""}, stdin: "\nabc", want: "\nabc\n"},
 		{command: "rg", args: []string{"-Fc", "a"}, stdin: "a\x00a\n", want: "2\n"},
 		{command: "wc", args: []string{"-l"}, stdin: strings.Repeat("text", 10_000) + "\nlast", want: "1\n"},

@@ -48,6 +48,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -L, --follow             Follow symbolic links
   -d, --max-depth N        Limit directory descent
   -E, --encoding LABEL     Decode input using a specified encoding
+      --no-unicode         Search bytes using ASCII character classes
   -f, --file FILE          Read patterns from a file or stdin
   -e, --regexp PATTERN     Add a search pattern
   -F, --fixed-strings      Match literal strings
