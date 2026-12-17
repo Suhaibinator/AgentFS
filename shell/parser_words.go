@@ -328,7 +328,18 @@ func (p *astAdapter) validateArithmetic(x syntax.ArithmExpr, depth int, ternaryB
 			if err := p.validateArithmetic(n.X, depth+1, false); err != nil {
 				return err
 			}
-			return p.validateArithmetic(n.Y, depth+1, false)
+			if err := p.validateArithmetic(n.Y, depth+1, false); err != nil {
+				return err
+			}
+			if n.Op == syntax.Shl || n.Op == syntax.Shr {
+				// Linux Bash masks shift counts to six bits. Adapt the
+				// validated expression once, preserving lazy evaluation
+				// and the original source span of the right operand.
+				end := n.Y.End()
+				mask := &syntax.Lit{Value: "63", ValuePos: end, ValueEnd: end}
+				n.Y = &syntax.BinaryArithm{Op: syntax.And, OpPos: end, X: n.Y, Y: &syntax.Word{Parts: []syntax.WordPart{mask}}}
+			}
+			return nil
 		}
 	}
 	return fmt.Errorf("unsupported shell arithmetic expression at byte %d. Use integer arithmetic without assignments or indirect expansions", x.Pos().Offset()+1)

@@ -3,7 +3,6 @@ package shell
 import (
 	"context"
 	"fmt"
-	"io"
 	"regexp"
 	"strings"
 
@@ -86,7 +85,7 @@ func unsupportedExtendedTestOperator(operator string, pos syntax.Pos) error {
 }
 
 func runExtendedTest(ctx context.Context, call *Call, expand *expansion, test *extendedTest) (int, error) {
-	status, err := expand.evaluateTest(ctx, test, call.Stderr)
+	status, err := expand.evaluateTest(ctx, test, call)
 	if err != nil {
 		return expansionFailure(call, err)
 	}
@@ -100,7 +99,7 @@ func extendedTestStatus(matched bool) int {
 	return 1
 }
 
-func (e *expansion) evaluateTest(ctx context.Context, test *extendedTest, stderr io.Writer) (int, error) {
+func (e *expansion) evaluateTest(ctx context.Context, test *extendedTest, call *Call) (int, error) {
 	if err := e.expansionStep(ctx); err != nil {
 		return 1, err
 	}
@@ -109,14 +108,14 @@ func (e *expansion) evaluateTest(ctx context.Context, test *extendedTest, stderr
 		value, err := e.testOperand(ctx, test.word)
 		return extendedTestStatus(value != ""), err
 	case "!":
-		status, err := e.evaluateTest(ctx, test.left, stderr)
+		status, err := e.evaluateTest(ctx, test.left, call)
 		return extendedTestStatus(status != 0), err
 	case "&&", "||":
-		status, err := e.evaluateTest(ctx, test.left, stderr)
+		status, err := e.evaluateTest(ctx, test.left, call)
 		if err != nil || (status == 0) == (test.operator == "||") {
 			return status, err
 		}
-		return e.evaluateTest(ctx, test.right, stderr)
+		return e.evaluateTest(ctx, test.right, call)
 	}
 	left, err := e.testOperand(ctx, test.left.word)
 	if err != nil {
@@ -138,17 +137,23 @@ func (e *expansion) evaluateTest(ctx context.Context, test *extendedTest, stderr
 			return 1, err
 		}
 		if integerTestOperator(test.operator) {
-			// An empty arithmetic value is zero in a Bash conditional.
-			if strings.TrimSpace(left) == "" {
-				left = "0"
-			}
-			if strings.TrimSpace(right) == "" {
-				right = "0"
+			// Only [[ ]] treats these operands as shell arithmetic.
+			// The ordinary test and [ builtins always use decimal.
+			for _, operand := range []*string{&left, &right} {
+				if name := strings.TrimSpace(*operand); validName(name) {
+					if *operand, err = e.parameter(name); err != nil {
+						return 1, err
+					}
+				}
+				if *operand, err = decimalArithmetic(*operand); err != nil {
+					_, writeErr := fmt.Fprintf(call.Stderr, "bash: line %d: [[: %v\n", max(1, call.line), err)
+					return 1, writeErr
+				}
 			}
 		}
 		matched, _, err := testBinary(left, test.operator, right)
 		if err != nil {
-			_, writeErr := fmt.Fprintf(stderr, "[[: %v\n", err)
+			_, writeErr := fmt.Fprintf(call.Stderr, "[[: %v\n", err)
 			return 2, writeErr
 		}
 		return extendedTestStatus(matched), nil
