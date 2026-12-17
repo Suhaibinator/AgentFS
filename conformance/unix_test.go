@@ -529,20 +529,27 @@ func virtualFixtureFiles(t *testing.T, ctx context.Context, mounted, links bool,
 			t.Fatal(err)
 		}
 	}
-	if !mounted {
-		for _, f := range fixture {
-			if err := fsys.Mkdir(ctx, path.Dir(path.Join("/work", f.name)), true); err != nil {
-				t.Fatal(err)
-			}
-			if err := fsys.WriteFileMode(ctx, path.Join("/work", f.name), []byte(f.data), f.mode); err != nil {
+	for _, f := range fixture {
+		// Git stores just the executable bit of a regular file. Represent
+		// other fixture permissions as private changes, so restoring an
+		// archive cannot silently reset e.g. a read-only destination.
+		if mounted && (f.mode == 0644 || f.mode == 0755) {
+			continue
+		}
+		name := path.Join("/work", f.name)
+		if !mounted {
+			if err := fsys.Mkdir(ctx, path.Dir(name), true); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if links {
-			for name, target := range fixtureLinks {
-				if err := fsys.WriteLink(ctx, path.Join("/work", name), []byte(target), fs.ModeSymlink|0777); err != nil {
-					t.Fatal(err)
-				}
+		if err := fsys.WriteFileMode(ctx, name, []byte(f.data), f.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !mounted && links {
+		for name, target := range fixtureLinks {
+			if err := fsys.WriteLink(ctx, path.Join("/work", name), []byte(target), fs.ModeSymlink|0777); err != nil {
+				t.Fatal(err)
 			}
 		}
 	}
