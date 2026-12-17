@@ -26,6 +26,10 @@ func TestLinuxCacheTypes(t *testing.T) {
 		"rg -tall --type-add 'txt:*.agent' --files --sort path",
 		"rg -tall -Tlocal -tgo --type-add 'local:include:go,txt' --files --sort path",
 		"rg --type-add 'local:*.{go,agent}' --files --sort path -tlocal",
+		"rg --type-add 'local:*.gen.go' --files --sort path -tlocal",
+		"rg --type-add 'local:src.go' -tgo -Tlocal --files --sort path",
+		"rg --type-add 'local:src.go' -Tgo -tlocal --files --sort path",
+		"rg -tcpp -tmake --files --sort path",
 		"rg --type-add 'local:dir/*.txt' --files --sort path -tlocal",
 		"rg --type-add 'local:**/*.txt' --files --sort path -tlocal",
 		"rg --type-add 'local:?.txt' --files --sort path -tlocal",
@@ -40,6 +44,10 @@ func TestLinuxCacheTypes(t *testing.T) {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
 				{name: "src.go", data: "alpha\n"},
+				{name: "src.gen.go", data: "alpha\n"},
+				{name: "src.GO", data: "alpha\n"},
+				{name: "src.cpp", data: "alpha\n"},
+				{name: "Makefile", data: "alpha\n"},
 				{name: "dir/src.agent", data: "alpha\n"},
 				{name: ".local.agent", data: "alpha\n"},
 				{name: "é.txt", data: "alpha\n"},

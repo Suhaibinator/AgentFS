@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -18,6 +19,18 @@ import (
 //go:embed ripgrep-types.txt
 var ripgrepTypes string
 
+// Append to clipped slices only, so extending a built-in type in one
+// invocation cannot mutate another invocation's definitions.
+var builtinTypes = func() map[string][]string {
+	defs := make(map[string][]string)
+	for line := range strings.SplitSeq(ripgrepTypes, "\n") {
+		if name, globs, ok := strings.Cut(line, ": "); ok {
+			defs[name] = slices.Clip(strings.Split(globs, ", "))
+		}
+	}
+	return defs
+}()
+
 type typeOption uint8
 
 const (
@@ -28,14 +41,17 @@ const (
 )
 
 type typeRule struct {
-	value    string
-	option   typeOption
-	patterns []*regexp.Regexp
+	value      string
+	option     typeOption
+	patterns   []*regexp.Regexp
+	names      map[string]bool
+	extensions map[string]bool
 }
 
 type typeDefinitions struct {
-	globs map[string][]string
-	bytes int
+	globs       map[string][]string
+	bytes       int
+	hasIncludes bool
 }
 
 func (o *textSearch) addType(name string, include bool) error {
@@ -110,22 +126,23 @@ func (o *textSearch) resolveTypes() error {
 	if len(o.types) == 0 {
 		return nil
 	}
-	d := &typeDefinitions{globs: make(map[string][]string)}
+	d := &typeDefinitions{globs: builtinTypes}
 	o.typeDefs = d
-	for line := range strings.SplitSeq(ripgrepTypes, "\n") {
-		if name, globs, ok := strings.Cut(line, ": "); ok {
-			d.globs[name] = strings.Split(globs, ", ")
-		}
-	}
+	edited := false
 	var order []string
 	last := make(map[string]int)
 	selectType := func(name string, index int) {
+		d.hasIncludes = d.hasIncludes || o.types[index].option == typeInclude
 		if _, seen := last[name]; !seen {
 			order = append(order, name)
 		}
 		last[name] = index
 	}
 	for i, rule := range o.types {
+		if !edited && (rule.option == typeClear || rule.option == typeAdd) {
+			d.globs = maps.Clone(d.globs)
+			edited = true
+		}
 		switch rule.option {
 		case typeClear:
 			delete(d.globs, rule.value)
@@ -144,9 +161,9 @@ func (o *textSearch) resolveTypes() error {
 		}
 	}
 
-	// Validate selectors in argument order. Only the last selector for a
-	// glob can decide a match. Keep earlier positive rules for the default
-	// exclusion of unmatched files, without duplicating matcher work.
+	// Validate selectors in argument order. Only the last selector for
+	// each complex glob needs a matcher. Even a shadowed positive selector
+	// still excludes unmatched files through hasIncludes.
 	type matcher struct {
 		pattern *regexp.Regexp
 		index   int
@@ -159,6 +176,9 @@ func (o *textSearch) resolveTypes() error {
 		}
 		index := last[name]
 		for _, glob := range globs {
+			if o.types[index].addSimpleGlob(glob) {
+				continue
+			}
 			m, ok := matchers[glob]
 			if !ok {
 				re, err := compileTypeGlob(glob)
@@ -175,12 +195,43 @@ func (o *textSearch) resolveTypes() error {
 		rule := &o.types[m.index]
 		rule.patterns = append(rule.patterns, m.pattern)
 	}
+	o.types = slices.DeleteFunc(o.types, func(r typeRule) bool {
+		return len(r.patterns) == 0 && len(r.names) == 0 && len(r.extensions) == 0
+	})
 	return nil
+}
+
+// Most built-in types are simple filename or extension tests. Use the
+// original basename bytes directly and reserve regexes for complex globs.
+func (r *typeRule) addSimpleGlob(glob string) bool {
+	const meta = "*?[]{}\\"
+	if strings.HasPrefix(glob, "*.") && !strings.ContainsAny(glob[2:], "."+meta) {
+		if r.extensions == nil {
+			r.extensions = make(map[string]bool)
+		}
+		r.extensions[glob[1:]] = true
+		return true
+	}
+	if !strings.ContainsAny(glob, meta) {
+		if r.names == nil {
+			r.names = make(map[string]bool)
+		}
+		r.names[glob] = true
+		return true
+	}
+	return false
 }
 
 func compileTypeGlob(glob string) (*regexp.Regexp, error) {
 	if (len(glob)-len(strings.TrimRight(glob, "\\")))%2 != 0 {
 		return nil, errors.New("dangling '\\'")
+	}
+	// The input is a basename. A leading '*' can consume its entire
+	// prefix, so let the regex engine search directly for the suffix.
+	prefix := "(?s)^"
+	if strings.HasPrefix(glob, "*.") {
+		prefix = "(?s)"
+		glob = glob[1:]
 	}
 	// ripgrep's globset matches bytes, including for '?' in UTF-8 names.
 	encoded, _ := regexpByteInput(glob, false)
@@ -188,23 +239,29 @@ func compileTypeGlob(glob string) (*regexp.Regexp, error) {
 	if err != nil {
 		return nil, err
 	}
-	return regexp.Compile("(?s)^" + expr + "$")
+	return regexp.Compile(prefix + expr + "$")
 }
 
 func (o *textSearch) fileType(base string) (include, matched bool) {
-	if len(o.types) == 0 {
+	if o.typeDefs == nil {
 		return false, false
 	}
-	base, _ = regexpByteInput(base, false)
+	var encoded string
+	extension := path.Ext(base)
 	for _, rule := range slices.Backward(o.types) {
+		if rule.names[base] || rule.extensions[extension] {
+			return rule.option == typeInclude, true
+		}
+		if len(rule.patterns) > 0 && encoded == "" {
+			encoded, _ = regexpByteInput(base, false)
+		}
 		for _, pattern := range rule.patterns {
-			if pattern.MatchString(base) {
+			if pattern.MatchString(encoded) {
 				return rule.option == typeInclude, true
 			}
 		}
-		matched = matched || rule.option == typeInclude
 	}
-	return false, matched
+	return false, o.typeDefs.hasIncludes
 }
 
 func (o *textSearch) typeListing() string {
@@ -214,10 +271,11 @@ func (o *textSearch) typeListing() string {
 	var out strings.Builder
 	defs := o.typeDefs.globs
 	for _, name := range slices.Sorted(maps.Keys(defs)) {
-		slices.Sort(defs[name])
+		globs := slices.Clone(defs[name])
+		slices.Sort(globs)
 		out.WriteString(name)
 		out.WriteString(": ")
-		out.WriteString(strings.Join(defs[name], ", "))
+		out.WriteString(strings.Join(globs, ", "))
 		out.WriteByte('\n')
 	}
 	return out.String()
