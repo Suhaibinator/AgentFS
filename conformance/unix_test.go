@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -55,7 +56,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	for tool := range strings.FieldsSeq("ls find tree cat head tail grep rg wc sort uniq mkdir rm mv cp sed touch seq printf timeout") {
+	for tool := range strings.FieldsSeq("ls find tree cat head tail grep rg wc sort uniq mkdir rm mv cp sed touch seq printf timeout git") {
 		exe, err := exec.LookPath(tool)
 		if err != nil {
 			if tool == "tree" || tool == "rg" || tool == "timeout" && runtime.GOOS == "darwin" {
@@ -152,8 +153,13 @@ type oracleCase struct {
 	links             bool
 	files             []extraFile
 	exactStatus       bool
-	scratchOnly       bool
-	utf8              bool
+	// linuxMatrix compares exact diagnostics and status across cache states.
+	linuxMatrix bool
+	denied      string // unreadable native file and denied provider read
+	linuxGit    bool   // run inside the reference fixture's real repository
+	prime       bool   // require a complete recursive search before the script
+	scratchOnly bool
+	utf8        bool
 	// bash runs the reference under /bin/bash instead of /bin/sh, for shell
 	// language behavior where AgentFS follows bash and the POSIX-mode sh
 	// (bash with xpg_echo on macOS, dash on Linux) differs, such as echo.
@@ -234,6 +240,10 @@ func runOracle(t *testing.T, c oracleCase) {
 	if reference == "" {
 		reference = script
 	}
+	if c.prime {
+		const prepare = "rg -l gamma . >/dev/null || exit 99; "
+		script, reference = prepare+script, prepare+reference
+	}
 	files := c.allFiles()
 	for _, tool := range []string{"rg", "tree"} {
 		for token := range strings.FieldsSeq(reference) {
@@ -262,6 +272,12 @@ func runOracle(t *testing.T, c oracleCase) {
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 			t.Fatal(err)
 		}
+		// Parent modes must not depend on the developer's umask.
+		for dir := filepath.Dir(p); dir != root; dir = filepath.Dir(dir) {
+			if err := os.Chmod(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := os.WriteFile(p, []byte(f.data), f.mode); err != nil {
 			t.Fatal(err)
 		}
@@ -277,6 +293,18 @@ func runOracle(t *testing.T, c oracleCase) {
 		}
 	}
 
+	var archive oracleArchive
+	if c.linuxMatrix {
+		archive = archiveFixture(t, ctx, base, root, c.linuxGit)
+	}
+	if c.denied != "" {
+		if os.Geteuid() == 0 {
+			t.Skip("permission oracle requires a non-root user")
+		}
+		if err := os.Chmod(filepath.Join(root, c.denied), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var wantOut, wantErr capture
 	cwd, err := os.Create(filepath.Join(base, "final-cwd"))
 	if err != nil {
@@ -289,17 +317,32 @@ func runOracle(t *testing.T, c oracleCase) {
 	// shell's -f unit is 512 or 1024 bytes). A fresh process group lets the
 	// deadline stop pipeline children as well as the parent.
 	shellPath := "/bin/sh"
-	if c.bash {
+	if c.bash || c.linuxMatrix {
 		shellPath = "/bin/bash"
 	}
-	cmd := oracleCommand(t, ctx, base, shellPath, "-c",
-		"ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125\numask 022\ntrap 'command pwd >&3' EXIT\n"+reference)
+	// Install the trap before parsing possibly invalid syntax. The Linux
+	// matrix uses valid scripts and preserves their original line numbers.
+	setup := "ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125; umask 022; trap 'command pwd >&3' EXIT"
+	args := []string{"-c", setup + "\n" + reference}
+	if c.linuxMatrix {
+		args = []string{"-c", setup + "; " + reference, "bash"}
+		// An embedding test runner may ignore SIGPIPE. Bash preserves
+		// that inherited setting, changing the observable pipefail status.
+		if signal.Ignored(syscall.SIGPIPE) {
+			args = append([]string{"--default-signal=PIPE", shellPath}, args...)
+			shellPath = "/usr/bin/env"
+		}
+	}
+	cmd := oracleCommand(t, ctx, base, shellPath, args...)
 	cmd.Dir = root
 	locale := "C"
 	if c.utf8 {
 		locale = utf8Locale()
 	}
 	cmd.Env = []string{"PATH=" + unixTools, "HOME=" + base, "TMPDIR=" + base, "LC_ALL=" + locale, "TZ=UTC", "TERM=dumb", "RIPGREP_CONFIG_PATH="}
+	if c.linuxGit {
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_DIR="+filepath.Join(base, "git"), "GIT_WORK_TREE="+root)
+	}
 	cmd.ExtraFiles = []*os.File{cwd}
 	cmd.Stdout, cmd.Stderr = &wantOut, &wantErr
 	boundOracleProcess(cmd)
@@ -330,6 +373,12 @@ func runOracle(t *testing.T, c oracleCase) {
 	wantCwd := rewrite(strings.TrimSuffix(string(cwdData), "\n"))
 	if wantCwd != "/work" && !strings.HasPrefix(wantCwd, "/work/") {
 		t.Fatalf("reference left the fixture or failed to report its cwd: %q", wantCwd)
+	}
+	if c.denied != "" {
+		// Restore the fixture for the independent tree comparison.
+		if err := os.Chmod(filepath.Join(root, c.denied), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	wantTree := make(map[string]fileState)
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -373,13 +422,24 @@ func runOracle(t *testing.T, c oracleCase) {
 		t.Fatal(err)
 	}
 	// Reuse the same independent Unix observation for a scratch filesystem and a
-	// pinned repository with an overlay. Reopen each resulting JSON snapshot
+	// pinned repository with an overlay. Reopen each resulting snapshot
 	// before walking, so a passing case also checks worker-to-worker recovery.
-	for _, mounted := range []bool{false, true} {
-		if mounted && c.scratchOnly {
+	modes := []string{"scratch", "mounted"}
+	if c.linuxMatrix {
+		modes = append(modes, "cold", "warm", "evicted")
+	}
+	for _, mode := range modes {
+		mounted := mode != "scratch"
+		if mounted && c.scratchOnly || !mounted && (c.linuxGit || c.denied != "") {
 			continue
 		}
 		virtual, providers := virtualFixtureFiles(t, ctx, mounted, links, files)
+		if mode != "scratch" && mode != "mounted" {
+			archive.install(t, ctx, mode, virtual, providers, c.prime)
+		}
+		if c.denied != "" {
+			providers["fixture"] = deniedFile{providers["fixture"], c.denied}
+		}
 		virtual.State.Env["LC_ALL"] = locale
 		var gotOut, gotErr capture
 		calls := c.calls
@@ -402,8 +462,13 @@ func runOracle(t *testing.T, c oracleCase) {
 			want, got = normalize(want), normalize(got)
 		}
 		statusDiffers := (gotStatus == 0) != (wantStatus == 0) || (c.exactStatus && gotStatus != wantStatus)
-		if got != want || statusDiffers || (wantErr.data.Len() > 0) != (gotErr.data.Len() > 0) || virtual.State.Cwd != wantCwd {
-			t.Errorf("mounted=%v %q\nUnix:    status=%d stdout=%q stderr=%q cwd=%q\nAgentFS: status=%d stdout=%q stderr=%q cwd=%q", mounted, script, wantStatus, want, wantErr.data.String(), wantCwd, gotStatus, got, gotErr.data.String(), virtual.State.Cwd)
+		diagnosticDiffers := (wantErr.data.Len() > 0) != (gotErr.data.Len() > 0)
+		if c.linuxMatrix {
+			diagnosticDiffers = rewrite(wantErr.data.String()) != gotErr.data.String()
+			statusDiffers = gotStatus != wantStatus
+		}
+		if got != want || statusDiffers || diagnosticDiffers || virtual.State.Cwd != wantCwd {
+			t.Errorf("mode=%s %q\nUnix:    status=%d stdout=%q stderr=%q cwd=%q\nAgentFS: status=%d stdout=%q stderr=%q cwd=%q", mode, script, wantStatus, want, wantErr.data.String(), wantCwd, gotStatus, got, gotErr.data.String(), virtual.State.Cwd)
 		}
 		virtual.State.Prune()
 		encoded, err := vfs.EncodeState(virtual.State, snapshotLimit)
@@ -413,6 +478,9 @@ func runOracle(t *testing.T, c oracleCase) {
 		restored, err := vfs.DecodeState(encoded, snapshotLimit)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if c.denied != "" {
+			providers["fixture"] = providers["fixture"].(deniedFile).Provider
 		}
 		fsys, err := vfs.Open(restored, providers)
 		if err != nil {
@@ -468,20 +536,27 @@ func virtualFixtureFiles(t *testing.T, ctx context.Context, mounted, links bool,
 			t.Fatal(err)
 		}
 	}
-	if !mounted {
-		for _, f := range fixture {
-			if err := fsys.Mkdir(ctx, path.Dir(path.Join("/work", f.name)), true); err != nil {
-				t.Fatal(err)
-			}
-			if err := fsys.WriteFileMode(ctx, path.Join("/work", f.name), []byte(f.data), f.mode); err != nil {
+	for _, f := range fixture {
+		// Git stores just the executable bit of a regular file. Represent
+		// other fixture permissions as private changes, so restoring an
+		// archive cannot silently reset e.g. a read-only destination.
+		if mounted && (f.mode == 0644 || f.mode == 0755) {
+			continue
+		}
+		name := path.Join("/work", f.name)
+		if !mounted {
+			if err := fsys.Mkdir(ctx, path.Dir(name), true); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if links {
-			for name, target := range fixtureLinks {
-				if err := fsys.WriteLink(ctx, path.Join("/work", name), []byte(target), fs.ModeSymlink|0777); err != nil {
-					t.Fatal(err)
-				}
+		if err := fsys.WriteFileMode(ctx, name, []byte(f.data), f.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !mounted && links {
+		for name, target := range fixtureLinks {
+			if err := fsys.WriteLink(ctx, path.Join("/work", name), []byte(target), fs.ModeSymlink|0777); err != nil {
+				t.Fatal(err)
 			}
 		}
 	}

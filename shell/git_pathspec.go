@@ -8,7 +8,6 @@ import (
 	"path"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/vfs"
 	"mvdan.cc/sh/v3/pattern"
@@ -40,7 +39,7 @@ func (r gitRepo) addGlob(arg, literal string, directoryOnly bool) (*gitAddGlob, 
 	// Wildcards in ordinary Git pathspecs span separators. A pathspec ending
 	// in a slash can only match an actual directory of that literal spelling.
 	if !directoryOnly {
-		expr, err := pattern.Regexp(gitPatternBytes(clean), pattern.EntireString|pattern.NoGlobStar)
+		expr, err := pattern.Regexp(patternBytes(clean), pattern.EntireString|pattern.NoGlobStar)
 		if err == nil {
 			glob.pattern, err = regexp.Compile(expr)
 			if err != nil {
@@ -60,30 +59,7 @@ func (g gitAddGlob) matches(p string) bool {
 		return false
 	}
 	suffix := strings.TrimPrefix(strings.TrimPrefix(p, g.scope), "/")
-	return g.pattern.MatchString(gitPatternBytes(suffix))
-}
-
-// Git's wildcard matcher operates on bytes. Use a private-use rune for each
-// non-ASCII byte so a regexp wildcard consumes one byte and ASCII classes stay
-// ASCII, even when the path is valid UTF-8.
-func gitPatternBytes(value string) string {
-	for i := range len(value) {
-		if value[i] < utf8.RuneSelf {
-			continue
-		}
-		var escaped strings.Builder
-		escaped.Grow(len(value))
-		escaped.WriteString(value[:i])
-		for _, b := range []byte(value[i:]) {
-			if b < utf8.RuneSelf {
-				escaped.WriteByte(b)
-			} else {
-				escaped.WriteRune(0xE000 + rune(b))
-			}
-		}
-		return escaped.String()
-	}
-	return value
+	return g.pattern.MatchString(patternBytes(suffix))
 }
 
 func (r gitRepo) addAncestors(paths map[string]vfs.Node, p string) {

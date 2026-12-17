@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"crypto/sha1" // Git's default blob IDs, used only for patch display.
 	"errors"
 	"fmt"
 	"io"
@@ -33,16 +34,44 @@ func (r gitRepo) diff(ctx context.Context, cached bool) error {
 		}
 		return r.printPatches(ctx, r.call.Stdout, deltas)
 	}
+	attrs := r.diffAttributes()
 	for _, p := range gitPaths(r.candidates(r.root)) {
 		_, index, work, err := r.files(ctx, p)
 		if err != nil {
 			return err
 		}
 		if index.found {
-			gitPatch(r.call.Stdout, r.relative(p), index, work)
+			if err := attrs.patch(ctx, r.call.Stdout, gitDelta{path: r.relative(p), old: index, new: work}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// Unlike checkout, show prefers a tag when a branch has the same name.
+// Explicit branch refs and ordinary object IDs need no tag lookup.
+func (r gitRepo) showTag(ctx context.Context, ref string) (string, error) {
+	if ref == "HEAD" || strings.HasPrefix(ref, "refs/heads/") || strings.HasPrefix(ref, "heads/") ||
+		(ref != r.mount.Branch && len(ref) >= 4 && gitHex(ref)) {
+		return "", nil
+	}
+	tag, found, err := r.tagTarget(ctx, ref)
+	if err != nil || !found {
+		return "", err
+	}
+	ambiguous := tag.ambiguous || ref == r.mount.Branch
+	if !ambiguous && tag.name == ref {
+		// A failed check affects only the optional warning.
+		_, err := r.provider.Resolve(ctx, r.mount.Repository, "refs/heads/"+ref)
+		ambiguous = err == nil
+	}
+	if ambiguous {
+		if err := r.warnAmbiguous(ref); err != nil {
+			return "", err
+		}
+	}
+	return tag.commit, ctx.Err()
 }
 
 func (r gitRepo) show(ctx context.Context, args []string) error {
@@ -63,10 +92,6 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 	if ref == "@" || strings.ContainsAny(ref, "~^") || strings.Contains(ref, "@{") || strings.Contains(ref, "..") {
 		return fmt.Errorf("unsupported git show revision %q. Use git log -n 5 to find a commit ID, then git show <commit>", ref)
 	}
-	// The checked-out branch names HEAD, including unpublished local commits.
-	if branch := r.mount.Branch; branch != "" && (ref == branch || ref == "heads/"+branch || ref == "refs/heads/"+branch) {
-		ref = "HEAD"
-	}
 	// A trailing slash requires the object to be a tree.
 	wantTree := false
 	if hasFile {
@@ -86,11 +111,21 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 			return fmt.Errorf("invalid Git object path %q. Use git show HEAD:<file>", file)
 		}
 	}
+	tagID, err := r.showTag(ctx, ref)
+	if err != nil {
+		return err
+	}
+	// The checked-out branch names HEAD, including unpublished local commits.
+	if branch := r.mount.Branch; tagID == "" && branch != "" && (ref == branch || ref == "heads/"+branch || ref == "refs/heads/"+branch) {
+		ref = "HEAD"
+	} else if strings.HasPrefix(ref, "heads/") {
+		ref = "refs/" + ref
+	}
 	state := r.call.FS.State
 	pending := state.Pending[r.root]
 	localIndex := -1
 	for i, p := range slices.Backward(pending) {
-		if (ref == "HEAD" && i == len(pending)-1) || (ref != "HEAD" && strings.HasPrefix(p.ID, ref)) {
+		if (ref == "HEAD" && i == len(pending)-1) || (tagID == "" && ref != "HEAD" && strings.HasPrefix(p.ID, ref)) {
 			if localIndex >= 0 {
 				return fmt.Errorf("ambiguous commit %q", ref)
 			}
@@ -141,8 +176,9 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 		return r.showPatches(ctx, deltas)
 	}
 	id := r.mount.Commit
-	if ref != "HEAD" {
-		var err error
+	if tagID != "" {
+		id = tagID
+	} else if ref != "HEAD" {
 		id, err = r.provider.Resolve(ctx, r.mount.Repository, ref)
 		if err != nil {
 			return err
@@ -401,8 +437,23 @@ func (r gitRepo) treeDeltas(ctx context.Context, parent, commit, dir string, del
 	return nil
 }
 
-func gitPatch(out io.Writer, p string, old, new gitFile) {
-	gitPatchDelta(out, gitDelta{path: p, old: old, new: new})
+func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitDelta) error {
+	if delta.from == "" && gitChange(delta.old, delta.new) == ' ' {
+		return nil
+	}
+	after, err := a.mode(ctx, delta.path)
+	if err != nil {
+		return err
+	}
+	before := after
+	if delta.from != "" {
+		before, err = a.mode(ctx, delta.from)
+		if err != nil {
+			return err
+		}
+	}
+	gitPatchDelta(out, delta, before, after)
+	return nil
 }
 
 // printPatches prints the changes between two snapshots, given as deltas
@@ -412,13 +463,47 @@ func (r gitRepo) printPatches(ctx context.Context, out io.Writer, deltas []gitDe
 	if err != nil {
 		return err
 	}
+	attrs := r.diffAttributes()
 	for _, delta := range deltas {
-		gitPatchDelta(out, delta)
+		if err := attrs.patch(ctx, out, delta); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func gitPatchDelta(out io.Writer, delta gitDelta) {
+// Git's default patch header uses seven hexadecimal digits of the blob ID.
+// An absent side is all zeroes, distinct from a present but empty blob.
+func (f gitFile) patchID() string {
+	if !f.found {
+		return "0000000"
+	}
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00", len(f.data))
+	h.Write(f.data)
+	return fmt.Sprintf("%x", h.Sum(nil)[:4])[:7]
+}
+
+func gitPatchIndex(out io.Writer, parents []gitFile, result gitFile) {
+	// Opaque gitlinks do not expose their target commit as a blob.
+	if result.mode.Type() == fs.ModeIrregular {
+		return
+	}
+	ids := make([]string, len(parents))
+	for i, parent := range parents {
+		if parent.mode.Type() == fs.ModeIrregular {
+			return
+		}
+		ids[i] = parent.patchID()
+	}
+	fmt.Fprintf(out, "index %s..%s", strings.Join(ids, ","), result.patchID())
+	if len(parents) == 1 && parents[0].found && result.found && gitMode(parents[0].mode) == gitMode(result.mode) {
+		fmt.Fprintf(out, " %s", gitMode(result.mode))
+	}
+	fmt.Fprintln(out)
+}
+
+func gitPatchDelta(out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode) {
 	p, old, new := delta.path, delta.old, delta.new
 	change := gitChange(old, new)
 	if delta.from != "" {
@@ -428,8 +513,8 @@ func gitPatchDelta(out io.Writer, delta gitDelta) {
 		return
 	}
 	if change == 'T' {
-		gitPatch(out, p, old, gitFile{})
-		gitPatch(out, p, gitFile{}, new)
+		gitPatchDelta(out, gitDelta{path: p, old: old}, oldMode, newMode)
+		gitPatchDelta(out, gitDelta{path: p, new: new}, oldMode, newMode)
 		return
 	}
 	from := p
@@ -453,10 +538,14 @@ func gitPatchDelta(out io.Writer, delta gitDelta) {
 	if change == 'R' {
 		fmt.Fprintf(out, "similarity index %d%%\nrename from %s\nrename to %s\n", delta.score*100/gitMaxScore, gitQuotePath(from), gitQuotePath(p))
 	}
-	if bytes.Equal(old.data, new.data) {
+	same := bytes.Equal(old.data, new.data)
+	if !same || old.found != new.found {
+		gitPatchIndex(out, []gitFile{old}, new)
+	}
+	if same {
 		return
 	}
-	if bytes.IndexByte(old.data, 0) >= 0 || bytes.IndexByte(new.data, 0) >= 0 {
+	if old.found && oldMode.binary(old.data) || new.found && newMode.binary(new.data) {
 		fmt.Fprintf(out, "Binary files %s and %s differ\n", a, b)
 		return
 	}
@@ -539,8 +628,19 @@ func gitTraceEdits(trace [][]int, x, y, offset int) []gitEdit {
 	return edits
 }
 
+// Git's default function-name heuristic for ordinary and combined hunks.
+func gitHunkHeading(text string) bool {
+	if text == "" {
+		return false
+	}
+	c := text[0]
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' || c == '$'
+}
+
 func gitPrintHunks(out io.Writer, before, after []string, edits []gitEdit) {
 	const contextLines = 3
+	var heading string
+	scanned := 0
 	for len(edits) != 0 {
 		end := 1
 		for end < len(edits) && edits[end].oldStart-edits[end-1].oldEnd <= 2*contextLines {
@@ -550,7 +650,16 @@ func gitPrintHunks(out io.Writer, before, after []string, edits []gitEdit) {
 		leading := min(contextLines, first.oldStart, first.newStart)
 		trailing := min(contextLines, len(before)-last.oldEnd, len(after)-last.newEnd)
 		oldPos := first.oldStart - leading
-		fmt.Fprintf(out, "@@ -%s +%s @@\n", gitRange(oldPos, last.oldEnd+trailing), gitRange(first.newStart-leading, last.newEnd+trailing))
+		// xdiff finds the nearest heading before the hunk in the old file.
+		// Retain it across hunks if no later heading supersedes it.
+		for i := oldPos - 1; i >= scanned; i-- {
+			if line := before[i]; gitHunkHeading(line) {
+				heading = " " + strings.TrimRight(line[:min(len(line), 80)], " \t\n\v\f\r")
+				break
+			}
+		}
+		scanned = oldPos
+		fmt.Fprintf(out, "@@ -%s +%s @@%s\n", gitRange(oldPos, last.oldEnd+trailing), gitRange(first.newStart-leading, last.newEnd+trailing), heading)
 		for i := 0; i < end; {
 			start := edits[i]
 			gitPrintLines(out, ' ', before[oldPos:start.oldStart])

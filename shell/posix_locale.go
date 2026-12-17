@@ -12,7 +12,14 @@ import (
 	"unicode/utf8"
 )
 
+// In glibc C.UTF-8 the three non-breaking spaces and U+0085 do
+// not count as whitespace. The line and paragraph separators belong to
+// [:space:] only. Both classes also include their ASCII members.
+const posixExtraBlanks = `\x{1680}\x{2000}-\x{2006}\x{2008}-\x{200A}\x{205F}\x{3000}`
+
 var unicodePOSIXClasses = map[string]string{
+	"blank": `[:blank:]` + posixExtraBlanks,
+	"space": `[:space:]` + posixExtraBlanks + `\x{2028}\x{2029}`,
 	"alpha": `\p{L}`,
 	"upper": `\p{Lu}`,
 	"lower": `\p{Ll}`,

@@ -16,7 +16,7 @@ func TestAdversarialTreeOperands(t *testing.T) {
 		"missing; echo $?",
 	} {
 		t.Run(args, func(t *testing.T) {
-			runOracle(t, oracleCase{script: "tree " + args, reference: "tree --noreport --charset UTF-8 -n -N " + args, exactStatus: true})
+			runOracle(t, oracleCase{script: "tree --noreport --charset UTF-8 -n -N " + args, exactStatus: true})
 		})
 	}
 }

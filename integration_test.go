@@ -159,7 +159,7 @@ func TestWorkersReadOutputWithoutExecutingAgain(t *testing.T) {
 	line := strings.Repeat("<&", 500)
 	command := "echo ran >> /runs; echo '" + line + "'; unknown-command; echo done"
 	first := execRequest(t, writer, scope, "execute", agentfs.Request{Command: command})
-	const unknownDiagnostic = "unknown-command: command not found (use help to list available commands)\n"
+	const unknownDiagnostic = "bash: line 1: unknown-command: command not found\n"
 	combined := line + "\n" + unknownDiagnostic + "done\n"
 	encoded, err := json.Marshal(first)
 	if err != nil {

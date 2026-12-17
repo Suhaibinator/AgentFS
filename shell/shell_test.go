@@ -39,9 +39,9 @@ func TestShellRun(t *testing.T) {
 		{"skipped pipeline", "false && unavailable | cat; true || unavailable", "", 0, ""},
 		{"virtual state", "mkdir sub; cd sub; echo \"$PWD\"; cd / | cat; pwd", "/sub\n/sub\n", 0, ""},
 		{"redirections", "echo data > file.txt; echo more >> file.txt; cat < file.txt", "data\nmore\n", 0, ""},
-		{"redirected stderr", "unavailable 2> errors; cat errors", "unavailable: command not found (use help to list available commands)\n", 0, ""},
+		{"redirected stderr", "unavailable 2> errors; cat errors", "bash: line 1: unavailable: command not found\n", 0, ""},
 		{"redirect errors", "cat 2> setup-errors < missing-redirect || grep -c missing-redirect setup-errors", "1\n", 0, ""},
-		{"redirect to directory", "mkdir target-dir; echo x > target-dir; echo $?; echo x >> target-dir; echo $?", "1\n1\n", 0, "is a directory"},
+		{"redirect to directory", "mkdir target-dir; echo x > target-dir; echo $?; echo x >> target-dir; echo $?", "1\n1\n", 0, "Is a directory"},
 		{"literal redirect", "REDIRECT='two words'; echo literal >$REDIRECT; cat <$REDIRECT", "literal\n", 0, ""},
 		{"same input and output", "echo original > same; cat < same > ./same; cat same", "", 0, ""},
 		{"same stdout and stderr", "both-streams > both 2>> ./both; cat both", "XONG\n", 0, ""},
@@ -56,7 +56,7 @@ func TestShellRun(t *testing.T) {
 		{"parse before effects", "echo bad > file.txt; echo \"", "", 2, "without closing quote"},
 		{"effects after parse error", "cat file.txt", "data\nmore\n", 0, ""},
 		{"command substitution", "echo $(pwd)", "/sub\n", 0, ""},
-		{"unregistered command", "/bin/sh", "", 127, "command not found"},
+		{"unregistered command", "/bin/sh", "", 127, "bash: line 1: /bin/sh: No such file or directory"},
 	}
 
 	for _, tt := range tests {
@@ -102,8 +102,7 @@ func TestPipelinePreservesUnsupportedOptionDiagnostic(t *testing.T) {
 	}
 	var out, diagnostic bytes.Buffer
 	code, err := New().Run(context.Background(), workspace, "rg --unknown | cat", &out, &diagnostic)
-	if err != nil || code != 0 || out.Len() != 0 || !strings.Contains(diagnostic.String(), "--unknown") ||
-		!strings.Contains(diagnostic.String(), "rg --help") {
+	if err != nil || code != 0 || out.Len() != 0 || diagnostic.String() != "rg: unrecognized flag --unknown\n" {
 		t.Fatalf("status %d, error %v, stdout %q, stderr %q", code, err, out.String(), diagnostic.String())
 	}
 }

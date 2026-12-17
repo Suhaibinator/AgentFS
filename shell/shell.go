@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -25,6 +26,7 @@ const (
 
 // Call is one invocation of a registered command.
 type Call struct {
+	line     uint
 	FS       *vfs.FS
 	Args     []string
 	Stdin    io.Reader
@@ -37,6 +39,7 @@ type Call struct {
 	compoundStatus       bool    // a body evaluated errexit for its own commands
 	ignoreErrexit        bool    // the command runs where errexit is ignored
 	temporaryAssignments map[string]savedVariable
+	inputTransfers       map[*fileInput]string // staged by atomicEdit
 }
 
 // Command implementations must honor context cancellation.
@@ -121,6 +124,13 @@ type runner struct {
 	errexit     bool
 	nounset     bool
 	pipefail    bool
+
+	// The active temporary bindings supplied by function callers.
+	functionAssignments map[string]savedVariable
+
+	// All open regular inputs in this execution, including those hidden
+	// by nested redirections. Subshells share this map with their parent.
+	inputs map[*fileInput]string
 }
 
 type streams struct {
@@ -179,6 +189,7 @@ func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, statu
 		limit = defaultIntermediateBytes
 	}
 	r := &runner{engine: e, fsys: fsys, limit: limit, budget: budget, parsed: make(map[string]*functionDefinition)}
+	r.inputs = make(map[*fileInput]string)
 	status, err = r.list(runCtx, pipelines, streams{stdin: &scriptInput{engine: e}, stdout: out, stderr: diagnostics}, status, false)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
 		return 1, false, ctxErr
@@ -249,13 +260,20 @@ func (r *runner) pipeline(ctx context.Context, p pipeline, io streams, status in
 }
 
 func (r *runner) command(ctx context.Context, command simpleCommand, call *Call, ignoreErrexit bool) (code int, runErr error) {
+	call.line = command.line
 	fsys := call.FS
 	if definition := command.function; definition != nil {
 		r.define(definition)
 		return 0, nil
 	}
 	expansion := r.expansion(call)
-	assignments := make(map[string]string)
+	// Bash expands command words before evaluating prefix assignments.
+	// Argument expansions such as ${x:=value} can affect those assignments.
+	type binding struct {
+		name  string
+		value word
+	}
+	var prefix []binding
 	commandWord := false
 	for index, w := range command.words {
 		if command.declarations[index] {
@@ -270,13 +288,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		}
 		if !commandWord {
 			if name, value, ok := assignment(w); ok {
-				expansion.assigned = assignments
-				fields, err := expansion.fields(ctx, value, false)
-				expansion.assigned = nil
-				if err != nil {
-					return expansionFailure(call, err)
-				}
-				assignments[name] = fields[0].value
+				prefix = append(prefix, binding{name, value})
 				continue
 			}
 		}
@@ -288,11 +300,39 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		call.Args = append(call.Args, args...)
 	}
 
+	var assignments map[string]string
+	if len(prefix) != 0 {
+		if fsys.State.Env == nil {
+			fsys.State.Env = make(map[string]string)
+		}
+		// With no command, assignments are visible to redirections and
+		// remain in effect even if opening a file fails. Otherwise only
+		// later assignments see them until the command is invoked.
+		target := fsys.State.Env
+		if len(call.Args) != 0 {
+			assignments = make(map[string]string, len(prefix))
+			target = assignments
+			expansion.assigned = assignments
+		}
+		for _, b := range prefix {
+			fields, err := expansion.fields(ctx, b.value, false)
+			if err != nil {
+				return expansionFailure(call, err)
+			}
+			target[b.name] = fields[0].value
+		}
+		expansion.assigned = nil
+	}
+
 	var redirections []*redirectFile
 	var redirectWriters []*checkedWriter
+	var openedInput *fileInput
 	files := make(map[string]*redirectFile)
 	diagnostics := call.Stderr
 	defer func() {
+		if openedInput != nil {
+			delete(r.inputs, openedInput)
+		}
 		if runErr == nil || isShellFlow(runErr) {
 			for _, writer := range redirectWriters {
 				if writer.err != nil {
@@ -306,19 +346,22 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 						code, runErr = report(diagnostics, "", err)
 						return
 					}
+					r.refreshInputs(file.path, file.data)
 				}
 			}
 		}
 	}()
-	var inputPath string
 	for _, redirect := range command.redirects {
+		if openedInput != nil && (redirect.operator == "<" || isHereDocument(redirect.operator)) {
+			delete(r.inputs, openedInput)
+			openedInput = nil
+		}
 		if isHereDocument(redirect.operator) {
 			body, err := expansion.fields(ctx, redirect.body, false)
 			if err != nil {
 				return expansionFailure(call, err)
 			}
 			call.Stdin, call.HasStdin = strings.NewReader(body[0].value), true
-			inputPath = ""
 			continue
 		}
 		if redirect.operator == ">&" {
@@ -339,22 +382,38 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		}
 		target := fields[0].value
 		if target == "" {
-			return report(call.Stderr, "", fmt.Errorf("empty redirect path"))
+			return redirectError(call, target, fs.ErrNotExist)
 		}
 		if redirect.operator == "<" {
-			contents, err := fsys.ReadFile(ctx, target)
+			resolved, entry, err := resolveTextPath(ctx, fsys, target)
 			if err != nil {
-				return report(call.Stderr, target, err)
+				return redirectError(call, target, err)
 			}
-			call.Stdin, call.HasStdin = &fileInput{bytes.NewReader(contents)}, true
-			inputPath = fsys.Abs(target)
+			if entry.Mode.IsRegular() && entry.Mode.Perm()&0400 == 0 {
+				return redirectError(call, target, fs.ErrPermission)
+			}
+			contents, err := fsys.ReadFile(ctx, resolved)
+			if err != nil {
+				return redirectError(call, target, err)
+			}
+			inputPath := fsys.Abs(resolved)
+			call.HasStdin = true
+			if inputPath == vfs.NullDevice {
+				// /dev/null has no regular-file metadata for utilities
+				// that inspect their input descriptor, such as wc.
+				call.Stdin = strings.NewReader("")
+			} else {
+				openedInput = &fileInput{bytes.NewReader(contents)}
+				r.inputs[openedInput] = inputPath
+				call.Stdin = openedInput
+			}
 			continue
 		}
 		var writer io.Writer = io.Discard
 		appendOutput := redirect.operator == ">>"
 		if fsys.Abs(target) != vfs.NullDevice {
-			if err := openRedirect(ctx, fsys, target, appendOutput); err != nil {
-				return report(call.Stderr, target, err)
+			if err := r.openRedirect(ctx, fsys, target, appendOutput); err != nil {
+				return redirectError(call, target, err)
 			}
 			filePath := fsys.Abs(target)
 			file := files[filePath]
@@ -362,9 +421,6 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 				file = &redirectFile{budget: r.budget, fs: fsys, path: filePath, limit: r.limit}
 				files[filePath] = file
 				redirections = append(redirections, file)
-			}
-			if !appendOutput && inputPath == filePath {
-				call.Stdin = strings.NewReader("")
 			}
 			checked := &checkedWriter{writer: &redirectWriter{file: file, append: appendOutput}}
 			redirectWriters = append(redirectWriters, checked)
@@ -384,13 +440,9 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		return r.compound(ctx, command, call, &expansion, ignoreErrexit)
 	}
 	if len(assignments) > 0 {
-		if fsys.State.Env == nil {
-			fsys.State.Env = make(map[string]string)
-		}
-		// Assignments before a special builtin, or without a command,
-		// persist in the shell. Before any other command they last only
-		// for that command, which may still change other variables.
-		if len(call.Args) > 0 && !specialBuiltins[call.Args[0]] {
+		// Assignments before a special builtin persist in the shell. Before
+		// any other command they last only for the duration of that command.
+		if !specialBuiltins[call.Args[0]] {
 			call.temporaryAssignments = make(map[string]savedVariable, len(assignments))
 			for name := range assignments {
 				value, present := fsys.State.Env[name]
@@ -458,7 +510,11 @@ func (e *Engine) run(ctx context.Context, call *Call) (int, error) {
 	call.Args = call.Args[1:]
 	handler, ok := e.Commands[name]
 	if !ok {
-		_, err := fmt.Fprintf(call.Stderr, "%s: command not found (%s)\n", name, e.commandHint(name))
+		reason := "command not found"
+		if strings.Contains(name, "/") {
+			reason = "No such file or directory"
+		}
+		_, err := fmt.Fprintf(call.Stderr, "bash: line %d: %s: %s\n", max(1, call.line), name, reason)
 		return 127, err
 	}
 	if input, ok := call.Stdin.(*scriptInput); ok {
@@ -663,23 +719,44 @@ func (w *redirectWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput bool) error {
-	create := true
-	if appendOutput {
-		entry, err := fsys.Stat(ctx, target)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if err == nil && entry.Mode.IsDir() {
-			return fmt.Errorf("is a directory")
-		}
-		if err == nil && !entry.Mode.IsRegular() {
-			return fmt.Errorf("not a regular file")
-		}
-		create = err != nil
+func redirectError(call *Call, target string, err error) (int, error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isLimitError(err) {
+		return 1, err
 	}
-	if create {
-		return fsys.WriteFile(ctx, target, nil)
+	reason, _ := linuxError(err)
+	return report(call.Stderr, "", fmt.Errorf("bash: line %d: %s: %s", max(1, call.line), target, reason))
+}
+
+func (r *runner) openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput bool) error {
+	entry, err := fsys.Stat(ctx, target)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		switch {
+		case entry.Mode.IsDir():
+			return syscall.EISDIR
+		case !entry.Mode.IsRegular():
+			return fmt.Errorf("not a regular file")
+		case entry.Mode.Perm()&0200 == 0:
+			return fs.ErrPermission
+		case appendOutput:
+			return nil
+		}
+	}
+	if writeErr := fsys.WriteFile(ctx, target, nil); writeErr != nil {
+		return writeErr
+	}
+	path := fsys.Abs(target)
+	if err == nil {
+		r.refreshInputs(path, nil) // truncation takes effect before the next redirect
+	} else {
+		// A new directory entry cannot refer to an already-open input.
+		for input, name := range r.inputs {
+			if name == path {
+				delete(r.inputs, input)
+			}
+		}
 	}
 	return nil
 }

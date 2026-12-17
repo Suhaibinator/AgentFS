@@ -65,7 +65,7 @@ func TestRipgrepIgnoreFiles(t *testing.T) {
 	if err := workspace.WriteLink(ctx, "/repo/dir/.ignore", []byte("example.txt"), fs.ModeSymlink|0777); err != nil {
 		t.Fatal(err)
 	}
-	run("rg needle /repo/dir", 2, "", "/repo/dir/.ignore")
+	run("rg needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
 	run("rg --no-ignore needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
 
 	run("mkdir -p /priority/.git /priority/sub; echo needle > /priority/sub/keep.log", 0, "", "")

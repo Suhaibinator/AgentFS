@@ -69,7 +69,7 @@ func TestRecursiveSearchPreparesOnlyVisitedRepository(t *testing.T) {
 	run("rg match / /project/dir", 0, "/project/dir/dirty.txt:match dirty\n/project/dir/keep.txt:match base\n/scratch/note:match\n/project/dir/dirty.txt:match dirty\n/project/dir/keep.txt:match base\n")
 	run("grep -r match /project/dir", 0, "/project/dir/dirty.txt:match dirty\n/project/dir/keep.txt:match base\n")
 	denied = true
-	if got := run("grep -r match /project", 2, ""); !strings.Contains(got, fs.ErrPermission.Error()) {
+	if got := run("grep -r match /project", 2, ""); got != "grep: /project: Permission denied\n" {
 		t.Fatalf("expected authorization failure, stderr %q", got)
 	}
 	if want := [][2]string{{"project", pinned}, {"project", pinned}}; !slices.Equal(provider.prepared, want) {
@@ -145,15 +145,19 @@ func TestTextCommands(t *testing.T) {
 		{command: "rg", args: []string{"-Fv", "missing"}, stdin: "keep", want: "keep\n"},
 		{command: "rg", args: []string{"-Fi", "A"}, stdin: "a\n", want: "a\n"},
 		{command: "rg", args: []string{"-F", "-e", "a", "-e", "b"}, stdin: "b\n", want: "b\n"},
-		{command: "rg", args: []string{"-F", "\ufffd"}, stdin: "a\xffb", want: "a\xffb\n"},
+		// Malformed bytes only become U+FFFD when a decoder replaces them.
+		{command: "rg", args: []string{"-F", "\ufffd"}, stdin: "a\xffb", exit: 1},
+		{command: "rg", args: []string{"-F", "\ufffd"}, stdin: "a\xffb\na\ufffdb", want: "a\ufffdb\n"},
+		{command: "rg", args: []string{"-Eutf-8", "-F", "\ufffd"}, stdin: "a\xffb", want: "a\ufffdb\n"},
+		{command: "rg", args: []string{"--no-unicode", "\\xFF"}, stdin: "a\xffb", want: "a\xffb\n"},
 		{command: "rg", args: []string{"-F", ""}, stdin: "\nabc", want: "\nabc\n"},
 		{command: "rg", args: []string{"-Fc", "a"}, stdin: "a\x00a\n", want: "2\n"},
 		{command: "wc", args: []string{"-l"}, stdin: strings.Repeat("text", 10_000) + "\nlast", want: "1\n"},
-		{command: "wc", args: []string{"-l", "missing", "sub/log"}, want: "1 sub/log\n1 total\n", exit: 1},
-		{command: "wc", args: []string{"-lwmc"}, stdin: "tête à\n deux", want: "1 3 12 14\n"},
+		{command: "wc", args: []string{"-l", "missing", "sub/log"}, want: " 1 sub/log\n 1 total\n", exit: 1},
+		{command: "wc", args: []string{"-lwmc"}, stdin: "tête à\n deux", want: "      1       3      12      14\n"},
 		{command: "sort", args: []string{"-nru"}, stdin: "2\n10\n2\n", want: "10\n2\n"},
 		{command: "sort", args: []string{"-nu"}, stdin: "9007199254740993\n1z\n01a\n2e3\n+1\n9007199254740992\n", want: "+1\n1z\n2e3\n9007199254740992\n9007199254740993\n"},
-		{command: "uniq", args: []string{"-c"}, stdin: "a\na\nb\na", want: "   2 a\n   1 b\n   1 a\n"},
+		{command: "uniq", args: []string{"-c"}, stdin: "a\na\nb\na", want: "      2 a\n      1 b\n      1 a\n"},
 		{command: "echo", args: []string{"don't", "expand"}, want: "don't expand\n"},
 		{command: "true"},
 		{command: "false", exit: 1},
@@ -243,7 +247,7 @@ func TestRipgrepPatternLiterals(t *testing.T) {
 			if err := rgCommand(context.Background(), call); err != Exit(test.exit) || stdout.String() != test.want {
 				t.Fatalf("rg %q stdout = %q, stderr = %q, error = %v, want %q and status %d", test.args, stdout.String(), stderr.String(), err, test.want, test.exit)
 			}
-			if test.exit == 2 && !strings.Contains(stderr.String(), "multiple -e PATTERN") {
+			if test.exit == 2 && !strings.Contains(stderr.String(), "--multiline") {
 				t.Fatalf("rg %q has no alternative in its diagnostic: %q", test.args, stderr.String())
 			}
 		})
@@ -265,18 +269,10 @@ func TestRipgrepSearchUsageErrors(t *testing.T) {
 		args []string
 		hint string
 	}{
-		{[]string{"--not-an-option", "a"}, "rg --help"},
-		{[]string{"-U", "a"}, "multiple -e PATTERN"},
-		{[]string{"--multiline", "a"}, "multiple -e PATTERN"},
-		{[]string{"-e", `\141`}, "-F"},
-		{[]string{"-e", `\Qa\E`}, "-F"},
-		{[]string{"-e", `a\b`}, "rg -w PATTERN"},
-		{[]string{"-e", `a\B`}, "rg -w PATTERN"},
-		{[]string{"-e", `[a-z&&b-d]`}, "explicit characters or ranges"},
-		{[]string{"-e", `[a-z--b-d]`}, "explicit characters or ranges"},
-		{[]string{"-e", `[a-z~~b-d]`}, "explicit characters or ranges"},
-		{[]string{"-e", `[[a]b]`}, "explicit characters or ranges"},
-		{[]string{"-e", "["}, "-F"},
+		{[]string{"--not-an-option", "a"}, "unrecognized flag"},
+		{[]string{"-e", `\141`}, "backreferences are not supported"},
+		{[]string{"-e", `\Qa\E`}, "unrecognized escape sequence"},
+		{[]string{"-e", "["}, "unclosed character class"},
 	} {
 		var stdout, stderr bytes.Buffer
 		call := &Call{Args: test.args, Stdin: strings.NewReader("a\n"), HasStdin: true, Stdout: &stdout, Stderr: &stderr}
@@ -287,10 +283,10 @@ func TestRipgrepSearchUsageErrors(t *testing.T) {
 }
 
 func TestRipgrepBoundsPatternTranslation(t *testing.T) {
-	if _, err := ripgrepPattern([]string{strings.Repeat(`[\W]`, 10_000)}, false); err != ripgrepPatternTooLarge {
+	if _, err := (&textSearch{}).ripgrepPattern([]string{strings.Repeat(`[\W]`, 10_000)}); err != ripgrepPatternTooLarge {
 		t.Fatalf("expanding many Unicode complements returns %v, want the pattern limit error", err)
 	}
-	if _, err := ripgrepPattern([]string{strings.Repeat("[", 100_000)}, false); err == nil || !strings.Contains(err.Error(), "explicit characters or ranges") {
+	if _, err := (&textSearch{}).ripgrepPattern([]string{strings.Repeat("[", 100_000)}); err != ripgrepPatternTooLarge {
 		t.Fatalf("repeated opening brackets return %v, want a nested class diagnostic", err)
 	}
 }
@@ -300,9 +296,8 @@ func TestGrepSearchUsageErrors(t *testing.T) {
 		args []string
 		hint string
 	}{
-		{[]string{"-R", "a"}, "grep -r PATTERN PATH"},
-		{[]string{"-e", `\141`}, "grep -F"},
-		{[]string{"-Ee", `a\1`}, "grep -F"},
+		{[]string{"-e", `\141`}, "Invalid back reference"},
+		{[]string{"-Ee", `a\1`}, "Invalid back reference"},
 	} {
 		var stdout, stderr bytes.Buffer
 		call := &Call{Args: test.args, Stdin: strings.NewReader("a\n"), HasStdin: true, Stdout: &stdout, Stderr: &stderr}
@@ -315,3 +310,64 @@ func TestGrepSearchUsageErrors(t *testing.T) {
 type failingTextWriter struct{}
 
 func (failingTextWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+type failedRead struct {
+	scm.Provider
+	err error
+}
+
+func (p failedRead) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	if name == "broken" {
+		return nil, p.err
+	}
+	return p.Provider.ReadFile(ctx, repo, commit, name)
+}
+
+func TestReadFailuresRemainVisibleOnlyToHost(t *testing.T) {
+	memory := scm.NewMemory()
+	pin, err := memory.Seed("repo", "main", map[string][]byte{"broken": []byte("private"), "valid": []byte("match\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := vfs.NewState()
+	state.Mounts["/work"] = vfs.Mount{Provider: "test", Repository: "repo", Commit: pin}
+	state.Cwd = "/work"
+	cause := errors.New("github: failed /var/cache/agentfs/secret")
+	ws, err := vfs.Open(state, map[string]scm.Provider{"test": failedRead{memory, cause}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reported error
+	ctx := vfs.WithReadErrorHandler(t.Context(), func(err error) { reported = err })
+	for _, c := range []struct {
+		script    string
+		status    int
+		out, diag string
+	}{
+		{"rg match .", 2, "./valid:match\n", "rg: ./broken: Input/output error (os error 5)\n"},
+		{"grep -r absent .", 2, "", "grep: ./broken: Input/output error\n"},
+		{"rg --no-messages absent .", 2, "", ""},
+		{"grep -rs absent .", 2, "", ""},
+		{"cat broken", 1, "", "cat: broken: Input/output error\n"},
+		{"cat <broken", 1, "", "bash: line 1: broken: Input/output error\n"},
+	} {
+		reported = nil
+		var out, diag bytes.Buffer
+		status, err := New().Run(ctx, ws, c.script, &out, &diag)
+		if err != nil || status != c.status || out.String() != c.out || diag.String() != c.diag || reported != cause {
+			t.Errorf("%s: status %d, err %v, stdout %q, stderr %q, host %v", c.script, status, err, out.String(), diag.String(), reported)
+		}
+	}
+}
+
+func TestRipgrepBoundsReplacement(t *testing.T) {
+	m, err := compileLineRegexpMode("(.+)", unicodeWordRune, false, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := textSearch{replacement: m.replacement(strings.Repeat("$1", 1025))}
+	got, _, err := o.replaceMatches(t.Context(), m, strings.Repeat("a", defaultIntermediateBytes/1024), false, true)
+	if !errors.Is(err, errReplacementLimit) || len(got) != 0 {
+		t.Fatalf("oversized replacement: %d bytes, %v", len(got), err)
+	}
+}

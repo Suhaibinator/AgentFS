@@ -51,7 +51,11 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 		if !set && e.nounset {
 			return unsetError{p.name}
 		}
-		return emitValue(strconv.Itoa(utf8.RuneCountInString(value)))
+		size := len(value)
+		if e.utf8Locale() {
+			size = utf8.RuneCountInString(value)
+		}
+		return emitValue(strconv.Itoa(size))
 	}
 	if p.slice != nil || p.replace != nil || scalarPatternOperator(p.op) {
 		if !set {
@@ -121,7 +125,11 @@ func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, 
 	var value strings.Builder
 	if err := e.expandParts(ctx, p.operand, split, quoted, true, func(part expandedPart) error {
 		if part.startsArgument {
-			value.WriteString(e.ifsSeparator())
+			if part.quoted {
+				value.WriteByte(' ')
+			} else {
+				value.WriteString(e.ifsSeparator())
+			}
 		}
 		if len(part.text) > maxExpansionBytes-value.Len() {
 			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
@@ -163,7 +171,20 @@ func scalarTrimOperator(op syntax.ParExpOperator) bool {
 	}
 }
 
-// transformParameter delegates scalar string operations to mvdan/sh. The
+// A preceding assignment in the same prefix may temporarily change the
+// locale observed by a later parameter expansion.
+func (e *expansion) utf8Locale() bool {
+	if len(e.assigned) == 0 {
+		return usesUTF8Locale(e.fs.State.Env)
+	}
+	env := make(map[string]string, 3)
+	for _, key := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		env[key], _ = e.lookupParameter(key)
+	}
+	return usesUTF8Locale(env)
+}
+
+// transformParameter delegates scalar pattern operations to mvdan/sh. The
 // existing expander evaluates all operands first, so the upstream expansion
 // only sees scalar values and evaluated arithmetic. It has no callbacks for
 // running commands, accessing files, or expanding user home directories.
@@ -176,11 +197,7 @@ func (e *expansion) transformParameter(ctx context.Context, p *parameterExpansio
 	param := &syntax.ParamExp{Param: &syntax.Lit{Value: input}}
 	switch {
 	case p.slice != nil:
-		slice, err := e.parameterSlice(ctx, p.slice, value)
-		if err != nil {
-			return "", err
-		}
-		param.Slice = slice
+		return e.parameterSlice(ctx, p.slice, value)
 	case p.replace != nil:
 		pattern, err := e.expandFields(ctx, p.replace.pattern, false, true)
 		if err != nil {
@@ -205,45 +222,90 @@ func (e *expansion) transformParameter(ctx context.Context, p *parameterExpansio
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	// The pattern engine counts runes even in the C locale. Encode
+	// every operand consistently so literals and replacement text
+	// survive a byte-oriented trim, substitution or case conversion.
+	encoded := false
+	if !e.utf8Locale() {
+		for name, operand := range env {
+			env[name] = patternBytes(operand)
+			encoded = encoded || len(env[name]) != len(operand)
+		}
+	}
 	result, err := shexpand.Literal(&shexpand.Config{Env: env}, &syntax.Word{Parts: []syntax.WordPart{param}})
 	if err != nil {
 		return "", err
 	}
+	if encoded {
+		// ASCII and the private-use runes from patternBytes both
+		// carry their original byte in the low eight bits.
+		var raw strings.Builder
+		raw.Grow(min(len(result), maxExpansionBytes))
+		for _, r := range result {
+			if raw.Len() == maxExpansionBytes {
+				return "", fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
+			}
+			raw.WriteByte(byte(r))
+		}
+		result = raw.String()
+	}
 	return result, ctx.Err()
 }
 
-func (e *expansion) parameterSlice(ctx context.Context, slice *syntax.Slice, value string) (*syntax.Slice, error) {
-	result := &syntax.Slice{}
-	offset := 0
+// Bash indexes bytes in the C locale and characters in a UTF-8 locale.
+// Negative offsets and negative end positions are relative to the end.
+func (e *expansion) parameterSlice(ctx context.Context, slice *syntax.Slice, value string) (string, error) {
+	multibyte := e.utf8Locale()
+	size := len(value)
+	if multibyte {
+		size = utf8.RuneCountInString(value)
+	}
+	start, end := 0, size
 	if slice.Offset != nil {
-		value, err := e.expandArithmetic(ctx, slice.Offset)
+		expr, err := e.expandArithmetic(ctx, slice.Offset)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		offset, _ = strconv.Atoi(value) // expandArithmetic formats an int
-		result.Offset = &syntax.Word{Parts: []syntax.WordPart{&syntax.Lit{Value: value}}}
+		start, _ = strconv.Atoi(expr) // expandArithmetic formats an int
+		if start < 0 {
+			start += size
+		}
+		if start < 0 || start > size {
+			return "", nil
+		}
 	}
 	if slice.Length != nil {
 		expr, err := e.expandArithmetic(ctx, slice.Length)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		length, _ := strconv.Atoi(expr)
 		if length < 0 {
-			size := utf8.RuneCountInString(value)
-			if offset >= -size && offset <= size {
-				start := offset
-				if start < 0 {
-					start += size
-				}
-				if size+length < start {
-					return nil, parameterFailure(expr + ": substring expression < 0")
-				}
+			end = size + length
+			if end < start {
+				return "", parameterFailure(expr + ": substring expression < 0")
 			}
+		} else {
+			end = start + min(length, size-start)
 		}
-		result.Length = &syntax.Word{Parts: []syntax.WordPart{&syntax.Lit{Value: expr}}}
 	}
-	return result, nil
+	if multibyte {
+		// Convert indices back to byte offsets to preserve invalid bytes.
+		left, right := len(value), len(value)
+		index := 0
+		for i := range value {
+			if index == start {
+				left = i
+			}
+			if index == end {
+				right = i
+				break
+			}
+			index++
+		}
+		return value[left:right], ctx.Err()
+	}
+	return value[start:end], ctx.Err()
 }
 
 // parameterOperands binds expanded bytes as values instead of syntax literals;

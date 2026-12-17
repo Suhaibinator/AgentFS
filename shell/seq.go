@@ -29,6 +29,12 @@ func seqCommand(ctx context.Context, c *Call) error {
 		return usageErrorf("expected LAST, FIRST LAST, or FIRST INCREMENT LAST")
 	}
 
+	// GNU seq skips leading ASCII whitespace before interpreting the
+	// number, including its sign and the width used for zero padding.
+	const spaces = " \t\n\v\f\r"
+	firstText = strings.TrimLeft(firstText, spaces)
+	stepText = strings.TrimLeft(stepText, spaces)
+	lastText = strings.TrimLeft(lastText, spaces)
 	var current, increment, last big.Int
 	for _, operand := range []struct {
 		text string

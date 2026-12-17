@@ -159,6 +159,9 @@ func (r *runner) expansion(call *Call) expansion {
 			if err := child.enter(); err != nil {
 				return "", 1, err
 			}
+			// Default Bash clears errexit for command substitutions. A
+			// failed substitution still sets the enclosing assignment's status.
+			child.errexit = false
 			maps.Copy(child.fsys.State.Env, assigned)
 			buffer := &limitedBuffer{limit: r.limit}
 			io := call.streams()
@@ -345,11 +348,20 @@ func (r *runner) invoke(ctx context.Context, call *Call, ignoreErrexit bool) (in
 	positionals, loopDepth, inFunction := r.positionals, r.loopDepth, r.inFunction
 	defer func() { r.positionals, r.loopDepth, r.inFunction = positionals, loopDepth, inFunction }()
 	r.positionals, r.loopDepth, r.inFunction = call.Args[1:], 0, true
-	outerLocals := r.locals
+	outerLocals, outerAssignments := r.locals, r.functionAssignments
 	r.locals = make(map[string]savedVariable)
+	// An uninitialized local can inherit a temporary assignment from
+	// any active caller. Keep each function frame's set independent.
+	if len(call.temporaryAssignments) > 0 {
+		r.functionAssignments = call.temporaryAssignments
+		if len(outerAssignments) > 0 {
+			r.functionAssignments = maps.Clone(outerAssignments)
+			maps.Copy(r.functionAssignments, call.temporaryAssignments)
+		}
+	}
 	defer func() {
 		restoreVariables(r.fsys.State.Env, r.locals)
-		r.locals = outerLocals
+		r.locals, r.functionAssignments = outerLocals, outerAssignments
 	}()
 	frame := *call
 	frame.Args = nil

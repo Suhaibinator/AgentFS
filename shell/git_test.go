@@ -243,9 +243,9 @@ func TestGitDiffSeparatesDistantEdits(t *testing.T) {
 	if err := filesystem.WriteFile(ctx, "file.txt", []byte(changed)); err != nil {
 		t.Fatal(err)
 	}
-	want := "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n" +
+	want := "diff --git a/file.txt b/file.txt\nindex 7650e76..189abd1 100644\n--- a/file.txt\n+++ b/file.txt\n" +
 		"@@ -1,5 +1,5 @@\n line 1\n-line 2\n+second\n line 3\n line 4\n line 5\n" +
-		"@@ -20,5 +20,5 @@\n line 20\n line 21\n line 22\n-line 23\n+second to last\n line 24\n"
+		"@@ -20,5 +20,5 @@ line 19\n line 20\n line 21\n line 22\n-line 23\n+second to last\n line 24\n"
 	if got := gitRun(t, ctx, filesystem, "diff"); got != want {
 		t.Errorf("diff = %q, want %q", got, want)
 	}
@@ -400,5 +400,72 @@ func TestGitAddingMissingChildDoesNotStageReplacingParent(t *testing.T) {
 	}
 	if got, err := provider.ReadFile(ctx, "project", tip, "new/b"); err != nil || string(got) != "new/b" {
 		t.Fatalf("pushed sibling = %q, %v", got, err)
+	}
+}
+
+type branchOnlyProvider struct{ scm.Provider }
+
+func (p branchOnlyProvider) Resolve(ctx context.Context, repo, ref string) (string, error) {
+	if strings.HasPrefix(ref, "refs/tags/") {
+		return "", fmt.Errorf("no tags: %w", scm.ErrUnsupported)
+	}
+	return p.Provider.Resolve(ctx, repo, ref)
+}
+
+func TestGitShowBranchWithoutTags(t *testing.T) {
+	ctx := t.Context()
+	ws, provider, _ := gitFixture(t)
+	ws, err := vfs.Open(ws.State, map[string]scm.Provider{"memory": branchOnlyProvider{provider}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.WriteFile(ctx, "file.txt", []byte("local\n")); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ctx, ws, "add", "file.txt")
+	gitRun(t, ctx, ws, "commit", "-m", "local")
+	for ref, want := range map[string]string{"HEAD": "local\n", "main": "local\n", "other": "base\n"} {
+		if got := gitRun(t, ctx, ws, "show", ref+":file.txt"); got != want {
+			t.Errorf("show %s: got %q, want %q", ref, got, want)
+		}
+	}
+}
+
+type gitUnreadableAttributes struct{ scm.Provider }
+
+func (p gitUnreadableAttributes) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	if name == ".gitattributes" {
+		return nil, fs.ErrPermission
+	}
+	return p.Provider.ReadFile(ctx, repo, commit, name)
+}
+
+func TestGitAttributeReadErrors(t *testing.T) {
+	ctx := t.Context()
+	ws, provider, first := gitFixture(t)
+	mount := ws.State.Mounts["/project"]
+	changes := []scm.Change{{Path: ".gitattributes", Data: []byte("file.txt -diff\n")}}
+	id, err := provider.Publish(ctx, "project", "main", first, changes, "add attributes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount.Commit = id
+	ws.State.Mounts["/project"] = mount
+	ws, err = vfs.Open(ws.State, map[string]scm.Provider{"memory": gitUnreadableAttributes{provider}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attrs := gitRepo{call: &Call{FS: ws}, root: "/project"}.diffAttributes()
+	const path = "/project/.gitattributes"
+	if _, err := attrs.mode(ctx, "file.txt"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("working attributes error = %v", err)
+	}
+	ws.State.Overlay[path] = vfs.Node{Kind: vfs.Delete}
+	if _, err := attrs.mode(ctx, "file.txt"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("base attributes error = %v", err)
+	}
+	ws.State.Index[path] = vfs.Node{Kind: vfs.File, Ref: "missing"}
+	if _, err := attrs.mode(ctx, "file.txt"); err == nil || !strings.Contains(err.Error(), "missing Git blob") {
+		t.Errorf("index attributes error = %v", err)
 	}
 }

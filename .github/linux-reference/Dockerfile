@@ -7,7 +7,7 @@
 FROM mirror.gcr.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28
 
 RUN apt-get update \
-	&& apt-get install --yes --no-install-recommends ripgrep tree \
+	&& apt-get install --yes --no-install-recommends ripgrep=14.1.1-1+b4 tree=2.2.1-1 \
 	&& rm -rf /var/lib/apt/lists/*
 
 # Fetch the checked-in Go modules during the image build so the test run can

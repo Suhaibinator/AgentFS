@@ -225,3 +225,32 @@ func TestRemoveSkipsDotOperands(t *testing.T) {
 		t.Fatalf("status %d, stdout %q, stderr %q", status, stdout, stderr)
 	}
 }
+
+func TestCopyForceRollbackAndEmptyOperands(t *testing.T) {
+	ctx := t.Context()
+	ws := syntaxWorkspace(t)
+	if err := ws.Mkdir(ctx, "dest", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.WriteFileMode(ctx, "dest/a.txt", []byte("original"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{
+		"cp -f a.txt missing dest",
+		"cp a.txt ''", "cp '' a.txt", "cp -f '' dest", "cp -r dir ''",
+		"mv '' a.txt", "mv a.txt ''", "mv -f '' dest",
+	} {
+		stamp := ws.State.ModificationClock
+		status, out, diag := runScript(t, ws, script)
+		if status == 0 || out != "" || diag == "" || ws.State.ModificationClock != stamp {
+			t.Fatalf("%q status=%d stdout=%q stderr=%q modification clock=%d, want %d", script, status, out, diag, ws.State.ModificationClock, stamp)
+		}
+		entry, err := ws.Stat(ctx, "dest/a.txt")
+		if err != nil || entry.Mode != 0444 {
+			t.Fatalf("%q destination mode %v, err=%v", script, entry.Mode, err)
+		}
+		if data, err := ws.ReadFile(ctx, "dest/a.txt"); err != nil || string(data) != "original" {
+			t.Fatalf("%q destination data %q, err=%v", script, data, err)
+		}
+	}
+}

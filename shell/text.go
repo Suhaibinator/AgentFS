@@ -15,6 +15,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
 func textCommands() map[string]Command {
@@ -57,7 +59,7 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 			}
 			continue
 		}
-		data, err := c.FS.ReadFile(ctx, name)
+		data, err := readTextFile(ctx, c.FS, name)
 		if err != nil {
 			if command == "" || ctx.Err() != nil {
 				return err
@@ -66,7 +68,7 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 				if err := unreadable(name, err); err != nil {
 					return err
 				}
-			} else if err := reportTextOperand(c, command, err); err != nil {
+			} else if err := reportTextOperand(c, command, fileDiagnostic(command, name, err)); err != nil {
 				return err
 			}
 			status = Exit(1)
@@ -322,9 +324,6 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, he
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
-	if c.Stdin != nil {
-		c.Stdin = bufio.NewReader(c.Stdin)
-	}
 	var status error
 	for _, name := range paths {
 		if name != "-" {
@@ -362,7 +361,6 @@ func headCommand(ctx context.Context, c *Call) error {
 		return err
 	}
 	done := errors.New("line limit reached")
-	settle := inputPosition(c.Stdin)
 	index := 0
 	header := func(name string) error {
 		err := lineFileHeader(c, name, paths, index)
@@ -373,6 +371,9 @@ func headCommand(ctx context.Context, c *Call) error {
 		if count == 0 {
 			return nil
 		}
+		// A repeated "-" starts at the position left by the preceding
+		// operand. Discard its read-ahead buffer before seeking again.
+		settle := inputPosition(c.Stdin)
 		remaining, processed := count, int64(0)
 		err := textLines(ctx, r, func(line string) error {
 			if err := writeText(c.Stdout, line); err != nil {
@@ -477,71 +478,126 @@ func wcCommand(ctx context.Context, c *Call) error {
 	if len(flags) == 0 {
 		flags = "lwc"
 	}
-	printCounts := func(name string, counts wordCounts) error {
-		var fields []string
-		for _, column := range []struct {
-			flag rune
-			n    int
-		}{{'l', counts.lines}, {'w', counts.words}, {'m', counts.chars}, {'c', counts.bytes}} {
-			if strings.ContainsRune(flags, column.flag) {
-				fields = append(fields, strconv.Itoa(column.n))
-			}
-		}
-		if name != "" {
-			fields = append(fields, name)
-		}
-		return writeText(c.Stdout, strings.Join(fields, " ")+"\n")
+	// GNU wc chooses one column width from the aggregate regular file
+	// sizes. The VFS can supply entries without a size, so retain counts
+	// and diagnostics in operand order to avoid reading any input twice.
+	type row struct {
+		name       string
+		counts     wordCounts
+		diagnostic error
 	}
+	var rows []row
 	var total wordCounts
+	var regularSize int64
+	const streamWidth = 7 // Minimum width when an operand lacks a regular size.
+	width := 1
+	var env map[string]string
+	if c.FS != nil {
+		env = c.FS.State.Env
+	}
 	countWords := strings.ContainsRune(flags, 'w')
 	countChars := strings.ContainsRune(flags, 'm')
-	multibyte := countChars && usesUTF8Locale(c.FS.State.Env)
 	err = readTextOperands(ctx, c, paths, "wc", func(name string, r io.Reader) error {
-		counts, err := countText(ctx, r, countWords, multibyte)
+		counts, err := countText(ctx, r, countWords, countChars, env)
 		if err != nil {
 			return err
 		}
-		if countChars && !multibyte {
-			counts.chars = counts.bytes
+		switch {
+		case name == "-":
+			if f, ok := c.Stdin.(*fileInput); ok {
+				regularSize += f.Size()
+			} else {
+				width = streamWidth
+			}
+		case c.FS.Abs(name) == vfs.NullDevice:
+			width = streamWidth
+		default:
+			regularSize += int64(counts.bytes)
 		}
 		total.add(counts)
 		if len(paths) == 0 {
 			name = ""
 		}
-		return printCounts(name, counts)
+		rows = append(rows, row{name: name, counts: counts})
+		return nil
 	}, func(name string, readErr error) error {
 		entry, err := c.FS.Stat(ctx, name)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err == nil && entry.Mode.IsDir() {
-			if err := printCounts(name, wordCounts{}); err != nil {
-				return err
-			}
-			readErr = fmt.Errorf("%s: Is a directory", name)
+			width = streamWidth
+			rows = append(rows, row{name: name})
 		}
-		return reportTextOperand(c, "wc", readErr)
+		rows = append(rows, row{diagnostic: fileDiagnostic("wc", name, readErr)})
+		return nil
 	})
 	if err != nil && err != Exit(1) {
 		return err
 	}
 	if len(paths) > 1 {
-		if writeErr := printCounts("total", total); writeErr != nil {
-			return writeErr
+		rows = append(rows, row{name: "total", counts: total})
+	}
+	width = max(width, len(strconv.FormatInt(regularSize, 10)))
+	// One count from one input is never padded, even with duplicate flags.
+	if len(paths) <= 1 && strings.Trim(flags, flags[:1]) == "" {
+		width = 1
+	}
+	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if row.diagnostic != nil {
+			if e := reportTextOperand(c, "wc", row.diagnostic); e != nil {
+				return e
+			}
+			continue
+		}
+		var fields []string
+		for _, column := range []struct {
+			flag rune
+			n    int
+		}{{'l', row.counts.lines}, {'w', row.counts.words}, {'m', row.counts.chars}, {'c', row.counts.bytes}} {
+			if strings.ContainsRune(flags, column.flag) {
+				fields = append(fields, fmt.Sprintf("%*d", width, column.n))
+			}
+		}
+		if row.name != "" {
+			fields = append(fields, row.name)
+		}
+		if e := writeText(c.Stdout, strings.Join(fields, " ")+"\n"); e != nil {
+			return e
 		}
 	}
 	return err
 }
 
-func countText(ctx context.Context, r io.Reader, countWords, countChars bool) (wordCounts, error) {
+// GNU wc treats four additional characters as whitespace unless the
+// virtual environment requests POSIX behavior. U+0085 is never whitespace
+// in the reference locale. In the C locale these tests apply to bytes.
+func wcSpace(r rune, posix bool) bool {
+	switch r {
+	case '\u0085':
+		return false
+	case '\u00a0', '\u2007', '\u202f', '\u2060':
+		return !posix
+	default:
+		return unicode.IsSpace(r)
+	}
+}
+
+func countText(ctx context.Context, r io.Reader, countWords, countChars bool, env map[string]string) (wordCounts, error) {
 	var counts wordCounts
-	if !countWords && !countChars {
+	multibyte := usesUTF8Locale(env)
+	_, posix := env["POSIXLY_CORRECT"]
+	if !countWords && !(countChars && multibyte) {
 		var buffer [32 * 1024]byte
 		for {
 			n, err := (textContextReader{ctx, r}).Read(buffer[:])
 			counts.bytes += n
 			counts.lines += bytes.Count(buffer[:n], []byte{'\n'})
 			if err == io.EOF {
+				counts.chars = counts.bytes
 				return counts, nil
 			}
 			if err != nil {
@@ -554,21 +610,17 @@ func countText(ctx context.Context, r io.Reader, countWords, countChars bool) (w
 			counts.lines++
 		}
 		counts.bytes += len(line)
-		if countChars {
-			for rest := line; rest != ""; {
-				r, width := utf8.DecodeRuneInString(rest)
-				// An encoded replacement character has width three.
-				// A width-one error is an invalid byte, not a character.
-				if r != utf8.RuneError || width != 1 {
-					counts.chars++
-				}
-				rest = rest[width:]
+		inWord := false
+		for line != "" {
+			r, width := decodePOSIXRune(line, !multibyte)
+			line = line[width:]
+			// An encoded replacement character has width three.
+			// A width-one error counts towards words but not characters.
+			if countChars && (r != utf8.RuneError || width != 1) {
+				counts.chars++
 			}
-		}
-		if countWords {
-			inWord := false
-			for _, r := range line {
-				if unicode.IsSpace(r) {
+			if countWords {
+				if wcSpace(r, posix) {
 					inWord = false
 				} else if !inWord {
 					counts.words++
@@ -722,7 +774,7 @@ func uniqCommand(ctx context.Context, c *Call) error {
 			return nil
 		}
 		if strings.ContainsRune(flags, 'c') {
-			return writeText(c.Stdout, fmt.Sprintf("%4d %s\n", count, previous))
+			return writeText(c.Stdout, fmt.Sprintf("%7d %s\n", count, previous))
 		}
 		return writeText(c.Stdout, previous+"\n")
 	}

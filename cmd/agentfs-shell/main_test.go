@@ -384,7 +384,7 @@ func TestMountGitWorkflow(t *testing.T) {
 		".\n..\nREADME.md\nlink\nrun.sh\nsrc\nlrwxrwxrwx link -> README.md\n-rwxr-xr-x run.sh\n0\n", 0)
 	got := run("cd /repo && echo world >> README.md && git status --short && git diff\n")
 	want(t, got, " M README.md\n"+
-		"diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n hello\n+world\n", 0)
+		"diff --git a/README.md b/README.md\nindex ce01362..94954ab 100644\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n hello\n+world\n", 0)
 	got = run("cd /repo && git add README.md && git commit -m 'Add world' >/dev/null && git status --short && " + subjects + "\n")
 	want(t, got, "Add world\nInitial commit\n", 0)
 

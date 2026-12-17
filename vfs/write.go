@@ -7,6 +7,7 @@ import (
 	"maps"
 	"path"
 	"strings"
+	"syscall"
 )
 
 func (f *FS) WriteFile(ctx context.Context, p string, data []byte) error {
@@ -50,7 +51,7 @@ func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileM
 	switch {
 	case err == nil:
 		if current.Mode.IsDir() {
-			return pathErr("write", a, errors.New("is a directory"))
+			return pathErr("write", a, syscall.EISDIR)
 		}
 		if !current.Mode.IsRegular() && !(mode.Type() == fs.ModeSymlink && current.Mode.Type() == fs.ModeSymlink) {
 			return pathErr("write", a, errors.New("unsupported destination file type"))
@@ -179,7 +180,7 @@ func (f *FS) Remove(ctx context.Context, p string, recursive bool) error {
 		}
 		if entry.Mode.IsDir() {
 			if !recursive {
-				return pathErr("remove", current, errors.New("is a directory"))
+				return pathErr("remove", current, syscall.EISDIR)
 			}
 			children, err := f.ReadDir(ctx, current)
 			if err != nil {

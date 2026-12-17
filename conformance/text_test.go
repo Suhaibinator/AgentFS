@@ -263,10 +263,10 @@ func TestUnixRipgrepUnicodeShorthand(t *testing.T) {
 			compare(t, input+" | rg -x -e '"+pattern+"'")
 		})
 	}
-	requireUnchangedFailure(t, `rg -e 'a\b' a.txt`)
-	requireUnchangedFailure(t, `rg -e 'a\B' a.txt`)
-	requireUnchangedFailure(t, `rg -e '[a-z&&[^b]]' a.txt`)
-	requireUnchangedFailure(t, `grep -R alpha .`)
+	compareStatus(t, `rg -e 'a\b' a.txt`)
+	compareStatus(t, `rg -e 'a\B' a.txt`)
+	compareStatus(t, `rg -e '[a-z&&[^b]]' a.txt`)
+	compare(t, `grep -R alpha . | sort`)
 	compare(t, `grep -e '\141' a.txt; echo $?`)
 	compare(t, `grep -E -e '\141' a.txt; echo $?`)
 }
@@ -275,7 +275,7 @@ func TestUnixGrepConflictingMatchers(t *testing.T) {
 	for _, options := range []string{"-E -F", "-F -E", "-EF", "-FE"} {
 		t.Run(options, func(t *testing.T) {
 			script := "grep " + options + " 'alpha.' a.txt"
-			requireShellRejection(t, script, 2, "conflicting matcher options", "grep -F for fixed strings or grep -E")
+			requireShellRejection(t, script, 2, "conflicting matchers specified", "")
 			if runtime.GOOS == "linux" {
 				compare(t, script+"; echo $?")
 			}

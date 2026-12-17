@@ -43,10 +43,14 @@ func (g *gitIgnores) load(ctx context.Context, dir string) error {
 	entry, err := g.r.call.FS.Stat(ctx, name)
 	switch {
 	case err == nil && isIgnoreFile(entry):
-		entry.Name = ".gitignore"
-		if own, err = readIgnoreFile(ctx, g.r.call.FS, dir, entry, false); err != nil {
-			return fmt.Errorf("%w. Make it a readable regular file so git can tell which paths are ignored", err)
+		if entry.Mode.Type() == fs.ModeSymlink {
+			return fmt.Errorf("symlinked ignore file %q is unsupported. Make it a readable regular file so git can tell which paths are ignored", name)
 		}
+		data, err := g.r.call.FS.ReadFile(ctx, name)
+		if err != nil {
+			return fmt.Errorf("cannot check ignore file %q: %w. Make it a readable regular file so git can tell which paths are ignored", name, err)
+		}
+		own = parseIgnoreFile(dir, strings.TrimPrefix(string(data), utf8BOM), false, nil)
 	case err != nil && !errors.Is(err, fs.ErrNotExist):
 		return err
 	}

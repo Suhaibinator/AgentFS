@@ -60,9 +60,8 @@ func (e *arithmeticEnvironment) Get(name string) shexpand.Variable {
 	value, err := e.shell.parameter(name)
 	var number string
 	if err == nil {
-		var ok bool
-		number, ok = decimalArithmetic(value)
-		if !ok {
+		number, err = decimalArithmetic(value)
+		if err != nil {
 			err = parameterFailure(fmt.Sprintf("arithmetic: %s requires an integer value", name))
 		}
 	}
@@ -72,36 +71,49 @@ func (e *arithmeticEnvironment) Get(name string) shexpand.Variable {
 
 func (*arithmeticEnvironment) Each(func(string, shexpand.Variable) bool) {}
 
-func decimalArithmetic(text string) (string, bool) {
-	if len(text) > maxExpansionBytes {
-		return "", false
+// Convert a numeric operand to decimal without interpreting its contents
+// as a shell expression. Both arithmetic expansion and [[ ]] accept empty
+// values as zero and wrap integers at the width of Bash's intmax_t.
+func decimalArithmetic(value string) (string, error) {
+	if len(value) > maxExpansionBytes {
+		return "", fmt.Errorf("arithmetic operand exceeds %d bytes", maxExpansionBytes)
 	}
-	text = strings.TrimSpace(text)
+	text := strings.TrimSpace(value)
 	if text == "" {
-		return "0", true
+		return "0", nil
 	}
 	negative := text[0] == '-'
 	if negative || text[0] == '+' {
 		text = text[1:]
 	}
+	token := text
+	invalid := func(reason string) (string, error) {
+		return "", fmt.Errorf("%s: %s (error token is %q)", value, reason, token)
+	}
 	base := 10
 	if baseText, digits, custom := strings.Cut(text, "#"); custom {
+		if strings.HasPrefix(baseText, "0") {
+			return invalid("invalid number")
+		}
 		parsed, err := strconv.ParseUint(baseText, 10, 8)
 		if err != nil || parsed < 2 || parsed > 64 {
-			return "", false
+			return invalid("invalid arithmetic base")
 		}
 		base, text = int(parsed), digits
 	} else if len(text) > 1 && text[0] == '0' {
 		base = 8
 		if text[1] == 'x' || text[1] == 'X' {
 			base, text = 16, text[2:]
+			if text == "" {
+				return "0", nil
+			}
 		}
 	}
 	if text == "" {
-		return "", false
+		return invalid("invalid integer constant")
 	}
 	const digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ@_"
-	var value uint64
+	var number uint64
 	for i := 0; i < len(text); i++ {
 		c := text[i]
 		if base <= 36 && 'A' <= c && c <= 'Z' {
@@ -109,12 +121,12 @@ func decimalArithmetic(text string) (string, bool) {
 		}
 		digit := strings.IndexByte(digits, c)
 		if digit < 0 || digit >= base {
-			return "", false
+			return invalid("value too great for base")
 		}
-		value = value*uint64(base) + uint64(digit)
+		number = number*uint64(base) + uint64(digit)
 	}
 	if negative {
-		value = -value
+		number = -number
 	}
-	return strconv.FormatInt(int64(value), 10), true
+	return strconv.FormatInt(int64(number), 10), nil
 }

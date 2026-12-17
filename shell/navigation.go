@@ -54,12 +54,21 @@ func cd(ctx context.Context, call *Call) error {
 		return usageErrorf("expected at most one path")
 	}
 	env := call.FS.State.Env
+	fail := func(message string) error {
+		if call.Stderr == nil {
+			return errors.New(message)
+		}
+		if err := writeText(call.Stderr, fmt.Sprintf("bash: line %d: cd: %s\n", max(1, call.line), message)); err != nil {
+			return err
+		}
+		return Exit(1)
+	}
 	var target string
 	switch {
 	case previous:
 		oldpwd, ok := env["OLDPWD"]
 		if !ok {
-			return fmt.Errorf("OLDPWD not set")
+			return fail("OLDPWD not set")
 		}
 		target = oldpwd
 	case len(args) == 1:
@@ -67,25 +76,72 @@ func cd(ctx context.Context, call *Call) error {
 	default:
 		home, ok := env["HOME"]
 		if !ok {
-			return fmt.Errorf("HOME not set")
+			return fail("HOME not set")
 		}
 		target = home
 	}
 	if target == "" {
-		return nil
+		target = "."
 	}
-	from := call.FS.State.Cwd
-	if err := call.FS.Chdir(ctx, target); err != nil {
-		return err
+	from, ok := env["PWD"]
+	if !ok {
+		from = call.FS.State.Cwd
 	}
-	if call.FS.State.Env == nil {
-		call.FS.State.Env = make(map[string]string)
+	search := ""
+	first, _, _ := strings.Cut(target, "/")
+	if !previous && len(args) == 1 && first != "" && first != "." && first != ".." {
+		search = env["CDPATH"]
 	}
-	call.FS.State.Env["OLDPWD"] = from
+	found, err := cdSearch(ctx, call, search, target)
+	if err != nil {
+		if ctx.Err() != nil || isLimitError(err) {
+			return err
+		}
+		reason, _ := linuxError(err)
+		return fail(target + ": " + reason)
+	}
+	if env == nil {
+		env = make(map[string]string)
+		call.FS.State.Env = env
+	}
+	env["OLDPWD"] = from
+	// Clear any explicit PWD assignment to expose the new working
+	// directory. Also retain both changes after a prefixed cd.
+	delete(env, "PWD")
+	delete(call.temporaryAssignments, "PWD")
+	delete(call.temporaryAssignments, "OLDPWD")
 	if previous {
+		return writeText(call.Stdout, target+"\n")
+	}
+	if found {
 		return writeText(call.Stdout, call.FS.State.Cwd+"\n")
 	}
 	return nil
+}
+
+// Bash tries CDPATH entries in order, then the original path. Only
+// successful lookups through a nonempty entry print the new directory.
+func cdSearch(ctx context.Context, call *Call, search, target string) (bool, error) {
+	if search != "" {
+		for base := range strings.SplitSeq(search, ":") {
+			if call.shell != nil {
+				if err := call.shell.budget.take(ctx); err != nil {
+					return false, err
+				}
+			}
+			name := target
+			if base != "" {
+				// Keep parent components for the VFS to check.
+				name = base + "/" + target
+			}
+			if err := call.FS.Chdir(ctx, name); err == nil {
+				return base != "", nil
+			} else if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+		}
+	}
+	return false, call.FS.Chdir(ctx, target)
 }
 
 func ls(ctx context.Context, call *Call) error {
@@ -96,37 +152,37 @@ func ls(ctx context.Context, call *Call) error {
 	long := options.flags['l']
 	slices.Sort(targets)
 	type operand struct {
-		name  string
-		entry scm.Entry
+		name, resolved string
+		entry          scm.Entry
 	}
 	var dirs []operand
 	var operandErrors []error
 	printed := false
 	for _, target := range targets {
-		entry, err := call.FS.Stat(ctx, target)
+		resolved, entry, err := listingPath(ctx, call.FS, target, !long && !options.flags['d'])
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			operandErrors = append(operandErrors, err)
+			operandErrors = append(operandErrors, fileDiagnostic("ls", target, err))
 			continue
 		}
 		if entry.Mode.IsDir() && !options.flags['d'] {
-			dirs = append(dirs, operand{name: target, entry: entry})
+			dirs = append(dirs, operand{name: target, resolved: resolved, entry: entry})
 			continue
 		}
-		if err := printListEntry(ctx, call, target, target, entry, long); err != nil {
+		if err := printListEntry(ctx, call, resolved, target, entry, long); err != nil {
 			return err
 		}
 		printed = true
 	}
 	for _, dir := range dirs {
-		entries, err := visibleEntries(ctx, call.FS, dir.name, options.flags['a'] || options.flags['A'])
+		entries, err := visibleEntries(ctx, call.FS, dir.resolved, options.flags['a'] || options.flags['A'])
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			operandErrors = append(operandErrors, err)
+			operandErrors = append(operandErrors, fileDiagnostic("ls", dir.name, err))
 			continue
 		}
 		if len(targets) > 1 {
@@ -143,7 +199,7 @@ func ls(ctx context.Context, call *Call) error {
 		if options.flags['a'] {
 			// The C locale sorts . and .. bytewise with the other names, so
 			// names such as +page.svelte precede them.
-			parent, err := call.FS.Stat(ctx, path.Join(dir.name, ".."))
+			parent, err := call.FS.Stat(ctx, path.Join(dir.resolved, ".."))
 			if err != nil {
 				return err
 			}
@@ -158,7 +214,7 @@ func ls(ctx context.Context, call *Call) error {
 			}
 		}
 		for _, child := range entries {
-			if err := printListEntry(ctx, call, path.Join(dir.name, child.Name), child.Name, child, long); err != nil {
+			if err := printListEntry(ctx, call, path.Join(dir.resolved, child.Name), child.Name, child, long); err != nil {
 				return err
 			}
 		}
@@ -246,72 +302,144 @@ func unixMode(mode fs.FileMode) string {
 }
 
 func tree(ctx context.Context, call *Call) error {
-	options, targets, err := parseListingArgs(call.Args, "ad", true)
+	options, targets, err := parseListingArgs(call.Args, "adnN", true)
 	if err != nil {
 		return err
 	}
+	var counts treeCounts
+	options.byteNames = !usesUTF8Locale(call.FS.State.Env)
+	options.ascii = options.byteNames
+	if options.charset != "" {
+		options.ascii = !strings.EqualFold(options.charset, "UTF-8") && !strings.EqualFold(options.charset, "UTF8")
+	}
 	var status error
 	for _, target := range targets {
-		entry, err := call.FS.Stat(ctx, target)
+		resolved, entry, err := listingPath(ctx, call.FS, target, true)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
 			status = Exit(2)
+		} else if !entry.Mode.IsDir() {
+			counts.files++
 		}
 		if err != nil || !entry.Mode.IsDir() {
-			if _, err := fmt.Fprintf(call.Stdout, "%s  [error opening dir]\n", target); err != nil {
+			if _, err := fmt.Fprintf(call.Stdout, "%s  [error opening dir]\n", options.treeName(target)); err != nil {
 				return err
 			}
 			continue
 		}
-		if _, err := fmt.Fprintln(call.Stdout, target); err != nil {
+		if _, err := fmt.Fprintln(call.Stdout, options.treeName(target)); err != nil {
 			return err
 		}
-		if err := printTree(ctx, call, target, "", options, 1); err != nil {
+		if err := counts.printTree(ctx, call, resolved, "", options, 1); err != nil {
+			return err
+		}
+	}
+	if !options.noReport {
+		dirs, files := "directories", "files"
+		if counts.dirs == 1 {
+			dirs = "directory"
+		}
+		if counts.files == 1 {
+			files = "file"
+		}
+		report := fmt.Sprintf("\n%d %s", counts.dirs, dirs)
+		if !options.flags['d'] {
+			report += fmt.Sprintf(", %d %s", counts.files, files)
+		}
+		if err := writeText(call.Stdout, report+"\n"); err != nil {
 			return err
 		}
 	}
 	return status
 }
 
-func printTree(ctx context.Context, call *Call, target, prefix string, options listingOptions, depth int) error {
+func (o listingOptions) treeName(name string) string {
+	if o.flags['N'] {
+		return name
+	}
+	var out strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if o.byteNames {
+			switch c {
+			case ' ', '\\':
+				out.WriteByte('\\')
+				out.WriteByte(c)
+				continue
+			case '\a', '\b', '\f', '\n', '\r', '\t', '\v':
+				out.WriteString(strconv.QuoteRune(rune(c))[1:3])
+				continue
+			}
+		}
+		if c < 32 || c == 127 || o.byteNames && c >= 128 {
+			fmt.Fprintf(&out, "\\%03o", c)
+		} else {
+			out.WriteByte(c)
+		}
+	}
+	return out.String()
+}
+
+type treeCounts struct{ dirs, files int }
+
+func (counts *treeCounts) printTree(ctx context.Context, call *Call, target, prefix string, options listingOptions, depth int) error {
 	entries, err := visibleEntries(ctx, call.FS, target, options.flags['a'])
 	if err != nil {
 		return err
 	}
-	if options.flags['d'] {
-		filtered := entries[:0]
-		for _, entry := range entries {
-			if entry.Mode.IsDir() {
-				filtered = append(filtered, entry)
-			}
+	// tree counts a link to a directory as a directory without following
+	// the link during descent. It also counts nonempty top-level operands.
+	filtered := entries[:0]
+	for _, entry := range entries {
+		dir := entry.Mode.IsDir()
+		if entry.Mode.Type() == fs.ModeSymlink {
+			_, dest, err := resolveTextPath(ctx, call.FS, path.Join(target, entry.Name))
+			dir = err == nil && dest.Mode.IsDir()
 		}
-		entries = filtered
+		if dir {
+			counts.dirs++
+		} else if options.flags['d'] {
+			continue
+		} else {
+			counts.files++
+		}
+		filtered = append(filtered, entry)
+	}
+	entries = filtered
+	if depth == 1 && len(entries) > 0 {
+		counts.dirs++
 	}
 	for i, child := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		branch, indent := "├── ", "│   "
+		if options.ascii {
+			branch, indent = "|-- ", "|   "
+		}
 		if i == len(entries)-1 {
 			branch, indent = "└── ", "    "
+			if options.ascii {
+				branch = "`-- "
+			}
 		}
 		childPath := path.Join(target, child.Name)
-		label := child.Name
+		label := options.treeName(child.Name)
 		if child.Mode.Type() == fs.ModeSymlink {
 			// tree shows a link's stored target and does not follow it.
 			link, err := call.FS.ReadBlob(ctx, childPath)
 			if err != nil {
 				return err
 			}
-			label += " -> " + string(link)
+			label += " -> " + options.treeName(string(link))
 		}
 		if _, err := fmt.Fprintln(call.Stdout, prefix+branch+label); err != nil {
 			return err
 		}
 		if child.Mode.IsDir() && (options.maxDepth < 0 || depth < options.maxDepth) {
-			if err := printTree(ctx, call, childPath, prefix+indent, options, depth+1); err != nil {
+			if err := counts.printTree(ctx, call, childPath, prefix+indent, options, depth+1); err != nil {
 				return err
 			}
 		}
@@ -320,8 +448,10 @@ func printTree(ctx context.Context, call *Call, target, prefix string, options l
 }
 
 type listingOptions struct {
-	flags    map[rune]bool
-	maxDepth int
+	flags                      map[rune]bool
+	maxDepth                   int
+	noReport, ascii, byteNames bool
+	charset                    string
 }
 
 func parseListingArgs(args []string, allowed string, allowDepth bool) (listingOptions, []string, error) {
@@ -333,6 +463,14 @@ func parseListingArgs(args []string, allowed string, allowDepth bool) (listingOp
 		case arg == "--":
 			targets = append(targets, args[i+1:]...)
 			i = len(args)
+		case allowDepth && arg == "--noreport":
+			options.noReport = true
+		case allowDepth && arg == "--charset":
+			i++
+			if i == len(args) {
+				return options, nil, usageErrorf("--charset requires a charset")
+			}
+			options.charset = args[i]
 		case allowDepth && arg == "-L":
 			i++
 			if i == len(args) {
@@ -393,10 +531,6 @@ func visibleEntries(ctx context.Context, filesystem *vfs.FS, target string, incl
 // Returning fs.SkipDir prunes the current subtree. Descendant names extend the
 // root as spelled, so "dir//" yields "dir//a", as find and ripgrep print.
 func walkPath(ctx context.Context, filesystem *vfs.FS, root string, visit func(string, scm.Entry, int) error) error {
-	return walkPathWithReadDir(ctx, filesystem, root, visit, filesystem.ReadDir)
-}
-
-func walkPathWithReadDir(ctx context.Context, filesystem *vfs.FS, root string, visit func(string, scm.Entry, int) error, readDir func(context.Context, string) ([]scm.Entry, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -419,7 +553,7 @@ func walkPathWithReadDir(ctx context.Context, filesystem *vfs.FS, root string, v
 		if err != nil || !entry.Mode.IsDir() {
 			return err
 		}
-		children, err := readDir(ctx, target)
+		children, err := filesystem.ReadDir(ctx, target)
 		if err != nil {
 			return err
 		}

@@ -1,0 +1,484 @@
+package shell
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"iter"
+	"strconv"
+	"time"
+)
+
+// binarySearch selects how a search treats input that contains a NUL byte.
+type binarySearch uint8
+
+const (
+	// binaryAsText searches the bytes as text (-a).
+	binaryAsText binarySearch = iota
+	// binaryConvert searches the rest of the input with NUL as a line
+	// terminator and suppresses matching lines, as rg does for named inputs.
+	binaryConvert
+	// binaryQuit stops searching the file, as rg does during traversal.
+	binaryQuit
+	// binaryGrep is GNU grep's handling: NUL terminates lines, and the first
+	// selected line is reported on standard error instead of printed.
+	binaryGrep
+)
+
+// splitSearchLines yields slices of data without their line terminators.
+func splitSearchLines(data []byte, terminators string) iter.Seq2[int, []byte] {
+	return func(yield func(int, []byte) bool) {
+		rest := data
+		for i := 0; len(rest) > 0; i++ {
+			end := bytes.IndexAny(rest, terminators)
+			if end < 0 {
+				yield(i, rest)
+				return
+			}
+			if !yield(i, rest[:end]) {
+				return
+			}
+			rest = rest[end+1:]
+		}
+	}
+}
+
+// searchRun keeps the compiled query and output state shared by all inputs
+// in one invocation. Each call to search has its own counts and context.
+type searchRun struct {
+	started                                         time.Time
+	stats                                           *searchStats
+	call                                            *Call
+	options                                         *textSearch
+	ripgrep                                         bool
+	patterns                                        []*lineRegexp
+	literal                                         []byte
+	nameEnd                                         string
+	without, multiline, needPositions, countMatches bool
+
+	printedGroup, printedHeading bool
+	matched, searched            bool
+	outputErr                    error
+}
+
+func (s *searchRun) writeResult(value string) error {
+	s.outputErr = writeText(s.call.Stdout, value)
+	return s.outputErr
+}
+
+func (s *searchRun) selects(line []byte) bool {
+	flags := s.options.flags
+	for _, pattern := range s.patterns {
+		if pattern.Match(line) {
+			return !flags['v']
+		}
+	}
+	return flags['v']
+}
+
+// search reads one input. It returns stopTextSearch when -q has found a
+// match, which ends the whole search.
+func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool) (result error) {
+	options, flags := s.options, s.options.flags
+	mode := s.inputMode(explicit)
+	s.searched = true
+	var bom bool
+	if s.ripgrep {
+		var err error
+		data, bom, err = options.encoding.decode(data)
+		if err != nil {
+			return fmt.Errorf("%s: Invalid or incomplete multibyte or wide character", name)
+		}
+	}
+	if len(s.literal) != 0 && !bytes.Contains(data, s.literal) {
+		return ctx.Err()
+	}
+	var stats *searchStats
+	var reportJSON *jsonReport
+	if s.stats != nil {
+		options.styleBytes = 0
+		start := time.Now()
+		stats = &searchStats{searches: 1, searched: int64(len(data))}
+		defer func() {
+			stats.elapsed = time.Since(start)
+			if stats.printed > 0 {
+				stats.printed -= options.styleBytes
+			}
+			if stats.lines > 0 {
+				stats.withMatch = 1
+			}
+			if reportJSON != nil {
+				if !reportJSON.began {
+					return
+				}
+				if result == nil {
+					result = reportJSON.end()
+				}
+			}
+			s.stats.add(stats)
+		}()
+	}
+	name = options.displayPath(name)
+	header := ""
+	if !flags['h'] && (prefix || flags['H']) {
+		header = name + ":"
+		if flags['0'] {
+			header = name + s.nameEnd
+		}
+	}
+	output := s.writeResult
+	if stats != nil && !flags['c'] && !flags['q'] && !flags['l'] && !s.without {
+		output = func(value string) error {
+			stats.printed += int64(len(value))
+			return s.writeResult(value)
+		}
+	}
+	if options.heading && header != "" && !flags['c'] && !flags['l'] && !s.without {
+		output = options.headingOutput(output, options.style(pathStyle, name)+s.nameEnd, &s.printedHeading)
+		header = ""
+		s.printedGroup = false
+	}
+	nul := -1
+	if mode != binaryAsText {
+		nul = bytes.IndexByte(data, 0)
+	}
+	// A mapped file is sampled once. Beyond that sample ripgrep only
+	// inspects the lines selected by the matcher for binary bytes.
+	const bufferSize = 64 << 10
+	if !streamed && s.ripgrep && nul >= bufferSize {
+		nul = s.mappedNUL(ctx, data, nul)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if nul < 0 {
+		mode = binaryAsText
+	} else if stats != nil {
+		stats.searched = int64(nul)
+		if mode == binaryQuit && nul < 64<<10 {
+			stats.searched = 0
+		}
+	}
+	if options.json && !flags['q'] {
+		reportJSON = &jsonReport{ctx: ctx, run: s, path: jsonBytes(name), stats: stats, data: data, binary: nul}
+		if mode == binaryConvert {
+			// JSON retains the original bytes in every reported line.
+			mode = binaryAsText
+			if streamed {
+				stats.searched = int64(len(data))
+			}
+		}
+	}
+	count, selected := 0, 0
+	found := func() (bool, error) {
+		// GNU grep -L reports the ordinary match status. Ripgrep
+		// --files-without-match succeeds when a name was emitted.
+		if stats != nil {
+			if !s.without {
+				s.matched = true
+			}
+			selected++
+			count++
+			return false, nil
+		}
+		if s.without {
+			if !s.ripgrep {
+				s.matched = true
+			}
+			return true, nil
+		}
+		s.matched = true
+		selected++
+		count++
+		if flags['q'] {
+			return true, stopTextSearch
+		}
+		if flags['l'] {
+			return true, output(options.style(pathStyle, name) + s.nameEnd)
+		}
+		return false, nil
+	}
+	finish := func() error {
+		if stats != nil && selected > 0 {
+			if flags['l'] && !flags['q'] {
+				return output(options.style(pathStyle, name) + s.nameEnd)
+			}
+			if s.without {
+				return nil
+			}
+		}
+		if s.without {
+			if s.ripgrep {
+				s.matched = true
+			}
+			return output(options.style(pathStyle, name) + s.nameEnd)
+		}
+		if flags['c'] && !flags['q'] && !flags['l'] && (selected != 0 || !s.ripgrep || options.includeZero) {
+			end := "\n"
+			if s.ripgrep {
+				end = options.outputEnd()
+			}
+			return output(options.styleHeader(header, ":") + strconv.Itoa(count) + end)
+		}
+		return nil
+	}
+	if s.multiline {
+		if mode == binaryQuit {
+			return nil
+		}
+		report := found
+		if mode == binaryConvert && !flags['c'] && !flags['q'] && !flags['l'] && !s.without {
+			report = func() (bool, error) {
+				if stop, err := found(); stop || err != nil {
+					return stop, err
+				}
+				prefix := ""
+				if header != "" {
+					prefix = options.style(pathStyle, name) + ": "
+				}
+				return true, output(fmt.Sprintf("%sbinary file matches (found \"\\0\" byte around offset %d)\n", prefix, nul))
+			}
+		}
+		stop, err := s.searchMultiline(ctx, data, header, output, report, stats, reportJSON)
+		if stop || err != nil {
+			return err
+		}
+		return finish()
+	}
+	if mode == binaryGrep {
+		if flags['I'] {
+			return finish()
+		}
+		for _, line := range splitSearchLines(data, "\n\x00") {
+			if selected == options.maxCount {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !s.selects(line) {
+				continue
+			}
+			if stop, err := found(); stop || err != nil {
+				return err
+			}
+			if !flags['c'] {
+				return writeText(s.call.Stderr, fmt.Sprintf("grep: %s: binary file matches\n", name))
+			}
+		}
+		return finish()
+	}
+	// searchLines searches text lines and reports whether it printed one.
+	searchLines := func(text []byte) (printed, stop bool, err error) {
+		showContext := options.showContext && !s.without && !flags['l'] && !flags['q'] && !flags['c']
+		var around contextLines
+		if showContext {
+			around = s.contextLines(ctx, text, header, output)
+			around.json = reportJSON
+		}
+		offset := 0
+		for i, line := range splitSearchLines(text, options.recordEnd) {
+			if err := ctx.Err(); err != nil {
+				return printed, true, err
+			}
+			start := offset
+			offset += len(line) + 1
+			limited := selected == options.maxCount
+			if limited && around.after == 0 {
+				break
+			}
+			subject := options.subject(line, offset <= len(text))
+			selection := subject
+			if options.crlf && flags['U'] {
+				// A pattern matching CR but never LF can use the line scanner.
+				selection = line
+			} else if options.crlfTextEnd && offset <= len(text) && len(subject) == len(line) {
+				// An absolute end anchor sees the unpaired LF while
+				// selecting the record. The printer strips it for offsets.
+				selection = text[start:offset]
+			}
+			if limited && !s.ripgrep || !s.selects(selection) {
+				if around.after > 0 || showContext && options.passthru {
+					around.after = max(0, around.after-1)
+					if err := around.line(i, line, start); err != nil {
+						return printed, true, err
+					}
+				}
+				continue
+			}
+			if limited {
+				// Within trailing context rg retains the match separator.
+				around.after--
+				around.last = i
+			} else {
+				if stop, err := found(); stop || err != nil {
+					return printed, true, err
+				}
+				if showContext {
+					if err := around.before(ctx, i, start, options.before); err != nil {
+						return printed, true, err
+					}
+					around.after = options.after
+				}
+			}
+			if !limited && s.countMatches || stats != nil {
+				hits := 0
+				if !flags['v'] && reportJSON == nil {
+					for range s.patterns[0].matchOffsets(ctx, string(subject), offset <= len(text)) {
+						hits++
+					}
+					if err := ctx.Err(); err != nil {
+						return printed, true, err
+					}
+				}
+				if stats != nil {
+					stats.lines++
+					stats.matches += hits
+					if selected == options.maxCount {
+						// Mapped searches count through the last selected line,
+						// including a match inside trailing context. Streams
+						// report the position before the current buffer.
+						through := min(offset, len(data))
+						if streamed {
+							through = (through - 1) / bufferSize * bufferSize
+						} else if nul >= 0 {
+							through = min(through, nul)
+						}
+						stats.searched = int64(through)
+					}
+				}
+				if s.countMatches && !limited {
+					count += hits - 1
+				}
+			}
+			if flags['c'] || flags['l'] || flags['q'] || s.without {
+				continue
+			}
+			if reportJSON != nil {
+				if err := reportJSON.record("match", i, start, offset, false); err != nil {
+					return printed, true, err
+				}
+				continue
+			}
+			if s.needPositions {
+				wrote, err := options.printMatches(ctx, s.patterns[0], string(line), header, i, start, s.ripgrep, offset <= len(text), output)
+				printed = printed || wrote
+				if err != nil {
+					return printed, true, err
+				}
+				continue
+			}
+			if flags['o'] && !s.ripgrep {
+				continue // GNU grep selects inverted lines without printing their text.
+			}
+			printed = true
+			terminated := offset <= len(text)
+			body, end := options.lineBody(string(line), terminated, false)
+			if err := output(options.matchPrefix(header, i, -1, start) + body + end); err != nil {
+				return printed, true, err
+			}
+		}
+		return printed, false, nil
+	}
+	if mode == binaryAsText {
+		if _, stop, err := searchLines(data); stop || err != nil {
+			return err
+		}
+		return finish()
+	}
+	// Streams sniff three bytes for a BOM, then consume complete lines
+	// in 64 KiB buffers. Do not print any line in the buffer containing
+	// the NUL. A mapped reader can print up to the selected binary line.
+	early := 0
+	if !(mode == binaryQuit && flags['c']) {
+		switch {
+		case !streamed && nul >= bufferSize:
+			early = bytes.LastIndexByte(data[:nul], '\n') + 1
+		case streamed && nul >= bufferSize:
+			early = bytes.LastIndexByte(data[:nul/bufferSize*bufferSize], '\n') + 1
+		case streamed && !bom && nul >= 3:
+			early = bytes.LastIndexByte(data[:3], '\n') + 1
+		}
+	}
+	printed, stop, err := searchLines(data[:early])
+	if stop || err != nil {
+		return err
+	}
+	if selected == options.maxCount && options.after == 0 {
+		return finish()
+	}
+	notePrefix := ""
+	if header != "" {
+		notePrefix = options.style(pathStyle, name) + ": "
+	}
+	binaryNote := fmt.Sprintf("(found \"\\0\" byte around offset %d)\n", nul)
+	// During a directory walk ripgrep stops searching a binary file,
+	// discarding any count, and warns if it already printed a line.
+	if mode == binaryQuit {
+		if printed {
+			return output(notePrefix + "WARNING: stopped searching binary file after match " + binaryNote)
+		}
+		return nil
+	}
+	if printed {
+		return output(notePrefix + "binary file matches " + binaryNote)
+	}
+	// A named input is searched with NUL as a line terminator, and the
+	// first match is reported in place of the line.
+	for _, line := range splitSearchLines(data[early:], "\n\x00") {
+		if selected == options.maxCount {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !s.selects(line) {
+			continue
+		}
+		if stop, err := found(); stop || err != nil {
+			return err
+		}
+		if stats != nil {
+			stats.lines++
+			stats.matches++
+		}
+		if !flags['c'] && !flags['q'] && !flags['l'] && !s.without {
+			return output(notePrefix + "binary file matches " + binaryNote)
+		}
+	}
+	return finish()
+}
+
+func (s *searchRun) inputMode(explicit bool) binarySearch {
+	flags := s.options.flags
+	switch {
+	case flags['a'] || s.options.recordEnd == "\x00":
+		return binaryAsText
+	case !s.ripgrep:
+		return binaryGrep
+	case explicit || s.options.binary:
+		return binaryConvert
+	}
+	return binaryQuit
+}
+
+func (s *searchRun) mappedNUL(ctx context.Context, data []byte, nul int) int {
+	for {
+		if ctx.Err() != nil {
+			return -1
+		}
+		start := bytes.LastIndexByte(data[:nul], '\n') + 1
+		end := len(data)
+		if n := bytes.IndexByte(data[nul:], '\n'); n >= 0 {
+			end = nul + n
+		}
+		if s.selects(s.options.subject(data[start:end], end < len(data))) {
+			return nul
+		}
+		next := bytes.IndexByte(data[end:], 0)
+		if next < 0 {
+			return -1
+		}
+		nul = end + next
+	}
+}

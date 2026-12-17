@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 type savedVariable struct {
@@ -56,9 +57,12 @@ func localBuiltin(_ context.Context, c *Call) error {
 			} else {
 				previous, present := env[name]
 				c.shell.locals[name] = savedVariable{previous, present}
-				// A new local without an initializer shadows the outer
-				// variable with an unset value in Bash.
-				delete(env, name)
+				// A new local normally shadows the outer variable with an
+				// unset value. Assignments preceding the function call are
+				// already local to that invocation, so retain their value.
+				if _, prefixed := c.shell.functionAssignments[name]; !prefixed {
+					delete(env, name)
+				}
 			}
 		}
 		if assigned {
@@ -179,7 +183,35 @@ func readFields(env map[string]string, names []string, line []readByte, ifs stri
 	for i := range len(ifs) {
 		delimiters[ifs[i]] = true
 	}
+	var multibyte map[rune]bool
+	if usesUTF8Locale(env) {
+		for _, r := range ifs {
+			if r >= utf8.RuneSelf {
+				if multibyte == nil {
+					multibyte = make(map[rune]bool)
+				}
+				multibyte[r] = true
+			}
+		}
+	}
 	isSeparator := func(b readByte) bool { return !b.escaped && delimiters[b.value] }
+	// Bash scans unquoted fields by character in a UTF-8 locale.
+	// Escapes quote a single byte, and incomplete sequences retain the
+	// byte semantics of the C locale.
+	character := func(at int) (width int, separator bool) {
+		b := line[at]
+		if multibyte != nil && !b.escaped && b.value >= utf8.RuneSelf {
+			var data [utf8.UTFMax]byte
+			n := min(len(line)-at, len(data))
+			for i := range n {
+				data[i] = line[at+i].value
+			}
+			if r, width := utf8.DecodeRune(data[:n]); width > 1 {
+				return width, multibyte[r]
+			}
+		}
+		return 1, isSeparator(b)
+	}
 	isSpace := func(b readByte) bool {
 		return isSeparator(b) && (b.value == ' ' || b.value == '\t' || b.value == '\n')
 	}
@@ -190,15 +222,22 @@ func readFields(env map[string]string, names []string, line []readByte, ifs stri
 		// A run of IFS whitespace and an adjacent non-whitespace separator
 		// form one delimiter. Consecutive non-whitespace separators can
 		// produce empty fields.
-		fieldEnd := 0
-		for fieldEnd < len(line) && !isSeparator(line[fieldEnd]) {
-			fieldEnd++
+		fieldEnd, separatorSize := 0, 0
+		for fieldEnd < len(line) {
+			width, sep := character(fieldEnd)
+			if sep {
+				separatorSize = width
+				break
+			}
+			fieldEnd += width
 		}
-		next := fieldEnd
+		next := fieldEnd + separatorSize
 		for next < len(line) && isSpace(line[next]) {
 			next++
 		}
-		if next < len(line) && isSeparator(line[next]) {
+		// The extra separator after IFS whitespace is consumed as one
+		// byte even when its leading byte starts a multibyte delimiter.
+		if next < len(line) && isSpace(line[fieldEnd]) && isSeparator(line[next]) {
 			next++
 			for next < len(line) && isSpace(line[next]) {
 				next++

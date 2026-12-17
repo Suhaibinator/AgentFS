@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"slices"
@@ -26,8 +28,11 @@ type lineRegexp struct {
 	longest       bool
 	numGroup      int
 	byteMode      bool
+	byteBias      rune // offset for non-ASCII bytes when matching raw ripgrep patterns
 	rejectInvalid bool
+	strictNonWord bool // ripgrep requires a valid rune on the non-word side of -w and \B
 	hasAssertions bool
+	crlf, allowCR bool
 }
 
 type wordAssertion uint8
@@ -152,37 +157,67 @@ func (m *lineRegexp) NumSubexp() int { return m.numGroup }
 // The C locale treats each input byte as one character. Go regular
 // expressions operate on runes, so give each byte its own rune and retain
 // source offsets for sed captures. ASCII input needs no translation.
-func regexpByteInput(input string, wantOffsets bool) (string, []int) {
-	if !slices.ContainsFunc([]byte(input), func(b byte) bool { return b >= utf8.RuneSelf }) {
+func regexpByteInput(input string, wantOffsets bool) (string, byteOffsets) {
+	return encodeByteInput(input, wantOffsets, 0)
+}
+
+// Every translated rune represents one source byte. For each 64 bytes
+// of encoded input keep a bit at each rune start and the count of earlier
+// runes. Counting set bits before a capture boundary recovers its original
+// offset in constant time without storing an integer for every byte.
+type byteOffsets []struct {
+	earlier int
+	starts  uint64
+}
+
+func (offsets byteOffsets) original(pos int) int {
+	block := offsets[pos/64]
+	before := uint64(1)<<(pos%64) - 1
+	return block.earlier + bits.OnesCount64(block.starts&before)
+}
+
+func encodeByteInput(input string, wantOffsets bool, bias rune) (string, byteOffsets) {
+	high := 0
+	for i := range len(input) {
+		high += int(input[i] >> 7)
+	}
+	if high == 0 {
 		return input, nil
 	}
-	encoded := make([]byte, 0, len(input))
-	var offsets []int
+	// Both supported mappings have a fixed width for bytes 0x80..0xff.
+	size := len(input) + high*(utf8.RuneLen(bias+utf8.RuneSelf)-1)
+	var encoded strings.Builder
+	encoded.Grow(size)
+	var offsets byteOffsets
 	if wantOffsets {
-		offsets = make([]int, 0, len(input)+1)
+		offsets = make(byteOffsets, size/64+1) // include the final boundary
 	}
 	for i := range len(input) {
-		before := len(encoded)
-		encoded = utf8.AppendRune(encoded, rune(input[i]))
 		if wantOffsets {
-			for range len(encoded) - before {
-				offsets = append(offsets, i)
-			}
+			pos := encoded.Len()
+			offsets[pos/64].starts |= uint64(1) << (pos % 64)
 		}
+		r := rune(input[i])
+		if r >= utf8.RuneSelf {
+			r += bias
+		}
+		encoded.WriteRune(r)
 	}
-	if wantOffsets {
-		offsets = append(offsets, len(input))
+	count := 0
+	for i := range offsets {
+		offsets[i].earlier = count
+		count += bits.OnesCount64(offsets[i].starts)
 	}
-	return string(encoded), offsets
+	return encoded.String(), offsets
 }
 
 func (m *lineRegexp) useVM(input string) bool {
-	return m.hasAssertions || m.rejectInvalid && !utf8.ValidString(input)
+	return m.hasAssertions || m.crlf && strings.ContainsAny(input, "\r\n") || m.rejectInvalid && !utf8.ValidString(input)
 }
 
 func (m *lineRegexp) MatchString(s string) bool {
 	if m.byteMode {
-		s, _ = regexpByteInput(s, false)
+		s, _ = encodeByteInput(s, false, m.byteBias)
 	}
 	if m.useVM(s) {
 		return m.exec(s, 0, false) != nil
@@ -191,64 +226,95 @@ func (m *lineRegexp) MatchString(s string) bool {
 }
 
 func (m *lineRegexp) Match(b []byte) bool {
-	if !m.byteMode && !m.hasAssertions && (!m.rejectInvalid || utf8.Valid(b)) {
+	if !m.byteMode && !m.hasAssertions && !m.crlf && (!m.rejectInvalid || utf8.Valid(b)) {
 		return m.re.Match(b)
 	}
 	return m.MatchString(string(b))
 }
 
-// visitMatches streams non-overlapping matches using offsets in the original
+// matchOffsets streams non-overlapping matches using offsets in the original
 // input. Keeping the whole line in the VM preserves anchors and word borders
 // while advancing past each match.
-func (m *lineRegexp) visitMatches(ctx context.Context, input string, visit func(int, int) error) error {
-	var offsets []int
-	if m.byteMode {
-		input, offsets = regexpByteInput(input, true)
-	}
-	useVM := m.useVM(input) || slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
-		return inst.Op == syntax.InstEmptyWidth
-	})
-	for pos, previousEnd := 0, -1; pos <= len(input); {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var match []int
-		if useVM {
-			match = m.exec(input, pos, true)
-		} else if match = m.re.FindStringIndex(input[pos:]); match != nil {
-			match[0] += pos
-			match[1] += pos
-		}
-		if match == nil {
-			return nil
-		}
-		start, end := match[0], match[1]
-		if start != end || end != previousEnd {
-			if offsets != nil {
-				start, end = offsets[start], offsets[end]
-			}
-			if err := visit(start, end); err != nil {
-				return err
+func (m *lineRegexp) matchOffsets(ctx context.Context, text string, includeEnd bool) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		for match := range m.matchIndices(ctx, text, false, includeEnd) {
+			if !yield(match[0], match[1]) {
+				return
 			}
 		}
-		pos, previousEnd = match[1], match[1]
-		if match[0] == match[1] {
-			_, width := utf8.DecodeRuneInString(input[pos:])
-			pos += max(width, 1)
+	}
+}
+
+// Yield one match at a time, optionally retaining internal submatch offsets
+// for ripgrep replacement. Word assertions stay in the internal numbering.
+func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, includeEnd bool) iter.Seq[[]int] {
+	return func(yield func([]int) bool) {
+		input := text
+		var offsets byteOffsets
+		if m.byteMode {
+			input, offsets = encodeByteInput(input, true, m.byteBias)
+		}
+		useVM := m.useVM(input) || slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
+			return inst.Op == syntax.InstEmptyWidth
+		})
+		for pos, previousEnd := 0, -1; pos <= len(input); {
+			if err := ctx.Err(); err != nil {
+				return
+			}
+			var match []int
+			if useVM {
+				match = m.exec(input, pos, true)
+			} else {
+				if captures {
+					match = m.re.FindStringSubmatchIndex(input[pos:])
+				} else {
+					match = m.re.FindStringIndex(input[pos:])
+				}
+				for i, index := range match {
+					if index >= 0 {
+						match[i] += pos
+					}
+				}
+			}
+			if match == nil {
+				return
+			}
+			start, end := match[0], match[1]
+			// Ripgrep can select a final unterminated line by its end
+			// anchor, but does not report a submatch past the last byte.
+			if !includeEnd && start == len(input) {
+				return
+			}
+			if start != end || end != previousEnd {
+				if offsets != nil {
+					for i, at := range match {
+						if at >= 0 {
+							match[i] = offsets.original(at)
+						}
+					}
+				}
+				if !yield(match) {
+					return
+				}
+			}
+			pos, previousEnd = end, end
+			if start == end {
+				_, width := utf8.DecodeRuneInString(input[pos:])
+				pos += max(width, 1)
+			}
 		}
 	}
-	return nil
 }
 
 // FindAllSubmatchIndex follows regexp.Regexp.FindAllSubmatchIndex.
 func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
-	if !m.byteMode && !m.hasAssertions && (!m.rejectInvalid || utf8.Valid(b)) {
+	if !m.byteMode && !m.hasAssertions && !m.crlf && (!m.rejectInvalid || utf8.Valid(b)) {
 		return m.re.FindAllSubmatchIndex(b, n)
 	}
 	input := string(b)
-	var offsets []int
+	var offsets byteOffsets
 	if m.byteMode {
-		input, offsets = regexpByteInput(input, true)
+		input, offsets = encodeByteInput(input, true, m.byteBias)
 	}
 	var matches [][]int
 	if m.useVM(input) {
@@ -260,7 +326,7 @@ func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
 		for _, match := range matches {
 			for i, pos := range match {
 				if pos >= 0 {
-					match[i] = offsets[pos]
+					match[i] = offsets.original(pos)
 				}
 			}
 		}
@@ -317,16 +383,18 @@ func (q *vmQueue) reset() {
 }
 
 type vmPosition struct {
-	pos        int
-	prev, next rune
-	flag       syntax.EmptyOp
-	invalid    bool
+	pos                  int
+	prev, next           rune
+	flag                 syntax.EmptyOp
+	invalid, invalidPrev bool
 }
 
-func runeContext(input string, pos int) vmPosition {
+func (m *lineRegexp) runeContext(input string, pos int) vmPosition {
 	at := vmPosition{pos: pos, prev: -1, next: -1}
 	if pos > 0 {
-		at.prev, _ = utf8.DecodeLastRuneInString(input[:pos])
+		var width int
+		at.prev, width = utf8.DecodeLastRuneInString(input[:pos])
+		at.invalidPrev = at.prev == utf8.RuneError && width == 1
 	}
 	if pos < len(input) {
 		var width int
@@ -334,6 +402,34 @@ func runeContext(input string, pos int) vmPosition {
 		at.invalid = at.next == utf8.RuneError && width == 1
 	}
 	at.flag = syntax.EmptyOpContext(at.prev, at.next)
+	if m.crlf {
+		// A pair is a single line break. An unpaired CR or LF is
+		// also a boundary, without splitting the physical input line.
+		if at.prev == '\r' && at.next == '\n' {
+			at.flag &^= syntax.EmptyBeginLine | syntax.EmptyEndLine
+		} else {
+			if at.prev == '\r' {
+				at.flag |= syntax.EmptyBeginLine
+			}
+			if at.next == '\r' {
+				at.flag |= syntax.EmptyEndLine
+			}
+		}
+	}
+	if m.strictNonWord && at.invalidPrev && !utf8.RuneStart(input[pos-1]) {
+		// Rust regex decodes the left side of a word assertion from
+		// the last leading byte in its four-byte window, even when a
+		// valid character is followed by stray continuation bytes.
+		for i := pos - 2; i >= max(0, pos-utf8.UTFMax); i-- {
+			if utf8.RuneStart(input[i]) {
+				r, width := utf8.DecodeRuneInString(input[i:pos])
+				if r != utf8.RuneError || width > 1 {
+					at.prev, at.invalidPrev = r, false
+				}
+				break
+			}
+		}
+	}
 	return at
 }
 
@@ -372,15 +468,15 @@ func (m *lineRegexp) add(q *vmQueue, pc uint32, at vmPosition, caps []int) {
 					return
 				}
 			case notWordBoundaryAssertion:
-				if before != after {
+				if before != after || m.strictNonWord && (at.invalidPrev || at.invalid) {
 					return
 				}
 			case previousNonWordAssertion:
-				if before {
+				if before || m.strictNonWord && at.invalidPrev {
 					return
 				}
 			case nextNonWordAssertion:
-				if after {
+				if after || m.strictNonWord && at.invalid {
 					return
 				}
 			}
@@ -410,7 +506,7 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 	clist := &vmQueue{seen: make([]bool, len(m.prog.Inst))}
 	nlist := &vmQueue{seen: make([]bool, len(m.prog.Inst))}
 	var matched []int
-	at := runeContext(input, start)
+	at := m.runeContext(input, start)
 	for {
 		if matched == nil {
 			caps := make([]int, ncap)
@@ -429,7 +525,7 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 		}
 		var nextAt vmPosition
 		if width > 0 {
-			nextAt = runeContext(input, at.pos+width)
+			nextAt = m.runeContext(input, at.pos+width)
 		}
 		for i := 0; i < len(clist.threads); i++ {
 			t := clist.threads[i]
@@ -448,7 +544,7 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 				}
 				continue
 			}
-			if width == 0 || at.invalid && m.rejectInvalid {
+			if width == 0 || at.invalid && m.rejectInvalid || m.crlf && !m.allowCR && (at.next == '\r' || at.next == '\n') {
 				continue
 			}
 			var ok bool
@@ -456,7 +552,7 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 			case syntax.InstRuneAny:
 				ok = true
 			case syntax.InstRuneAnyNotNL:
-				ok = at.next != '\n'
+				ok = at.next != '\n' && (!m.crlf || at.next != '\r')
 			default:
 				ok = inst.MatchRune(at.next)
 			}
@@ -760,11 +856,15 @@ func (t *posixTranslator) escape(i int) (int, error) {
 			t.atom(`[^0-9A-Za-z_]`)
 		}
 		return i + 1, nil
-	case 's':
-		t.atom(`[\t\n\v\f\r ]`)
-		return i + 1, nil
-	case 'S':
-		t.atom(`[^\t\n\v\f\r ]`)
+	case 's', 'S':
+		class := "[:space:]"
+		if t.dialect.unicodeClasses {
+			class = unicodePOSIXClasses["space"]
+		}
+		if c == 'S' {
+			class = "^" + class
+		}
+		t.atom("[" + class + "]")
 		return i + 1, nil
 	}
 	if t.dialect.sed && !strings.ContainsRune("dox", rune(c)) {
@@ -917,6 +1017,11 @@ func posixBracketEnd(p string, start int) (int, bool) {
 	return 0, false
 }
 
+// Keep both endpoints for tools such as ripgrep that identify them.
+type reversedRange struct{ low, high rune }
+
+func (reversedRange) Error() string { return "invalid range end" }
+
 // posixBracket translates a POSIX bracket expression. Backslash is an
 // ordinary member, except for GNU sed's character escapes.
 func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
@@ -1006,7 +1111,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				return "", 0, err
 			}
 			if high < low {
-				return "", 0, errors.New("invalid range end")
+				return "", 0, reversedRange{low, high}
 			}
 			fmt.Fprintf(&class, `-\x{%X}`, high)
 		}

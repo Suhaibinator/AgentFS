@@ -9,23 +9,43 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 var ripgrepPatternTooLarge = fmt.Errorf("search patterns exceed %d bytes after translation. Run smaller searches separately", maxExpansionBytes)
 
-func ripgrepPattern(patterns []string, fixed bool) (string, error) {
+func (o *textSearch) ripgrepPattern(patterns []string) (string, error) {
+	defaultBytes := o.byteMode
 	remaining := maxExpansionBytes
 	alternatives := make([]string, 0, len(patterns))
-	for _, pattern := range patterns {
+	at := len("(?:")
+	for n, pattern := range patterns {
+		start := at
+		at += len(pattern) + len(")|(?:")
 		remaining -= len("(?:)|")
 		if len(pattern) > remaining {
 			return "", ripgrepPatternTooLarge
 		}
-		if fixed {
+		if o.flags['F'] {
 			pattern = regexp.QuoteMeta(pattern)
+			if o.byteMode {
+				pattern, _ = encodeByteInput(pattern, false, rawByteBias)
+			}
 		} else {
+			value, raw := leadingUnicodeMode(pattern, defaultBytes)
+			if n != 0 && raw != o.byteMode {
+				return "", errors.New("cannot mix byte and Unicode patterns in one search")
+			}
+			o.byteMode = raw
+			start += len(pattern) - len(value)
 			var err error
-			pattern, err = ripgrepEscapes(pattern, remaining)
+			pattern, err = ripgrepEscapes(value, remaining, o.flags['i'], raw)
+			if issue, ok := errors.AsType[regexProblem](err); ok {
+				return "", regexDiagnostic(patterns, start+issue.at, issue.width, issue.message)
+			}
+			if _, ok := errors.AsType[*syntax.Error](err); ok {
+				return "", ripgrepSyntaxError(patterns, err)
+			}
 			if err != nil {
 				return "", err
 			}
@@ -39,26 +59,41 @@ func ripgrepPattern(patterns []string, fixed bool) (string, error) {
 	pattern := strings.Join(alternatives, "|")
 	parsed, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
-		return "", fmt.Errorf("%w. Use -F to search for literal text", err)
+		return "", ripgrepSyntaxError(patterns, err)
 	}
-	if containsNewlineLiteral(parsed) {
+	if o.recordEnd == "\x00" {
+		if !o.flags['U'] && containsLiteral(parsed, 0) {
+			return "", errors.New(strings.Replace(unsupportedRipgrepMultiline.Error(), `\n`, `\0`, 1))
+		}
+		return pattern, nil
+	}
+	if o.crlf && !o.flags['U'] && containsLiteral(parsed, '\r') {
+		return "", errors.New(strings.Replace(unsupportedRipgrepMultiline.Error(), `\n`, `\r`, 1))
+	}
+	if !o.flags['U'] && containsLiteral(parsed, '\n') {
 		return "", unsupportedRipgrepMultiline
+	}
+	if !o.flags['a'] && containsLiteral(parsed, 0) {
+		return "", errors.New(`pattern contains "\0" but it is impossible to match
+
+Consider enabling text mode with the --text flag (or -a for short). Otherwise,
+binary detection is enabled and matching a NUL byte is impossible.`)
 	}
 	return pattern, nil
 }
 
 // Parsing combines compatible literal alternatives into character classes.
 // A class containing other characters can still match within an input line.
-func containsNewlineLiteral(expression *syntax.Regexp) bool {
+func containsLiteral(expression *syntax.Regexp, literal rune) bool {
 	if expression.Op == syntax.OpRepeat && expression.Max == 0 {
 		return false
 	}
 	if expression.Op == syntax.OpLiteral {
-		if slices.Contains(expression.Rune, '\n') {
+		if slices.Contains(expression.Rune, literal) {
 			return true
 		}
 	}
-	return slices.ContainsFunc(expression.Sub, containsNewlineLiteral)
+	return slices.ContainsFunc(expression.Sub, func(sub *syntax.Regexp) bool { return containsLiteral(sub, literal) })
 }
 
 const (
@@ -114,30 +149,46 @@ func ripgrepComplement(members string) string {
 
 // Rust regex reads every unescaped brace outside a class as a counted
 // repetition, where Go would read an invalid one as literal text.
-func ripgrepCountedRepetition(rest string) error {
-	before, _, ok := strings.Cut(rest, "}")
-	if !ok {
-		if rest == "" || rest[0] < '0' || rest[0] > '9' {
-			return errors.New("repetition quantifier expects a valid decimal. Escape a literal brace as \\{")
-		}
-		return errors.New("unclosed counted repetition. Escape a literal brace as \\{")
-	}
-	low, high, _ := strings.Cut(before, ",")
-	for _, bound := range []string{low, high} {
-		for j := 0; j < len(bound); j++ {
-			if bound[j] < '0' || bound[j] > '9' {
-				return errors.New("repetition quantifier expects a valid decimal. Escape a literal brace as \\{")
-			}
+func ripgrepCountedRepetition(pattern string, start int) (int, string, error) {
+	i := start + 1
+	skipSpace := func() {
+		for i < len(pattern) && strings.ContainsRune(" \t\r\n", rune(pattern[i])) {
+			i++
 		}
 	}
+	number := func() string {
+		begin := i
+		for i < len(pattern) && pattern[i] >= '0' && pattern[i] <= '9' {
+			i++
+		}
+		return pattern[begin:i]
+	}
+	const decimal = "repetition quantifier expects a valid decimal"
+	skipSpace()
+	low := number()
 	if low == "" {
-		return errors.New("repetition quantifier expects a valid decimal. Escape a literal brace as \\{")
+		return 0, "", regexProblem{i, 1, decimal}
 	}
-	return nil
+	skipSpace()
+	bounds := low
+	if i < len(pattern) && pattern[i] == ',' {
+		i++
+		skipSpace()
+		high := number()
+		if high == "" && (i == len(pattern) || pattern[i] != '}') {
+			return 0, "", regexProblem{i, 1, decimal}
+		}
+		bounds += "," + high
+		skipSpace()
+	}
+	if i == len(pattern) || pattern[i] != '}' {
+		return 0, "", regexProblem{start, i - start, "unclosed counted repetition"}
+	}
+	return i + 1, "{" + bounds + "}", nil
 }
 
 // Validate escape syntax and translate Unicode escapes into Go spellings.
-func ripgrepEscapes(pattern string, limit int) (string, error) {
+func ripgrepEscapes(pattern string, limit int, fold, raw bool) (string, error) {
 	var converted strings.Builder
 	start := 0
 	replace := func(begin, end int, value string) error {
@@ -150,12 +201,44 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 		return nil
 	}
 	inClass, firstMember, markers := false, 0, 0
+	parser := classParser{pattern: pattern, fold: fold, raw: raw, budget: limit}
+	var folds []bool
 	for i := 0; i < len(pattern); i++ {
+		if raw && pattern[i] >= utf8.RuneSelf {
+			if inClass {
+				return "", regexProblem{i, 1, "Unicode not allowed here"}
+			}
+			_, size := utf8.DecodeRuneInString(pattern[i:])
+			if err := replace(i, i+size, rawByteLiteral(pattern[i:i+size])); err != nil {
+				return "", err
+			}
+			i += size - 1
+			continue
+		}
 		if pattern[i] == '[' {
 			if !inClass {
 				inClass, firstMember = true, i+1
 				if firstMember < len(pattern) && pattern[firstMember] == '^' {
 					firstMember++
+				}
+				next := classDelimiter(pattern, firstMember, true)
+				if next < len(pattern) && pattern[next] != ']' {
+					set, end, err := parser.parse(i, 1)
+					if err != nil {
+						return "", err
+					}
+					expression := &syntax.Regexp{Op: syntax.OpCharClass, Rune: set}
+					if err := replace(i, end, expression.String()); err != nil {
+						return "", err
+					}
+					i, inClass = end-1, false
+				} else if strings.HasPrefix(pattern[firstMember:], "--") {
+					// Rust regex treats every leading hyphen as a literal.
+					end := len(pattern) - len(strings.TrimLeft(pattern[firstMember:], "-"))
+					if err := replace(firstMember, end, `\-`); err != nil {
+						return "", err
+					}
+					i = end - 1
 				}
 				continue
 			}
@@ -165,18 +248,41 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 					continue
 				}
 			}
-			return "", errors.New("nested regex character classes are unsupported. Use a single class with explicit characters or ranges")
 		}
 		if inClass && pattern[i] == ']' && i != firstMember {
 			inClass = false
 		}
-		if inClass && i+1 < len(pattern) && pattern[i] == pattern[i+1] && strings.ContainsRune("&~-", rune(pattern[i])) {
-			return "", errors.New("regex character class set operations are unsupported. Use a class with explicit characters or ranges")
+		if pattern[i] == ')' && !inClass && len(folds) > 0 {
+			parser.fold, folds = folds[len(folds)-1], folds[:len(folds)-1]
+		}
+		if pattern[i] == '(' && !inClass {
+			before := parser.fold
+			parser.fold = classFold(before, pattern[i:])
+			// A flag-only group such as (?i) affects the enclosing group.
+			if strings.HasPrefix(pattern[i:], "(?") {
+				rest := strings.TrimLeft(pattern[i+2:], "imsU-")
+				if len(rest) > 0 && rest[0] == ')' {
+					before = parser.fold
+				}
+			}
+			folds = append(folds, before)
+			for _, prefix := range []string{"(?=", "(?!", "(?<=", "(?<!"} {
+				if strings.HasPrefix(pattern[i:], prefix) {
+					return "", regexProblem{i, len(prefix), "look-around, including look-ahead and look-behind, is not supported" + pcreHint}
+				}
+			}
 		}
 		if pattern[i] == '{' && !inClass {
-			if err := ripgrepCountedRepetition(pattern[i+1:]); err != nil {
+			end, bounds, err := ripgrepCountedRepetition(pattern, i)
+			if err != nil {
 				return "", err
 			}
+			if pattern[i:end] != bounds {
+				if err := replace(i, end, bounds); err != nil {
+					return "", err
+				}
+			}
+			i = end - 1
 			continue
 		}
 		if pattern[i] != '\\' || i+1 == len(pattern) {
@@ -184,6 +290,19 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 		}
 		i++
 		escape := pattern[i]
+		if raw {
+			value, end, err := rawEscape(pattern, i, inClass)
+			if err != nil {
+				return "", err
+			}
+			if end > i {
+				if err := replace(i-1, end, value); err != nil {
+					return "", err
+				}
+				i = end - 1
+				continue
+			}
+		}
 		if strings.IndexByte("pPx", escape) >= 0 && i+1 < len(pattern) && pattern[i+1] == '{' {
 			// Skip the braces of \p{...} and \x{...}, which are not repetitions.
 			if close := strings.IndexByte(pattern[i+1:], '}'); close >= 0 {
@@ -200,8 +319,16 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 				kind = wordStartAssertion
 			case escape == '>' || strings.HasPrefix(pattern[i:], "b{end}"):
 				kind = wordEndAssertion
+			case strings.HasPrefix(pattern[i:], "b{start-half}"):
+				kind = previousNonWordAssertion
+			case strings.HasPrefix(pattern[i:], "b{end-half}"):
+				kind = nextNonWordAssertion
+			case escape == 'b':
+				kind = wordBoundaryAssertion
+			case escape == 'B':
+				kind = notWordBoundaryAssertion
 			}
-			if escape == 'b' {
+			if escape == 'b' && kind != wordBoundaryAssertion {
 				end = i + strings.IndexByte(pattern[i:], '}') + 1
 			}
 			if kind != noAssertion {
@@ -215,13 +342,11 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 		}
 		switch {
 		case escape >= '0' && escape <= '9':
-			return "", errors.New("regex backreferences and octal escapes are unsupported. Use -F to match the escape literally, or use \\x{...} for a character value")
+			return "", regexProblem{i - 1, 2, "backreferences are not supported" + pcreHint}
 		case escape == 'Q' || escape == 'E':
-			return "", errors.New("regex quoting escapes are unsupported. Use -F to search for literal text")
-		case escape == 'b' || escape == 'B':
-			return "", errors.New("Unicode word boundary assertions are unsupported. Use rg -w PATTERN for whole-word matching")
+			return "", regexProblem{i - 1, 2, "unrecognized escape sequence"}
 		}
-		if replacement, ok := ripgrepShorthand(escape, inClass); ok {
+		if replacement, ok := ripgrepShorthand(escape, inClass); ok && !raw {
 			if err := replace(i-1, i+1, replacement); err != nil {
 				return "", err
 			}

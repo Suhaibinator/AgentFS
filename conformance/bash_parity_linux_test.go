@@ -1,0 +1,134 @@
+package conformance
+
+import "testing"
+
+func TestLinuxCacheBashAssignments(t *testing.T) {
+	for _, script := range []string{
+		`v=old; v=new >"$v"; echo "$v"; ls -1`,
+		`v=old; v=new >missing/out; echo "$v"`,
+		`v=old; v=new echo "$v" >"$v"; echo "$v"; cat old`,
+		`v=old; v=new true >missing/out; echo "$v"`,
+		`export X=1 >missing/out; echo survived; echo "$X"`,
+		`a=x b=$a c=$(echo "$b"); echo "$a/$b/$c"`,
+		`f() { echo "<$a>/<$b>"; }; a=$b f "${b:=arg}"; echo "<$a>/<$b>"`,
+		`f() { echo "<$a>/<$b>"; }; a=$b b=$a f "${b:=arg}"; echo "<$a>/<$b>"`,
+		`f() { echo "$a/$b"; }; a=outer; a=tmp b=$(echo "$a") f; echo "$a/$b"`,
+		`set -e; if v=$(false; echo yes); then echo "$v"; else echo wrong; fi`,
+		`set -e; v=$(false; echo yes); echo "$v"`,
+		`set -e; v=$(false); echo unreachable`,
+		`set -e; echo "$(false; echo yes)"; echo done`,
+		`set -e; v=$(set -e; false; echo unreachable); echo unreachable`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
+func TestLinuxCacheBashFields(t *testing.T) {
+	for _, script := range []string{
+		`f() { IFS=:; a="$@"; b="$*"; c=$@; d=$*; echo "$a/$b/$c/$d"; }; f a b`,
+		`f() { IFS=; a="$@"; b="$*"; c=$@; d=$*; echo "$a/$b/$c/$d"; }; f a b`,
+		`f() { IFS=:; local a="$@" b="$*"; echo "$a/$b"; }; f a b`,
+		`f() { IFS=:; echo "${x:="$@"}"; echo "$x"; }; f a b`,
+		`f() { echo "${#@}/${#*}/$#"; }; f; f x 'ab cd' '' yz`,
+		`f() { IFS=:; printf '<%s>' $@; echo; printf '<%s>' $*; echo; }; f 'a:' '' b; f a '' '' b; f 'a:' ':b'`,
+		`f() { IFS=:; printf '<%s>' pre$@post; echo; printf '<%s>' pre$*post; echo; }; f '' '' '' ''; f 'x:' 'y:'; f x '' y`,
+		`f() { IFS=': '; printf '<%s>' $*; echo; printf '<%s>' $@; echo; }; f '  a' ' ' bc; f 'a' '  ' ''; f 'a' ' :: b '`,
+		`f() { IFS=''; printf '<%s>' $*; echo; printf '<%s>' $@; echo; }; f '  a' ' ' bc; f '' x '' y`,
+		`f() { IFS=:; printf '<%s>' "$@"; echo; printf '<%s>' "$*"; echo; }; f a '' b; f; f '' ''`,
+		`v=é; f() { echo "$l"; }; LC_ALL=C.UTF-8 l=${#v} f; echo "${#v}"`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`v=é; echo "${#v}"`,
+			`v=é中ár; printf '<%s>\n' "${v:1}" "${v:1:2}" "${v: -2:1}" "${v:0:-1}"`,
+			`v=abc; echo "${v:9}.${v: -5:2}.${v:3}.${v:0:0}.${v:2:999}"`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: utf8, script: script})
+			})
+		}
+	}
+}
+
+func TestLinuxCacheBashDirectories(t *testing.T) {
+	for _, script := range []string{
+		`CDPATH=dir cd sub; echo "$PWD/$OLDPWD"`,
+		`CDPATH=missing:dir cd sub; pwd`,
+		`CDPATH=dir cd emptydir; pwd`,
+		`CDPATH=dir cd sub/..; pwd`,
+		`mkdir sub; CDPATH=:dir cd sub; pwd`,
+		`mkdir sub; CDPATH=dir: cd sub; pwd`,
+		`mkdir sub; CDPATH=.:dir cd sub; pwd`,
+		`mkdir sub; CDPATH=dir cd ./sub; pwd`,
+		`mkdir sub; CDPATH=dir HOME=sub cd; pwd`,
+		`mkdir dir/.hidden; CDPATH=dir cd .hidden; pwd`,
+		`CDPATH=dir cd missing`, `CDPATH=dir cd a.txt`,
+		`CDPATH=dir cd sub; cd -; echo "$PWD/$OLDPWD"`,
+		`PWD=custom; echo "$PWD"; pwd; cd dir; echo "$PWD/$OLDPWD"`,
+		`PWD=custom cd dir; echo "$PWD/$OLDPWD"; pwd`,
+		`OLDPWD=dir cd -; echo "$PWD/$OLDPWD"`,
+		`cd ''; echo "$PWD/$OLDPWD"`,
+		`cd -`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
+func TestLinuxCacheBashPatterns(t *testing.T) {
+	for _, script := range []string{
+		`touch 'x[1.txt'; printf '<%s>\n' x[*.txt`,
+		`touch 'x[1.txt' 'x[!2.txt' 'x[[3.txt' 'x[]4.txt'; printf '<%s>\n' x[!*.txt x[[*.txt x[]*.txt`,
+		`touch 'x[1.txt'; p='x[*.txt'; printf '<%s>\n' "$p" $p x\[*.txt x[[]*.txt`,
+		`case 'x[a' in x[*) echo matched;; *) echo missed;; esac; [[ 'x[a' == x[* ]]`,
+		`case a in [[=a=]]) echo matched;; *) echo missed;; esac`,
+		`case a in [[.a.]]) echo matched;; *) echo missed;; esac`,
+		`case b in [a[=b=]]) echo matched;; *) echo missed;; esac`,
+		`case x in [![.a.]]) echo matched;; *) echo missed;; esac`,
+		`[[ a == [[=a=]] ]] && [[ b == [[.b.]] ]]`,
+		`touch x!.txt x^.txt xy.txt; printf '<%s>\n' [[=a=]].txt x[[.y.]].txt x[[=!=]].txt x[[=^=]].txt`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`touch xé.txt x中.txt; printf '<%s>\n' x?.txt x??.txt x???.txt xé.*`,
+			`touch xé.txt x中.txt; printf '<%s>\n' x*?.txt x*??.txt x*???.txt x*????.txt`,
+			`case é in ?) echo one;; ??) echo two;; esac; [[ é == ? ]]; echo "$?"`,
+			`case é in [[=é=]]) echo matched;; *) echo missed;; esac; [[ é == [[.é.]] ]]`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: utf8, script: script})
+			})
+		}
+	}
+}
+
+func TestLinuxCacheBashByteExpansions(t *testing.T) {
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`v=Âé©; IFS=é; printf '<%s>\n' $v`,
+			`f() { IFS=é; printf '<%s>\n' "$*" "$@"; printf '<%s>\n' $* $@; }; f x y é z`,
+			`v=é中áR; echo "${v^^}" "${v,,}" "${v^}" "${v,}"`,
+			`v=é中áR; echo "${v#?}" "${v%?}" "${v#??}" "${v%??}" "${v#é}" "${v%áR}"`,
+			`v=é中áR; echo "${v//?/Z}" "${v//é/Á}" "${v/中/é}"`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: utf8, script: script})
+			})
+		}
+	}
+}
+
+func TestLinuxCacheBashPipefail(t *testing.T) {
+	runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: `set -o pipefail; printf '%300000s' hello | true; echo $?`})
+}

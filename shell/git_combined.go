@@ -42,10 +42,11 @@ type gitCombinedLine struct {
 
 // gitCombinedPath is one path that differs from every parent of a merge.
 type gitCombinedPath struct {
-	path    string
-	result  gitFile
-	parents []gitFile
-	added   []bool
+	diffMode gitDiffMode
+	path     string
+	result   gitFile
+	parents  []gitFile
+	added    []bool
 }
 
 // showCombined prints the dense combined diff of a merge commit: for each path
@@ -89,7 +90,13 @@ func (r gitRepo) showCombined(ctx context.Context, parents []string, id string) 
 	// Unlike other commits, a merge ends its message with a blank line even
 	// when no patch follows.
 	out := bytes.NewBufferString("\n")
+	attrs := r.diffAttributes()
 	for _, p := range paths {
+		mode, err := attrs.mode(ctx, p.path)
+		if err != nil {
+			return err
+		}
+		p.diffMode = mode
 		gitCombinedPatch(out, p)
 	}
 	_, err := r.call.Stdout.Write(out.Bytes())
@@ -108,15 +115,16 @@ func gitCombinedMode(file gitFile) string {
 func gitCombinedPatch(out io.Writer, p gitCombinedPath) {
 	n := len(p.parents)
 	modeDiffers := false
-	binary := bytes.IndexByte(p.result.data, 0) >= 0
+	binary := p.diffMode.binary(p.result.data)
 	for _, parent := range p.parents {
 		modeDiffers = modeDiffers || gitCombinedMode(parent) != gitCombinedMode(p.result)
-		binary = binary || bytes.IndexByte(parent.data, 0) >= 0
+		binary = binary || p.diffMode.binary(parent.data)
 	}
 	deleted := !p.result.found
 	added := !deleted && !slices.Contains(p.added, false)
 	header := func() {
 		fmt.Fprintf(out, "diff --cc %s\n", gitQuotePath(p.path))
+		gitPatchIndex(out, p.parents, p.result)
 		if !modeDiffers {
 			return
 		}
@@ -456,16 +464,6 @@ func gitCombinedGiveContext(lines []gitCombinedLine, n int) bool {
 	return true
 }
 
-// gitCombinedHeading reports whether a line can label the hunks after it: it
-// starts with a letter, an underscore or a dollar sign.
-func gitCombinedHeading(text string) bool {
-	if text == "" {
-		return false
-	}
-	c := text[0]
-	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' || c == '$'
-}
-
 // gitDumpCombined prints the marked lines as hunks, as dump_sline does.
 func gitDumpCombined(out io.Writer, lines []gitCombinedLine, n int) {
 	mark, noPreDelete := uint64(1)<<n, uint64(2)<<n
@@ -474,7 +472,7 @@ func gitDumpCombined(out io.Writer, lines []gitCombinedLine, n int) {
 	for lno := 0; ; {
 		heading := ""
 		for lno <= cnt && lines[lno].flag&mark == 0 {
-			if lno < cnt && gitCombinedHeading(lines[lno].text) {
+			if lno < cnt && gitHunkHeading(lines[lno].text) {
 				heading = lines[lno].text
 			}
 			lno++

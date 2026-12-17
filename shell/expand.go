@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,12 +64,14 @@ func (e *expansion) lookupParameter(name string) (string, bool) {
 		return strconv.Itoa(e.status), true
 	case name == "#":
 		return strconv.Itoa(len(e.positionals)), true
-	case name == "@" || name == "*":
+	case name == "@":
+		// In scalar contexts such as assignments, Bash joins $@ with
+		// spaces even when the first character of IFS is different.
+		return strings.Join(e.positionals, " "), true
+	case name == "*":
 		return strings.Join(e.positionals, e.ifsSeparator()), true
 	case name == "$":
 		return processID, true
-	case name == "PWD":
-		return e.fs.State.Cwd, true
 	case positionalName(name):
 		index, err := strconv.Atoi(name)
 		if err == nil && index > 0 && index <= len(e.positionals) {
@@ -81,6 +83,9 @@ func (e *expansion) lookupParameter(name string) (string, bool) {
 		return value, true
 	}
 	value, ok := e.fs.State.Env[name]
+	if !ok && name == "PWD" {
+		return e.fs.State.Cwd, true
+	}
 	return value, ok
 }
 
@@ -96,7 +101,10 @@ func (e *expansion) ifs() string {
 
 func (e *expansion) ifsSeparator() string {
 	ifs := e.ifs()
-	_, width := utf8.DecodeRuneInString(ifs)
+	if ifs == "" {
+		return ""
+	}
+	_, width := decodePOSIXRune(ifs, !e.utf8Locale())
 	return ifs[:width]
 }
 
@@ -123,6 +131,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 	var fields []field
 	var value, pattern strings.Builder
 	ifs := e.ifs()
+	byteMode := split && !e.utf8Locale()
 	present, glob := false, false
 	pendingWhitespace := false
 	flush := func(keepEmpty bool) {
@@ -151,10 +160,10 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 					return err
 				}
 			}
-			c, width := utf8.DecodeRuneInString(remaining)
+			c, width := decodePOSIXRune(remaining, byteMode)
 			segment := remaining[:width]
 			remaining = remaining[width:]
-			if split && expanded && !quoted && strings.ContainsRune(ifs, c) {
+			if split && expanded && !quoted && strings.Contains(ifs, segment) {
 				if c == ' ' || c == '\t' || c == '\n' {
 					pendingWhitespace = true
 				} else {
@@ -182,12 +191,17 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 	}
 	if err := e.expandParts(ctx, w, split, false, false, func(part expandedPart) error {
 		if part.startsArgument {
-			if !part.quoted && len(ifs) > 0 && strings.ContainsRune(" \t\n", rune(ifs[0])) {
+			switch {
+			case part.quoted || ifs == "":
+				flush(present && !pendingWhitespace)
+			case strings.ContainsRune(" \t\n", rune(ifs[0])):
 				// A whitespace separator can combine with an IFS delimiter
 				// at the start of the following argument.
 				pendingWhitespace = true
-			} else {
-				flush(present && !pendingWhitespace)
+			default:
+				// A non-whitespace separator preserves empty fields
+				// between adjacent arguments and other delimiters.
+				flush(true)
 			}
 		}
 		return appendValue(part.text, part.quoted, part.expanded)
@@ -303,6 +317,7 @@ func (e *expansion) words(ctx context.Context, w word) ([]string, error) {
 
 func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) {
 	prefixes := []string{""}
+	byteMode := !e.utf8Locale()
 	for remaining := pattern; remaining != ""; {
 		component := strings.TrimLeft(remaining, "/")
 		separator := remaining[:len(remaining)-len(component)]
@@ -317,11 +332,19 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 		if directory {
 			remaining = component[len(component)-len(tail)-1:]
 		}
-		part = shellPattern(part)
-		if _, err := path.Match(part, ""); err != nil {
-			return nil, nil
-		}
 		literal, wildcard := literalPattern(part)
+		var matcher *regexp.Regexp
+		if wildcard {
+			if byteMode {
+				part = patternBytes(part)
+			}
+			// Match whole characters, including when a * is followed by
+			// another wildcard. Compile once for all directory entries.
+			matcher = compileShellPattern(part)
+			if matcher == nil {
+				return nil, nil
+			}
+		}
 		var next []string
 		for _, prefix := range prefixes {
 			e.visits++
@@ -376,7 +399,11 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 				if directory && !entry.Mode.IsDir() || strings.HasPrefix(entry.Name, ".") && !strings.HasPrefix(literal, ".") {
 					continue
 				}
-				if matched, _ := path.Match(part, entry.Name); matched {
+				name := entry.Name
+				if byteMode {
+					name = patternBytes(name)
+				}
+				if matcher.MatchString(name) {
 					candidate := join(entry.Name)
 					e.bytes += len(candidate) + 1
 					if e.bytes > maxExpansionBytes {
@@ -390,6 +417,29 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 	}
 	sort.Strings(prefixes)
 	return prefixes, nil
+}
+
+// Git wildcards and C-locale shell patterns operate on bytes. A private-use
+// rune per non-ASCII byte keeps wildcard width, character classes and case
+// conversions byte-oriented, even when the input contains valid UTF-8.
+func patternBytes(value string) string {
+	for i := range len(value) {
+		if value[i] < utf8.RuneSelf {
+			continue
+		}
+		var escaped strings.Builder
+		escaped.Grow(len(value))
+		escaped.WriteString(value[:i])
+		for _, b := range []byte(value[i:]) {
+			if b < utf8.RuneSelf {
+				escaped.WriteByte(b)
+			} else {
+				escaped.WriteRune(0xE000 + rune(b))
+			}
+		}
+		return escaped.String()
+	}
+	return value
 }
 
 func literalPattern(pattern string) (string, bool) {
@@ -409,6 +459,7 @@ func literalPattern(pattern string) (string, bool) {
 func shellPattern(pattern string) string {
 	var result strings.Builder
 	inClass, first := false, false
+	bracketsPossible := true
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
 		switch {
@@ -418,13 +469,44 @@ func shellPattern(pattern string) string {
 			result.WriteByte(pattern[i])
 			first = false
 		case c == '[' && !inClass:
+			// An unclosed [ is literal. Wildcards after it still match.
+			// Stop looking for a closing bracket after the first miss
+			// to avoid rescanning a long run of unmatched brackets.
+			start := i + 1
+			negated := start < len(pattern) && (pattern[start] == '!' || pattern[start] == '^')
+			if negated {
+				start++
+			}
+			if start < len(pattern) && pattern[start] == ']' {
+				start++ // A leading ] belongs to the class.
+			}
+			if !bracketsPossible || caseClassEnd(pattern, start) < 0 {
+				bracketsPossible = false
+				result.WriteString("\\[")
+				continue
+			}
 			result.WriteByte(c)
 			inClass, first = true, true
-			if i+1 < len(pattern) && (pattern[i+1] == '!' || pattern[i+1] == '^') {
+			if negated {
 				i++
 				result.WriteByte('^')
 			}
 		default:
+			// In C and C.UTF-8 a single-character collating symbol
+			// or equivalence class represents just that character.
+			if inClass && c == '[' && i+4 < len(pattern) && (pattern[i+1] == '=' || pattern[i+1] == '.') {
+				r, width := utf8.DecodeRuneInString(pattern[i+2:])
+				end := i + 2 + width
+				if end+1 < len(pattern) && pattern[end] == pattern[i+1] && pattern[end+1] == ']' {
+					if strings.ContainsRune("\\]-^[", r) {
+						result.WriteByte('\\')
+					}
+					result.WriteString(pattern[i+2 : end])
+					i = end + 1
+					first = false
+					continue
+				}
+			}
 			if inClass && c == '[' && strings.HasPrefix(pattern[i:], "[:") {
 				// Character class names have at most six bytes. Limit the
 				// search so a malformed class cannot repeatedly scan a large

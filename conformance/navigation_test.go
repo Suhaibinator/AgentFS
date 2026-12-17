@@ -68,8 +68,7 @@ func TestNavigationDialectConformance(t *testing.T) {
 	}
 }
 
-// Tree renders a project-specific format with line-drawing characters and no
-// summary footer. Check its exact output through the shell.
+// Request UTF-8 line drawing without a summary in these navigation cases.
 func TestTreeNavigation(t *testing.T) {
 	ctx := context.Background()
 	filesystem, err := vfs.Open(vfs.NewState(), nil)
@@ -86,9 +85,9 @@ func TestTreeNavigation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ script, want string }{
-		{"tree -ad -L 2 dir//sub/../", "dir//sub/../\n├── .secret\n│   └── inner\n└── sub\n"},
-		{"cd dir/sub && tree -L 1 ../.secret", "../.secret\n└── inner\n"},
-		{"tree -d dir", "dir\n└── sub\n"},
+		{"tree --noreport -ad -L 2 dir//sub/../", "dir//sub/../\n├── .secret\n│   └── inner\n└── sub\n"},
+		{"cd dir/sub && tree --noreport -L 1 ../.secret", "../.secret\n└── inner\n"},
+		{"tree --noreport -d dir", "dir\n└── sub\n"},
 	} {
 		t.Run(tc.script, func(t *testing.T) {
 			filesystem.State.Cwd = "/"
@@ -129,7 +128,7 @@ func TestPathAliasConformance(t *testing.T) {
 func TestTreeUnixConformance(t *testing.T) {
 	for _, args := range []string{"-L 1 .", "-ad -L 2 dir", "-d dir", "dir//sub/../"} {
 		t.Run(args, func(t *testing.T) {
-			compareWith(t, "tree "+args, "tree --noreport --charset UTF-8 -n -N "+args, nil)
+			compare(t, "tree --noreport --charset UTF-8 -n -N "+args)
 		})
 	}
 }

@@ -262,8 +262,8 @@ func TestMountedLinkCopyLowercase(t *testing.T) {
 	compareFixtures(t, script, reference, nil, true)
 }
 
-// Working-tree commands can manipulate the link entry, but the virtual
-// filesystem never resolves it to another path.
+// Text operands can follow links inside the mount. Editing commands cannot
+// use a link to redirect an operation to a different virtual path.
 func TestMountedDirectoryLinkTraversalBoundary(t *testing.T) {
 	ctx := context.Background()
 	provider := scm.NewMemory()
@@ -286,7 +286,14 @@ func TestMountedDirectoryLinkTraversalBoundary(t *testing.T) {
 	if err := filesystem.Chdir(ctx, "/project"); err != nil {
 		t.Fatal(err)
 	}
-	for _, script := range []string{"cd link", "cat link/child", "cp link/child copied", "rm -r link/child"} {
+	for script, want := range map[string]string{"cat link/child": "original", "cat <link/child": "original", "rg original link/child": "original\n", "grep original link/child": "original\n"} {
+		var stdout, stderr bytes.Buffer
+		status, err := shell.New().Run(ctx, filesystem, script, &stdout, &stderr)
+		if err != nil || status != 0 || stdout.String() != want || stderr.Len() != 0 {
+			t.Errorf("%s: status=%d err=%v stdout=%q stderr=%q", script, status, err, stdout.String(), stderr.String())
+		}
+	}
+	for _, script := range []string{"cd link", "cp link/child copied", "rm -r link/child", "echo overwrite >link/child"} {
 		t.Run(script, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			status, err := shell.New().Run(ctx, filesystem, script, &stdout, &stderr)

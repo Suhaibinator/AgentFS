@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -163,11 +164,11 @@ func (v view) relative(p string) string {
 func (v view) remoteDir(ctx context.Context, relative string) ([]scm.Entry, error) {
 	entries, err := v.provider().ReadDir(ctx, v.mount.Repository, v.mount.Commit, relative)
 	if err != nil {
-		return nil, err
+		return nil, readFailure(ctx, err)
 	}
 	for _, e := range entries {
 		if err := scm.ValidateEntryName(e.Name); err != nil {
-			return nil, err
+			return nil, readFailure(ctx, err)
 		}
 	}
 	return entries, nil
@@ -191,7 +192,7 @@ func (v view) remoteStat(ctx context.Context, p string) (scm.Entry, error) {
 		}
 		child, found, err := scm.LookupEntry(ctx, v.provider(), v.mount.Repository, v.mount.Commit, dir, part)
 		if err != nil {
-			return scm.Entry{}, err
+			return scm.Entry{}, readFailure(ctx, err)
 		}
 		if !found {
 			return scm.Entry{}, pathErr("stat", p, fs.ErrNotExist)
@@ -251,13 +252,13 @@ func (f *FS) stat(ctx context.Context, p string, working bool) (scm.Entry, error
 	}
 	if e, ok := deviceEntry(a); ok {
 		if directoryOperand(p) && !e.Mode.IsDir() {
-			return scm.Entry{}, pathErr("stat", p, errors.New("not a directory"))
+			return scm.Entry{}, pathErr("stat", p, syscall.ENOTDIR)
 		}
 		return e, nil
 	}
 	e, _, err := f.view(a, working).lookup(ctx, a)
 	if err == nil && directoryOperand(p) && !e.Mode.IsDir() {
-		return scm.Entry{}, pathErr("stat", p, errors.New("not a directory"))
+		return scm.Entry{}, pathErr("stat", p, syscall.ENOTDIR)
 	}
 	return e, err
 }
@@ -288,7 +289,10 @@ func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([
 		return nil, err
 	}
 	if directoryOperand(p) && !e.Mode.IsDir() {
-		return nil, pathErr("read", p, errors.New("not a directory"))
+		return nil, pathErr("read", p, syscall.ENOTDIR)
+	}
+	if e.Mode.IsDir() {
+		return nil, pathErr("read", p, syscall.EISDIR)
 	}
 	if !e.Mode.IsRegular() && !(allowLink && e.Mode.Type() == fs.ModeSymlink) {
 		return nil, pathErr("read", a, errors.New("not a regular file"))
@@ -296,7 +300,8 @@ func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([
 	if ref != "" {
 		return bytes.Clone(f.State.Blobs[ref]), nil
 	}
-	return v.provider().ReadFile(ctx, v.mount.Repository, v.mount.Commit, v.relative(a))
+	data, err := v.provider().ReadFile(ctx, v.mount.Repository, v.mount.Commit, v.relative(a))
+	return data, readFailure(ctx, err)
 }
 
 func (f *FS) ReadFile(ctx context.Context, p string) ([]byte, error) {
@@ -353,7 +358,7 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 		null, _ := deviceEntry(NullDevice)
 		return []scm.Entry{null}, nil
 	case NullDevice:
-		return nil, pathErr("readdir", a, errors.New("not a directory"))
+		return nil, pathErr("readdir", a, syscall.ENOTDIR)
 	}
 	v := f.view(a, working)
 	local := v.localNode(a)
@@ -361,7 +366,7 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	case Delete:
 		return nil, pathErr("readdir", a, fs.ErrNotExist)
 	case File:
-		return nil, pathErr("readdir", a, errors.New("not a directory"))
+		return nil, pathErr("readdir", a, syscall.ENOTDIR)
 	}
 
 	start, useRemote := v.directoryLayers(a)
@@ -380,7 +385,7 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 		case statErr != nil && (local.Kind == "" || !errors.Is(statErr, fs.ErrNotExist)):
 			return nil, statErr
 		case local.Kind == "":
-			return nil, pathErr("readdir", a, errors.New("not a directory"))
+			return nil, pathErr("readdir", a, syscall.ENOTDIR)
 		}
 	} else if local.Kind == "" {
 		return nil, pathErr("readdir", a, fs.ErrNotExist)
@@ -421,7 +426,7 @@ func (f *FS) requireDirectory(ctx context.Context, p string, working bool) error
 		return err
 	}
 	if !e.Mode.IsDir() {
-		return pathErr("open directory", p, errors.New("not a directory"))
+		return pathErr("open directory", p, syscall.ENOTDIR)
 	}
 	return nil
 }

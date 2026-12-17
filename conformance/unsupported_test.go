@@ -19,10 +19,10 @@ func TestUnsupportedShellCommands(t *testing.T) {
 	for _, tc := range []struct {
 		name, script, reason, alternative string
 	}{
-		{"argument expansion", "xargs cat", "xargs", "pipeline"},
-		{"column processing", "awk '{print $1}' a.txt", "awk", "grep"},
-		{"column selection", "cut -c 1 a.txt", "cut", "sed"},
-		{"file comparison", "diff a.txt b.txt", "diff", "git diff"},
+		{"argument expansion", "xargs cat", "xargs", "command not found"},
+		{"column processing", "awk '{print $1}' a.txt", "awk", "command not found"},
+		{"column selection", "cut -c 1 a.txt", "cut", "command not found"},
+		{"file comparison", "diff a.txt b.txt", "diff", "command not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireShellRejection(t, tc.script, 127, tc.reason, tc.alternative)
@@ -87,8 +87,8 @@ func TestUnsupportedCommandOptions(t *testing.T) {
 		{"head --afs-unknown a.txt", "-n"},
 		{"sort --afs-unknown a.txt", "-r"},
 		{"wc --afs-unknown a.txt", "-l"},
-		{"grep --afs-unknown alpha a.txt", "grep ["},
-		{"rg --afs-unknown alpha a.txt", "rg --help"},
+		{"grep --afs-unknown alpha a.txt", "Usage: grep"},
+		{"rg --afs-unknown alpha a.txt", "unrecognized flag"},
 		{"git --afs-unknown status", "git status"},
 		{"git status --afs-unknown", "--short"},
 		{"git diff --afs-unknown", "--cached"},
@@ -103,7 +103,7 @@ func TestUnsupportedCommandOptions(t *testing.T) {
 func TestRipgrepNewlinePatternStatus(t *testing.T) {
 	t.Run("escaped newline", func(t *testing.T) {
 		script := `rg -e '\x0A' b.txt`
-		requireShellRejection(t, script, 2, "newline", "-e PATTERN")
+		requireShellRejection(t, script, 2, "literal", "--multiline")
 		compare(t, script+`
 echo "$?"`)
 	})

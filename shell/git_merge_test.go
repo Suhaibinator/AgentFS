@@ -68,12 +68,14 @@ func TestGitShowMergeCombinedDiff(t *testing.T) {
 		})
 	// Git 2.47.3 and 2.54.0 print these patches, with index lines.
 	want := `diff --cc added
+index 0000000,0000000..3e75765
 new file mode 100644
 --- /dev/null
 +++ b/added
 @@@ -1,0 -1,0 +1,1 @@@
 ++new
 diff --cc f
+index 7142834,8f673ff..08b9530
 --- a/f
 +++ b/f
 @@@ -1,6 -1,6 +1,6 @@@
@@ -86,12 +88,14 @@ diff --cc f
   d
   e
 diff --cc file.txt
+index df967b9,df967b9..0000000
 deleted file mode 100644,100644
 --- a/file.txt
 +++ /dev/null
 @@@ -1,1 -1,1 +1,0 @@@
 --base
 diff --cc nl
+index 206b378,1b32298..9e693d8
 --- a/nl
 +++ b/nl
 @@@ -1,2 -1,2 +1,2 @@@

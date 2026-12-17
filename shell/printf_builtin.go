@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // A field can add padding without consuming an input of comparable size.
@@ -62,7 +63,11 @@ func (p *printfRun) format(ctx context.Context, format string) (bool, error) {
 		var stop bool
 		switch format[0] {
 		case '\\':
-			output, consumed, _ = printfEscape(format, false)
+			var err error
+			output, consumed, _, err = p.escape(format, false)
+			if err != nil {
+				return false, err
+			}
 		case '%':
 			if strings.HasPrefix(format, "%%") {
 				output, consumed = "%", 2
@@ -173,13 +178,14 @@ func (p *printfRun) render(ctx context.Context, f printfField) (string, bool, er
 	case 's':
 		return f.text(value), false, nil
 	case 'c':
-		if len(value) > 0 {
-			value = value[:1]
+		if value == "" {
+			value = "\x00"
 		}
+		value = value[:1]
 		f.precision = -1
 		return f.text(value), false, nil
 	case 'b':
-		decoded, stop, err := printfEscapedOperand(ctx, value)
+		decoded, stop, err := p.escapedOperand(ctx, value)
 		return f.text(decoded), stop, err
 	default:
 		n, err := p.number(value, f.verb != 'd' && f.verb != 'i')
@@ -210,6 +216,11 @@ func (p *printfRun) number(raw string, unsigned bool) (uint64, error) {
 		if len(raw) == 1 {
 			return 0, nil
 		}
+		if p.utf8Locale() {
+			if r, width := utf8.DecodeRuneInString(raw[1:]); width > 1 {
+				return uint64(r), nil
+			}
+		}
 		return uint64(raw[1]), nil
 	}
 	s := strings.TrimLeft(raw, " \t\r\n\v\f")
@@ -218,23 +229,53 @@ func (p *printfRun) number(raw string, unsigned bool) (uint64, error) {
 		s = s[1:]
 	}
 	base := 10
-	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+	switch {
+	case strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X"):
 		base, s = 16, s[2:]
-	} else if len(s) > 1 && s[0] == '0' {
+	case strings.HasPrefix(s, "0b") || strings.HasPrefix(s, "0B"):
+		base, s = 2, s[2:]
+	case len(s) > 1 && s[0] == '0':
 		base = 8
 	}
-	value, err := strconv.ParseUint(s, base, 64)
-	const maxSigned = uint64(1<<63 - 1)
-	limit := maxSigned
+
+	// Bash's strtoimax/strtoumax conversions keep the valid prefix of a
+	// malformed number. Range errors clamp the value but do not set $?.
+	end := 0
+	for end < len(s) {
+		digit := strings.IndexByte("0123456789abcdef", s[end])
+		if digit < 0 && s[end] >= 'A' && s[end] <= 'F' {
+			digit = int(s[end]-'A') + 10
+		}
+		if digit < 0 || digit >= base {
+			break
+		}
+		end++
+	}
+	value, err := strconv.ParseUint(s[:end], base, 64)
+	limit := uint64(1<<63 - 1)
 	if negative {
 		limit++
 	}
-	if err != nil || !unsigned && value > limit {
-		p.status = 1
-		return 0, writeText(p.call.Stderr, fmt.Sprintf("printf: %s: invalid number\n", raw))
+	overflow := end > 0 && err != nil
+	if !unsigned && value > limit {
+		value, overflow = limit, true
 	}
-	if negative {
+	if negative && !(unsigned && overflow) {
 		value = -value
+	}
+	line := max(1, p.call.line)
+	switch {
+	case end == 0 || end != len(s):
+		p.status = 1
+		kind := ""
+		if strings.HasPrefix(raw, "0x") {
+			kind = "hex "
+		} else if len(raw) > 1 && raw[0] == '0' && raw[1] >= '0' && raw[1] <= '9' {
+			kind = "octal "
+		}
+		return value, writeText(p.call.Stderr, fmt.Sprintf("bash: line %d: printf: %s: invalid %snumber\n", line, raw, kind))
+	case overflow:
+		return value, writeText(p.call.Stderr, fmt.Sprintf("bash: line %d: printf: warning: %s: Numerical result out of range\n", line, raw))
 	}
 	return value, nil
 }
@@ -243,7 +284,7 @@ func (f printfField) text(s string) string {
 	if f.precision >= 0 && len(s) > f.precision {
 		s = s[:f.precision]
 	}
-	return f.pad("", s, strings.Contains(f.flags, "0"))
+	return f.pad("", s, false)
 }
 
 func (f printfField) integer(n uint64) string {
@@ -296,44 +337,59 @@ func (f printfField) pad(prefix, value string, zeros bool) string {
 	return strings.Repeat(" ", padding) + prefix + value
 }
 
-func printfEscapedOperand(ctx context.Context, s string) (string, bool, error) {
+func (p *printfRun) escapedOperand(ctx context.Context, s string) (string, bool, error) {
 	var out strings.Builder
+	// In the C locale, re-escaping a non-ASCII code point can produce
+	// more bytes than its original spelling (for example, \u80).
+	appendText := func(text string) error {
+		if len(text) > maxPrintfFieldBytes-out.Len() {
+			return fmt.Errorf("%w: printf field exceeds %d bytes", ErrIntermediateLimit, maxPrintfFieldBytes)
+		}
+		out.WriteString(text)
+		return nil
+	}
 	for len(s) > 0 {
 		if err := ctx.Err(); err != nil {
 			return "", false, err
 		}
-		i := strings.IndexByte(s, '\\')
-		if i < 0 {
-			out.WriteString(s)
+		literal, _, escaped := strings.Cut(s, "\\")
+		if err := appendText(literal); err != nil {
+			return "", false, err
+		}
+		if !escaped {
 			break
 		}
-		out.WriteString(s[:i])
-		escaped, size, stop := printfEscape(s[i:], true)
+		value, size, stop, err := p.escape(s[len(literal):], true)
+		if err != nil {
+			return "", false, err
+		}
 		if stop {
 			return out.String(), true, nil
 		}
-		out.WriteString(escaped)
-		s = s[i+size:]
+		if err := appendText(value); err != nil {
+			return "", false, err
+		}
+		s = s[len(literal)+size:]
 	}
 	return out.String(), false, nil
 }
 
 // printf octal escapes accept three digits, with an optional leading zero
 // inside a %b operand. Only %b treats \c as an early end to the command.
-func printfEscape(s string, operand bool) (string, int, bool) {
+func (p *printfRun) escape(s string, operand bool) (string, int, bool, error) {
 	if len(s) == 1 {
-		return s, 1, false
+		return s, 1, false, nil
 	}
 	switch ch := s[1]; {
 	case !operand && ch == '%':
 		// A backslash does not quote a conversion in the format. Leave the
 		// percent for the format scanner.
-		return s[:1], 1, false
+		return s[:1], 1, false, nil
 	case ch == 'c':
 		if operand {
-			return "", 2, true
+			return "", 2, true, nil
 		}
-		return s[:2], 2, false
+		return s[:2], 2, false, nil
 	case ch >= '0' && ch <= '7':
 		end, limit := 1, 4
 		if operand && ch == '0' {
@@ -344,16 +400,65 @@ func printfEscape(s string, operand bool) (string, int, bool) {
 			value = value*8 + (s[end] - '0')
 			end++
 		}
-		return string([]byte{value}), end, false
-	case ch == 'x':
+		return string([]byte{value}), end, false, nil
+	case ch == 'x' || ch == 'u' || ch == 'U':
+		limit := 2
+		if ch == 'u' {
+			limit = 4
+		} else if ch == 'U' {
+			limit = 8
+		}
 		end := 2
-		for end < len(s) && end < 4 && strings.IndexByte("0123456789abcdefABCDEF", s[end]) >= 0 {
+		for end < len(s) && end < 2+limit && strings.IndexByte("0123456789abcdefABCDEF", s[end]) >= 0 {
 			end++
 		}
-		escaped, _ := echoEscapes(s[:end])
-		return escaped, end, false
+		if end == 2 {
+			name := "unicode"
+			if ch == 'x' {
+				name = "hex"
+			}
+			err := writeText(p.call.Stderr, fmt.Sprintf("bash: line %d: printf: missing %s digit for %s\n", max(1, p.call.line), name, s[:2]))
+			return s[:2], 2, false, err
+		}
+		value, _ := strconv.ParseUint(s[2:end], 16, 32)
+		if ch == 'x' {
+			return string([]byte{byte(value)}), end, false, nil
+		}
+		return p.unicodeEscape(rune(value)), end, false, nil
 	default:
 		escaped, _ := echoEscapes(s[:2])
-		return escaped, 2, false
+		return escaped, 2, false, nil
 	}
+}
+
+func (p *printfRun) utf8Locale() bool {
+	return p.call.FS == nil || usesUTF8Locale(p.call.FS.State.Env)
+}
+
+func (p *printfRun) unicodeEscape(r rune) string {
+	switch {
+	case r < 0:
+		return ""
+	case r >= utf8.RuneSelf && !p.utf8Locale():
+		// In the C locale Bash re-escapes non-ASCII values.
+		if r <= 0xffff {
+			return fmt.Sprintf(`\u%04X`, r)
+		}
+		return fmt.Sprintf(`\U%08X`, r)
+	case utf8.ValidRune(r):
+		return string(r)
+	}
+	// Bash's encoder also emits byte sequences for surrogate values and
+	// historical 31-bit code points, which Go would replace with U+FFFD.
+	width := 3
+	for int64(r) >= 1<<(5*width+1) {
+		width++
+	}
+	var data [6]byte
+	for i := width - 1; i > 0; i-- {
+		data[i] = 0x80 | byte(r)&0x3f
+		r >>= 6
+	}
+	data[0] = 0xff<<(8-width) | byte(r)
+	return string(data[:width])
 }

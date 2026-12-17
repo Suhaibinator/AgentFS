@@ -2,23 +2,18 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
-
-type ripgrepIgnoreError struct {
-	err error
-}
-
-func (e *ripgrepIgnoreError) Error() string { return e.err.Error() }
-func (e *ripgrepIgnoreError) Unwrap() error { return e.err }
 
 // ignoreRule is one gitignore-style pattern from an ignore file in dir.
 type ignoreRule struct {
@@ -57,45 +52,72 @@ func (s ignoreRules) excludes(name string, isDir bool) bool {
 	return ignoredPath(s[path.Dir(name)], name, isDir)
 }
 
-// readIgnoreFile parses the ignore file described by entry in dir. Only
-// regular files are read; a symlinked ignore file is reported as unsupported.
-// A leading UTF-8 byte order mark, which some Windows tools write, is not part
-// of the first pattern: Git skips one, and ripgrep 15, when ripgrep is set,
-// skips any number of them.
-func readIgnoreFile(ctx context.Context, filesystem *vfs.FS, dir string, entry scm.Entry, ripgrep bool) ([]ignoreRule, error) {
-	filename := path.Join(dir, entry.Name)
-	if entry.Mode.Type() == fs.ModeSymlink {
-		return nil, fmt.Errorf("symlinked ignore file %q is unsupported", filename)
-	}
-	data, err := filesystem.ReadFile(ctx, filename)
-	if err != nil {
-		return nil, fmt.Errorf("cannot check ignore file %q: %w", filename, err)
-	}
-	content := strings.TrimPrefix(string(data), utf8BOM)
-	if ripgrep {
-		content = strings.TrimLeft(content, utf8BOM)
-	}
-	rules, err := parseIgnoreFile(dir, content)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read ignore file %q: %w", filename, err)
+// Ripgrep keeps valid rules when a file also contains malformed globs.
+// Report all diagnostics for one file together, with a single rg prefix.
+func (o *textSearch) ignoreRules(dir, display, content string, fold, parent bool) ([]ignoreRule, error) {
+	var warnings strings.Builder
+	rules := parseIgnoreFile(dir, content, fold, func(line int, pattern string, problem error) {
+		if warnings.Len() != 0 {
+			warnings.WriteByte('\n')
+		}
+		fmt.Fprintf(&warnings, "%s: line %d: error parsing glob '%s': %s", display, line, pattern, problem)
+	})
+	if warnings.Len() != 0 {
+		return rules, o.ignoreDiagnostic(warnings.String(), parent)
 	}
 	return rules, nil
 }
 
 // isIgnoreFile reports whether entry is an ignore file to read: a regular
-// file or a symlink, which readIgnoreFile rejects.
+// file or a symlink.
 func isIgnoreFile(entry scm.Entry) bool {
 	return entry.Mode.IsRegular() || entry.Mode.Type() == fs.ModeSymlink
+}
+
+// Command-line ignore files have lower precedence than repository rules.
+// Their patterns are relative to the current working directory, including
+// when a file is stored elsewhere. --no-ignore-files disables only these.
+func (o *textSearch) loadIgnoreFiles(ctx context.Context, c *Call) error {
+	if o.noFiles {
+		return nil
+	}
+	for _, name := range o.ignoreFiles {
+		data, err := readTextFile(ctx, c.FS, name)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				return searchDiagnostic(true, false, name, err)
+			}
+			if err := o.ignoreDiagnostic(searchDiagnostic(true, false, name, err).Error(), false); err != nil {
+				return err
+			}
+			continue
+		}
+		rules, err := o.ignoreRules(c.FS.State.Cwd, name, string(data), false, false)
+		if err != nil {
+			return err
+		}
+		o.extraRules = append(o.extraRules, rules...)
+	}
+	return nil
 }
 
 // ripgrepIgnoreReadDir lists directories for a ripgrep traversal of target
 // and leaves out entries that ignore files in the directory or its parents
 // exclude. An explicit file argument never calls this reader.
-func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Context, string) ([]scm.Entry, error) {
+func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch) func(context.Context, string, string) ([]scm.Entry, error) {
 	gitDirs := make(map[string]bool)
-	type families [len(ignoreFileNames)][]ignoreRule
+	// From lowest to highest priority: explicit files, Git exclusions,
+	// .gitignore, .ignore and .rgignore.
+	type families [2 + len(ignoreFileNames)][]ignoreRule
 	rules := make(map[string]families)
-	load := func(ctx context.Context, dir string, entries []scm.Entry) error {
+	load := func(ctx context.Context, dir, resolved, display string, entries []scm.Entry, parent bool) error {
+		if options.noIgnore {
+			rules[dir] = families{0: options.extraRules}
+			return nil
+		}
 		_, _, mounted := filesystem.MountFor(dir)
 		byName := make(map[string]scm.Entry, len(entries))
 		for _, entry := range entries {
@@ -108,13 +130,26 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 		if dir != "/" {
 			inherited = rules[path.Dir(dir)]
 		}
+		inherited[0] = options.extraRules
+		if git, ok := byName[".git"]; ok && git.Mode.IsDir() && !options.noVCS && !options.noExclude {
+			data, err := readTextFile(ctx, filesystem, path.Join(resolved, ".git/info/exclude"))
+			if err == nil {
+				inherited[1], err = options.ignoreRules(dir, strings.TrimSuffix(display, "/")+"/.git/info/exclude", string(data), options.foldIgnore, parent)
+			}
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
 		for index, name := range ignoreFileNames {
+			if name == ".gitignore" && options.noVCS || name != ".gitignore" && options.noDot {
+				continue
+			}
 			entry, ok := byName[name]
 			if !ok || !isIgnoreFile(entry) {
 				continue
 			}
 			if name == ".gitignore" {
-				isRepo := mounted
+				isRepo := mounted || options.noRequireGit
 				for parent := dir; !isRepo; parent = path.Dir(parent) {
 					isRepo = gitDirs[parent]
 					if parent == "/" {
@@ -125,25 +160,31 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 					continue
 				}
 			}
-			parsed, err := readIgnoreFile(ctx, filesystem, dir, entry, true)
+			data, err := readTextFile(ctx, filesystem, path.Join(resolved, name))
 			if err != nil {
-				return &ripgrepIgnoreError{fmt.Errorf("%w. Use rg --no-ignore to search without ignore rules", err)}
+				return err
+			}
+			// Ripgrep 15 strips leading UTF-8 byte order marks.
+			content := strings.TrimLeft(string(data), utf8BOM)
+			parsed, err := options.ignoreRules(dir, strings.TrimSuffix(display, "/")+"/"+name, content, options.foldIgnore, parent)
+			if err != nil {
+				return err
 			}
 			if len(parsed) > 0 {
-				inherited[index] = slices.Concat(inherited[index], parsed)
+				inherited[2+index] = slices.Concat(inherited[2+index], parsed)
 			}
 		}
 		rules[dir] = inherited
 		return nil
 	}
 	root := filesystem.Abs(target)
-	return func(ctx context.Context, dir string) ([]scm.Entry, error) {
-		entries, err := filesystem.ReadDir(ctx, dir)
+	return func(ctx context.Context, dir, resolved string) ([]scm.Entry, error) {
+		entries, err := filesystem.ReadDir(ctx, resolved)
 		if err != nil {
 			return nil, err
 		}
 		abs := filesystem.Abs(dir)
-		if abs == root {
+		if abs == root && !options.noIgnore && !options.noParent {
 			// Ignore files in the parents of the search root also apply.
 			var ancestors []string
 			for parent := abs; parent != "/"; {
@@ -153,31 +194,21 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 			for _, parent := range slices.Backward(ancestors) {
 				parentEntries, err := filesystem.ReadDir(ctx, parent)
 				if err != nil {
-					return nil, &ripgrepIgnoreError{fmt.Errorf("cannot check ignore files in %q: %w. Use rg --no-ignore to search without ignore rules", parent, err)}
+					return nil, err
 				}
-				if err := load(ctx, parent, parentEntries); err != nil {
+				if err := load(ctx, parent, parent, parent, parentEntries, true); err != nil {
 					return nil, err
 				}
 			}
 		}
-		if err := load(ctx, abs, entries); err != nil {
+		if err := load(ctx, abs, filesystem.Abs(resolved), dir, entries, false); err != nil {
 			return nil, err
 		}
 		effective := rules[abs]
-		if !slices.ContainsFunc(effective[:], func(rules []ignoreRule) bool { return len(rules) > 0 }) {
-			return entries, nil
-		}
-		kept := make([]scm.Entry, 0, len(entries))
+		kept := entries[:0]
 		for _, entry := range entries {
 			name := path.Join(abs, entry.Name)
-			excluded := false
-			for _, family := range slices.Backward(effective[:]) {
-				if ignored, matched := ignoreDecision(family, name, entry.Mode.IsDir()); matched {
-					excluded = ignored
-					break
-				}
-			}
-			if !excluded {
+			if options.visible(filesystem.State.Cwd, name, entry.Mode.IsDir(), effective[:]) {
 				kept = append(kept, entry)
 			}
 		}
@@ -209,9 +240,17 @@ func ignoreDecision(rules []ignoreRule, name string, isDir bool) (ignored, match
 // parseIgnoreFile reads gitignore syntax: comments, negation with !, a
 // trailing / for directories, and globs anchored to the file's directory
 // when they contain a slash before their end.
-func parseIgnoreFile(dir, content string) ([]ignoreRule, error) {
+// Git skips invalid rules silently. Ripgrep also accepts brace alternatives
+// and reports each malformed rule via warn.
+func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, error)) []ignoreRule {
+	translate := ignoreGlob
+	if warn != nil {
+		translate = overrideGlob
+	}
+	number := 0
 	var rules []ignoreRule
 	for line := range strings.SplitSeq(content, "\n") {
+		number++
 		line = strings.TrimSuffix(line, "\r")
 		// Trailing spaces are ignored unless escaped with a backslash.
 		for strings.HasSuffix(line, " ") && !strings.HasSuffix(line, "\\ ") {
@@ -233,19 +272,29 @@ func parseIgnoreFile(dir, content string) ([]ignoreRule, error) {
 			continue
 		}
 		anchored := strings.Contains(line, "/")
-		expression, err := ignoreGlob(strings.TrimPrefix(line, "/"))
+		expression, err := translate(strings.TrimPrefix(line, "/"))
 		if err != nil {
-			return nil, err
+			if warn != nil {
+				warn(number, line, err)
+			}
+			continue
 		}
 		if !anchored {
 			expression = "(?:.*/)?" + expression
 		}
-		if rule.pattern, err = regexp.Compile("^" + expression + "$"); err != nil {
-			return nil, err
+		flags := "(?s)"
+		if fold {
+			flags = "(?si)"
+		}
+		if rule.pattern, err = regexp.Compile(flags + "^" + expression + "$"); err != nil {
+			if warn != nil {
+				warn(number, line, errors.New("invalid glob"))
+			}
+			continue
 		}
 		rules = append(rules, rule)
 	}
-	return rules, nil
+	return rules
 }
 
 // ignoreGlob translates a gitignore glob into a Go regular expression that
@@ -276,6 +325,9 @@ func ignoreGlob(glob string) (string, error) {
 				body = "^" + body[1:]
 			}
 			class, _, err := posixBracket("["+body+"]", 0, false)
+			if r, ok := errors.AsType[reversedRange](err); ok {
+				return "", fmt.Errorf("invalid range; '%c' > '%c'", r.low, r.high)
+			}
 			if err != nil {
 				return "", err
 			}
@@ -283,9 +335,13 @@ func ignoreGlob(glob string) (string, error) {
 			i = end - 1
 		case c == '\\' && i+1 < len(glob):
 			i++
-			out.WriteString(regexp.QuoteMeta(string(glob[i])))
+			_, size := utf8.DecodeRuneInString(glob[i:])
+			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
+			i += size - 1
 		default:
-			out.WriteString(regexp.QuoteMeta(string(c)))
+			_, size := utf8.DecodeRuneInString(glob[i:])
+			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
+			i += size - 1
 		}
 	}
 	return out.String(), nil

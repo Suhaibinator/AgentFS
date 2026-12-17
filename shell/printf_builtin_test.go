@@ -17,7 +17,7 @@ func TestPrintfBuiltin(t *testing.T) {
 	}{
 		{"format reused", []string{`%s\n`, "a", "b"}, "a\nb\n", 0},
 		{"newlines only", []string{`a\nb\n`}, "a\nb\n", 0},
-		{"missing values", []string{`[%s|%d|%c]`}, "[|0|]", 0},
+		{"missing values", []string{`[%s|%d|%c]`}, "[|0|\x00]", 0},
 		{"percent and excess args", []string{`%% \045s`, "unused"}, "% %s", 0},
 		{"backslash before conversion", []string{`a\%s`, "sample"}, `a\sample`, 0},
 		{"escaped operand", []string{`%b`, `\141\0142\t\000\n`}, "ab\t\x00\n", 0},
@@ -25,7 +25,7 @@ func TestPrintfBuiltin(t *testing.T) {
 		{"literal format stop escape", []string{`\c%s`, "x"}, `\cx`, 0},
 		{"integer conversions", []string{`%i/%u/%o/%x/%X`, "0x12", "-1", "010", "15", "15"}, "18/18446744073709551615/10/f/F", 0},
 		{"flags and precision", []string{`%#08x|%+05d|%.0d|%#.0o|%*.*s`, "17", "2", "0", "0", "-5", "2", "abc"}, "0x000011|+0002||0|ab   ", 0},
-		{"invalid number continues", []string{`%d %s`, "4oops", "next"}, "0 next", 1},
+		{"invalid number continues", []string{`%d %s`, "4oops", "next"}, "4 next", 1},
 		{"dash leading format", []string{"--", "-%s", "text"}, "-text", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -63,5 +63,16 @@ func TestPrintfRespectsContext(t *testing.T) {
 	err := printfBuiltin(ctx, &Call{Args: []string{"%s", "text"}, Stdout: &out})
 	if !errors.Is(err, context.Canceled) || out.Len() != 0 {
 		t.Fatalf("printf wrote %q with error %v", &out, err)
+	}
+}
+
+func TestPrintfBoundsReescapedUnicode(t *testing.T) {
+	ws := syntaxWorkspace(t)
+	ws.State.Env["LC_ALL"] = "C"
+	var out, diagnostics bytes.Buffer
+	input := strings.Repeat("a", maxPrintfFieldBytes-4) + `\u80`
+	err := printfBuiltin(t.Context(), &Call{FS: ws, Args: []string{"%b", input}, Stdout: &out, Stderr: &diagnostics})
+	if !errors.Is(err, ErrIntermediateLimit) || out.Len() != 0 {
+		t.Fatalf("overflowing escape wrote %d bytes with error %v", out.Len(), err)
 	}
 }
