@@ -152,8 +152,10 @@ type oracleCase struct {
 	links             bool
 	files             []extraFile
 	exactStatus       bool
-	scratchOnly       bool
-	utf8              bool
+	// linuxMatrix compares exact diagnostics and status across cache states.
+	linuxMatrix bool
+	scratchOnly bool
+	utf8        bool
 	// bash runs the reference under /bin/bash instead of /bin/sh, for shell
 	// language behavior where AgentFS follows bash and the POSIX-mode sh
 	// (bash with xpg_echo on macOS, dash on Linux) differs, such as echo.
@@ -262,6 +264,12 @@ func runOracle(t *testing.T, c oracleCase) {
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 			t.Fatal(err)
 		}
+		// Parent modes must not depend on the developer's umask.
+		for dir := filepath.Dir(p); dir != root; dir = filepath.Dir(dir) {
+			if err := os.Chmod(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := os.WriteFile(p, []byte(f.data), f.mode); err != nil {
 			t.Fatal(err)
 		}
@@ -277,6 +285,10 @@ func runOracle(t *testing.T, c oracleCase) {
 		}
 	}
 
+	var archive oracleArchive
+	if c.linuxMatrix {
+		archive = archiveFixture(t, ctx, base, root)
+	}
 	var wantOut, wantErr capture
 	cwd, err := os.Create(filepath.Join(base, "final-cwd"))
 	if err != nil {
@@ -289,11 +301,16 @@ func runOracle(t *testing.T, c oracleCase) {
 	// shell's -f unit is 512 or 1024 bytes). A fresh process group lets the
 	// deadline stop pipeline children as well as the parent.
 	shellPath := "/bin/sh"
-	if c.bash {
+	if c.bash || c.linuxMatrix {
 		shellPath = "/bin/bash"
 	}
-	cmd := oracleCommand(t, ctx, base, shellPath, "-c",
-		"ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125\numask 022\ntrap 'command pwd >&3' EXIT\n"+reference)
+	// Keep setup on one line so Bash reports the script's own line numbers.
+	setup := "ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125; umask 022; trap 'command pwd >&3' EXIT; "
+	args := []string{"-c", setup + reference}
+	if c.linuxMatrix {
+		args = append(args, "bash")
+	}
+	cmd := oracleCommand(t, ctx, base, shellPath, args...)
 	cmd.Dir = root
 	locale := "C"
 	if c.utf8 {
@@ -373,13 +390,21 @@ func runOracle(t *testing.T, c oracleCase) {
 		t.Fatal(err)
 	}
 	// Reuse the same independent Unix observation for a scratch filesystem and a
-	// pinned repository with an overlay. Reopen each resulting JSON snapshot
+	// pinned repository with an overlay. Reopen each resulting snapshot
 	// before walking, so a passing case also checks worker-to-worker recovery.
-	for _, mounted := range []bool{false, true} {
+	modes := []string{"scratch", "mounted"}
+	if c.linuxMatrix {
+		modes = append(modes, "cold", "warm", "evicted")
+	}
+	for _, mode := range modes {
+		mounted := mode != "scratch"
 		if mounted && c.scratchOnly {
 			continue
 		}
 		virtual, providers := virtualFixtureFiles(t, ctx, mounted, links, files)
+		if mode != "scratch" && mode != "mounted" {
+			archive.install(t, ctx, mode, virtual, providers)
+		}
 		virtual.State.Env["LC_ALL"] = locale
 		var gotOut, gotErr capture
 		calls := c.calls
@@ -402,8 +427,13 @@ func runOracle(t *testing.T, c oracleCase) {
 			want, got = normalize(want), normalize(got)
 		}
 		statusDiffers := (gotStatus == 0) != (wantStatus == 0) || (c.exactStatus && gotStatus != wantStatus)
-		if got != want || statusDiffers || (wantErr.data.Len() > 0) != (gotErr.data.Len() > 0) || virtual.State.Cwd != wantCwd {
-			t.Errorf("mounted=%v %q\nUnix:    status=%d stdout=%q stderr=%q cwd=%q\nAgentFS: status=%d stdout=%q stderr=%q cwd=%q", mounted, script, wantStatus, want, wantErr.data.String(), wantCwd, gotStatus, got, gotErr.data.String(), virtual.State.Cwd)
+		diagnosticDiffers := (wantErr.data.Len() > 0) != (gotErr.data.Len() > 0)
+		if c.linuxMatrix {
+			diagnosticDiffers = rewrite(wantErr.data.String()) != gotErr.data.String()
+			statusDiffers = gotStatus != wantStatus
+		}
+		if got != want || statusDiffers || diagnosticDiffers || virtual.State.Cwd != wantCwd {
+			t.Errorf("mode=%s %q\nUnix:    status=%d stdout=%q stderr=%q cwd=%q\nAgentFS: status=%d stdout=%q stderr=%q cwd=%q", mode, script, wantStatus, want, wantErr.data.String(), wantCwd, gotStatus, got, gotErr.data.String(), virtual.State.Cwd)
 		}
 		virtual.State.Prune()
 		encoded, err := vfs.EncodeState(virtual.State, snapshotLimit)

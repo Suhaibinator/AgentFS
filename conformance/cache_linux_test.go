@@ -1,0 +1,41 @@
+package conformance
+
+import "testing"
+
+// Single-file commands keep defined ordering. Where traversal order is
+// unspecified, sort in both shells with pipefail enabled.
+func TestLinuxCacheMatrix(t *testing.T) {
+	for _, script := range []string{
+		"set -o pipefail; rg -n alpha . | sort",
+		"set -o pipefail; grep -rn alpha . | sort",
+		"rg -q alpha .",
+		"rg -v -n alpha a.txt",
+		"rg -l --hidden hidden .",
+		"rg -i 'ÉCOLE' utf8",
+		"rg -n '^alpha' bom",
+		"rg -a alpha binary",
+		"rg alpha binary",
+		"rg -F absent .",
+		"grep -rq absent .",
+		"printf 'first\\nlast\\n' | rg -n last",
+		"grep -En '^a.+a$' < a.txt > hits; cat hits",
+		"echo '*.txt' > .ignore; echo '!a.txt' > .rgignore; set -o pipefail; rg -l alpha . | sort",
+		"mkdir .git; echo 'dir' > .gitignore; rg -l delta .",
+		"rg -n delta dir; cat a.txt > saved; echo beta >> saved; grep -c beta saved",
+		"echo new > a.txt; rm b.txt; echo new > fresh; set -o pipefail; rg -n new . | sort; ls -1",
+		"rg -l delta dir; rm -r dir; mkdir dir; echo restored >dir/new; rg -n restored dir",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, links: true, files: []extraFile{
+				{name: "utf8", data: "École\n"}, {name: "bom", data: "\ufeffalpha\n"}, {name: "binary", data: "alpha\x00beta\n"},
+			}})
+		})
+	}
+}
+
+func TestLinuxCacheBetweenCalls(t *testing.T) {
+	runOracle(t, oracleCase{linuxMatrix: true, calls: []string{
+		"rg -l gamma .; echo private >a.txt; rm b.txt; echo private >fresh",
+		"cat <fresh; set -o pipefail; rg -n private . | sort; ls -1",
+	}})
+}

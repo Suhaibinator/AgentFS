@@ -18,7 +18,9 @@ exec docker run --rm --network=none --memory="${AGENTFS_LINUX_TEST_MEMORY:-3g}" 
 		head --version | head -n 1
 		sed --version | head -n 1
 		grep --version | head -n 1
-		rg --version | head -n 1
+		bash --version | head -n 1
+		rg --version
+		rg --pcre2-version
 		tree --version
 		git --version
 		unformatted=$(gofmt -l .)
