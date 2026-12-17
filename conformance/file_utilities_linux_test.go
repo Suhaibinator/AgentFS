@@ -30,3 +30,19 @@ func TestLinuxCacheFindUtilities(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxCacheMissingEditOperands(t *testing.T) {
+	for _, script := range []string{
+		"rm -f ''", "rm '' -f", "rm -rf -- '' b.txt", "rm ''", "mkdir -p ''",
+		"touch -c ''", "touch --no-create -- '' missing a.txt", "touch '' second",
+		"touch -c missing/../a.txt/child", "touch -c dir/missing/../../a.txt/child",
+		"touch -c missing/../a.txt", "touch -c missing/../a.txt/child second",
+		"touch -c a.txt/child", "touch -c a.txt/child/../file",
+		"touch missing/../a.txt/child", "touch a.txt/child", "touch missing/child second",
+		"touch a.txt/", "touch -c a.txt/.", "touch missing/",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}

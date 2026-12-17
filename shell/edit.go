@@ -54,9 +54,6 @@ func editOptions(args []string, allowed string) (map[rune]bool, []string, error)
 				options[option] = true
 			}
 		} else {
-			if arg == "" {
-				return nil, nil, usageErrorf("empty path")
-			}
 			operands = append(operands, arg)
 		}
 	}
@@ -73,6 +70,9 @@ func mkdir(ctx context.Context, c *Call) error {
 	}
 	return atomicEdit(c, func() error {
 		for _, name := range paths {
+			if name == "" {
+				return errors.New("cannot create directory '': No such file or directory")
+			}
 			if err := c.FS.Mkdir(ctx, name, options['p']); err != nil {
 				return err
 			}
@@ -95,6 +95,12 @@ func remove(ctx context.Context, c *Call) error {
 	refused := false
 	err = atomicEdit(c, func() error {
 		for _, name := range paths {
+			if name == "" {
+				if options['f'] {
+					continue
+				}
+				return errors.New("cannot remove '': No such file or directory")
+			}
 			leaf := path.Base(strings.TrimRight(name, "/"))
 			if leaf == "." || leaf == ".." {
 				refused = true

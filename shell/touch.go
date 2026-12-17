@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"syscall"
 )
 
 func touch(ctx context.Context, call *Call) error {
@@ -51,21 +52,35 @@ func touch(ctx context.Context, call *Call) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := call.FS.Touch(ctx, name, !noCreate)
+		// The empty operand names a missing file for touch. It must never
+		// be resolved to the current working directory.
+		if noCreate && name == "" {
+			continue
+		}
+		err := fs.ErrNotExist
+		if name != "" {
+			err = call.FS.Touch(ctx, name, !noCreate)
+		}
 		if err == nil {
 			continue
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isLimitError(err) {
 			return err
 		}
-		if pathError, ok := errors.AsType[*fs.PathError](err); ok {
+		// Strip only the outer VFS operation. Provider failures can wrap
+		// private host paths and must retain their sanitized message.
+		if pathError, ok := err.(*fs.PathError); ok {
 			err = pathError.Err
 		}
 		reason := err.Error()
-		if errors.Is(err, fs.ErrNotExist) {
-			reason = "No such file or directory"
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrPermission) {
+			reason, _ = linuxError(err)
 		}
-		if _, err := fmt.Fprintf(call.Stderr, "touch: cannot touch %q: %s\n", name, reason); err != nil {
+		action := "cannot touch"
+		if noCreate || strings.HasSuffix(name, "/") {
+			action = "setting times of"
+		}
+		if _, err := fmt.Fprintf(call.Stderr, "touch: %s '%s': %s\n", action, name, reason); err != nil {
 			return err
 		}
 		status = 1

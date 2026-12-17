@@ -46,7 +46,7 @@ func TestTouchPathErrors(t *testing.T) {
 	status, out, diagnostic := runScript(t, workspace, "touch /dev/new alias alias/child missing/item second")
 	if status != 1 || out != "" || !strings.Contains(diagnostic, "read-only") ||
 		!strings.Contains(diagnostic, "unsupported file type") ||
-		!strings.Contains(diagnostic, "not a directory") ||
+		!strings.Contains(diagnostic, "Not a directory") ||
 		!strings.Contains(diagnostic, "No such file or directory") {
 		t.Fatalf("status %d, stdout %q, stderr %q", status, out, diagnostic)
 	}

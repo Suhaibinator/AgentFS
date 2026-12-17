@@ -31,6 +31,11 @@ func (f *FS) Touch(ctx context.Context, p string, create bool) error {
 		return err
 	}
 	a := f.Abs(p)
+	// A missing component before ".." stops lookup. Inspect ancestors
+	// of that component before any later ".." can erase it.
+	if failed, ok := err.(*fs.PathError); missing && ok {
+		a = f.Abs(failed.Path)
+	}
 	if inDeviceDir(a) {
 		if missing && !create {
 			return nil
