@@ -628,8 +628,19 @@ func gitTraceEdits(trace [][]int, x, y, offset int) []gitEdit {
 	return edits
 }
 
+// Git's default function-name heuristic for ordinary and combined hunks.
+func gitHunkHeading(text string) bool {
+	if text == "" {
+		return false
+	}
+	c := text[0]
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' || c == '$'
+}
+
 func gitPrintHunks(out io.Writer, before, after []string, edits []gitEdit) {
 	const contextLines = 3
+	var heading string
+	scanned := 0
 	for len(edits) != 0 {
 		end := 1
 		for end < len(edits) && edits[end].oldStart-edits[end-1].oldEnd <= 2*contextLines {
@@ -639,7 +650,16 @@ func gitPrintHunks(out io.Writer, before, after []string, edits []gitEdit) {
 		leading := min(contextLines, first.oldStart, first.newStart)
 		trailing := min(contextLines, len(before)-last.oldEnd, len(after)-last.newEnd)
 		oldPos := first.oldStart - leading
-		fmt.Fprintf(out, "@@ -%s +%s @@\n", gitRange(oldPos, last.oldEnd+trailing), gitRange(first.newStart-leading, last.newEnd+trailing))
+		// xdiff finds the nearest heading before the hunk in the old file.
+		// Retain it across hunks if no later heading supersedes it.
+		for i := oldPos - 1; i >= scanned; i-- {
+			if line := before[i]; gitHunkHeading(line) {
+				heading = " " + strings.TrimRight(line[:min(len(line), 80)], " \t\n\v\f\r")
+				break
+			}
+		}
+		scanned = oldPos
+		fmt.Fprintf(out, "@@ -%s +%s @@%s\n", gitRange(oldPos, last.oldEnd+trailing), gitRange(first.newStart-leading, last.newEnd+trailing), heading)
 		for i := 0; i < end; {
 			start := edits[i]
 			gitPrintLines(out, ' ', before[oldPos:start.oldStart])

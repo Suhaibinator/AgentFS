@@ -464,16 +464,6 @@ func gitCombinedGiveContext(lines []gitCombinedLine, n int) bool {
 	return true
 }
 
-// gitCombinedHeading reports whether a line can label the hunks after it: it
-// starts with a letter, an underscore or a dollar sign.
-func gitCombinedHeading(text string) bool {
-	if text == "" {
-		return false
-	}
-	c := text[0]
-	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' || c == '$'
-}
-
 // gitDumpCombined prints the marked lines as hunks, as dump_sline does.
 func gitDumpCombined(out io.Writer, lines []gitCombinedLine, n int) {
 	mark, noPreDelete := uint64(1)<<n, uint64(2)<<n
@@ -482,7 +472,7 @@ func gitDumpCombined(out io.Writer, lines []gitCombinedLine, n int) {
 	for lno := 0; ; {
 		heading := ""
 		for lno <= cnt && lines[lno].flag&mark == 0 {
-			if lno < cnt && gitCombinedHeading(lines[lno].text) {
+			if lno < cnt && gitHunkHeading(lines[lno].text) {
 				heading = lines[lno].text
 			}
 			lno++

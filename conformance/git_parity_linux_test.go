@@ -154,3 +154,19 @@ func TestLinuxCacheGitPatchHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxGitHunkHeadings(t *testing.T) {
+	g := newGitOracle(t)
+	contents := make(map[string]string)
+	for i, heading := range []string{"name", "_name\t  ", "$name\r", "1digit", "école", strings.Repeat("a", 90)} {
+		contents[strconv.Itoa(i)] = "intro\n" + heading + "\n" + strings.Repeat(" x\n", 8) + " old\n" + strings.Repeat(" y\n", 8)
+	}
+	g.publish("headings", contents)
+	for name, content := range contents {
+		g.write(name, strings.Replace(content, " old", " new", 1)+" end\n", 0755)
+	}
+	g.chmod("tool", 0755)
+	g.compare("working", gitExact, "diff")
+	g.compareExit("stage", "add", "-A")
+	g.compare("staged", gitExact, "diff", "--cached")
+}
