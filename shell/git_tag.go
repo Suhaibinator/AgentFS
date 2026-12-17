@@ -86,7 +86,7 @@ func (r gitRepo) tag(ctx context.Context, args []string) error {
 	var matchers []*regexp.Regexp
 	for _, p := range patterns {
 		// As in git, a malformed pattern matches nothing.
-		expr, err := pattern.Regexp(gitPatternBytes(p), pattern.EntireString|pattern.NoGlobStar)
+		expr, err := pattern.Regexp(patternBytes(p), pattern.EntireString|pattern.NoGlobStar)
 		if err != nil {
 			continue
 		}
@@ -115,7 +115,7 @@ func (r gitRepo) tag(ctx context.Context, args []string) error {
 		seen[tag.Name] = true
 		matched := len(patterns) == 0
 		for _, re := range matchers {
-			if re.MatchString(gitPatternBytes(tag.Name)) {
+			if re.MatchString(patternBytes(tag.Name)) {
 				matched = true
 				break
 			}

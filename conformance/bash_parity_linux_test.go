@@ -1,6 +1,10 @@
 package conformance
 
-import "testing"
+import (
+	"os/signal"
+	"syscall"
+	"testing"
+)
 
 func TestLinuxCacheBashAssignments(t *testing.T) {
 	for _, script := range []string{
@@ -110,4 +114,27 @@ func TestLinuxCacheBashPatterns(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestLinuxCacheBashByteExpansions(t *testing.T) {
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`v=Âé©; IFS=é; printf '<%s>\n' $v`,
+			`f() { IFS=é; printf '<%s>\n' "$*" "$@"; printf '<%s>\n' $* $@; }; f x y é z`,
+			`v=é中áR; echo "${v^^}" "${v,,}" "${v^}" "${v,}"`,
+			`v=é中áR; echo "${v#?}" "${v%?}" "${v#??}" "${v%??}" "${v#é}" "${v%áR}"`,
+			`v=é中áR; echo "${v//?/Z}" "${v//é/Á}" "${v/中/é}"`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: utf8, script: script})
+			})
+		}
+	}
+}
+
+func TestLinuxCacheBashPipefail(t *testing.T) {
+	if signal.Ignored(syscall.SIGPIPE) {
+		t.Skip("reference shell inherits ignored SIGPIPE")
+	}
+	runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: `set -o pipefail; printf '%300000s' hello | true; echo $?`})
 }

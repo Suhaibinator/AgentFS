@@ -101,7 +101,10 @@ func (e *expansion) ifs() string {
 
 func (e *expansion) ifsSeparator() string {
 	ifs := e.ifs()
-	_, width := utf8.DecodeRuneInString(ifs)
+	if ifs == "" {
+		return ""
+	}
+	_, width := decodePOSIXRune(ifs, !e.utf8Locale())
 	return ifs[:width]
 }
 
@@ -128,6 +131,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 	var fields []field
 	var value, pattern strings.Builder
 	ifs := e.ifs()
+	byteMode := split && !e.utf8Locale()
 	present, glob := false, false
 	pendingWhitespace := false
 	flush := func(keepEmpty bool) {
@@ -156,10 +160,10 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 					return err
 				}
 			}
-			c, width := utf8.DecodeRuneInString(remaining)
+			c, width := decodePOSIXRune(remaining, byteMode)
 			segment := remaining[:width]
 			remaining = remaining[width:]
-			if split && expanded && !quoted && strings.ContainsRune(ifs, c) {
+			if split && expanded && !quoted && strings.Contains(ifs, segment) {
 				if c == ' ' || c == '\t' || c == '\n' {
 					pendingWhitespace = true
 				} else {
@@ -330,7 +334,7 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 		}
 		literal, wildcard := literalPattern(part)
 		if byteMode && wildcard {
-			part, _ = regexpByteInput(part, false)
+			part = patternBytes(part)
 		}
 		part = shellPattern(part)
 		if _, err := path.Match(part, ""); err != nil {
@@ -392,7 +396,7 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 				}
 				name := entry.Name
 				if byteMode {
-					name, _ = regexpByteInput(name, false)
+					name = patternBytes(name)
 				}
 				if matched, _ := path.Match(part, name); matched {
 					candidate := join(entry.Name)
@@ -408,6 +412,29 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 	}
 	sort.Strings(prefixes)
 	return prefixes, nil
+}
+
+// Git wildcards and C-locale shell patterns operate on bytes. A private-use
+// rune per non-ASCII byte keeps wildcard width, character classes and case
+// conversions byte-oriented, even when the input contains valid UTF-8.
+func patternBytes(value string) string {
+	for i := range len(value) {
+		if value[i] < utf8.RuneSelf {
+			continue
+		}
+		var escaped strings.Builder
+		escaped.Grow(len(value))
+		escaped.WriteString(value[:i])
+		for _, b := range []byte(value[i:]) {
+			if b < utf8.RuneSelf {
+				escaped.WriteByte(b)
+			} else {
+				escaped.WriteRune(0xE000 + rune(b))
+			}
+		}
+		return escaped.String()
+	}
+	return value
 }
 
 func literalPattern(pattern string) (string, bool) {

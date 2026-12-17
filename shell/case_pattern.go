@@ -20,8 +20,8 @@ func (e *expansion) caseMatch(ctx context.Context, w word, subject string) (bool
 		return pattern == subject, nil
 	}
 	if !e.utf8Locale() {
-		pattern, _ = regexpByteInput(pattern, false)
-		subject, _ = regexpByteInput(subject, false)
+		pattern = patternBytes(pattern)
+		subject = patternBytes(subject)
 	}
 	matcher := compileCasePattern(pattern)
 	if matcher == nil {

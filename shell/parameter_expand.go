@@ -222,9 +222,32 @@ func (e *expansion) transformParameter(ctx context.Context, p *parameterExpansio
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	// The pattern engine counts runes even in the C locale. Encode
+	// every operand consistently so literals and replacement text
+	// survive a byte-oriented trim, substitution or case conversion.
+	encoded := false
+	if !e.utf8Locale() {
+		for name, operand := range env {
+			env[name] = patternBytes(operand)
+			encoded = encoded || len(env[name]) != len(operand)
+		}
+	}
 	result, err := shexpand.Literal(&shexpand.Config{Env: env}, &syntax.Word{Parts: []syntax.WordPart{param}})
 	if err != nil {
 		return "", err
+	}
+	if encoded {
+		// ASCII and the private-use runes from patternBytes both
+		// carry their original byte in the low eight bits.
+		var raw strings.Builder
+		raw.Grow(min(len(result), maxExpansionBytes))
+		for _, r := range result {
+			if raw.Len() == maxExpansionBytes {
+				return "", fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
+			}
+			raw.WriteByte(byte(r))
+		}
+		result = raw.String()
 	}
 	return result, ctx.Err()
 }
