@@ -22,3 +22,16 @@ undefined, the script itself sorts results on both sides.
 
 Treat native differences as compatibility bugs. Keep diagnostics, status
 and side effects in the comparison, including when the disk cache is off.
+
+`TestLinuxCacheCommands` checks the registered shell command set and runs
+a script per command after a mandatory recursive search. It asserts one
+initial fill, zero further downloads on a warm cache and one refill after
+eviction. The Git case uses a real reference commit with its Git directory
+outside the worktree. Permission cases run without root privileges and
+compare a mode-000 file to a denied provider read. Both require a mount.
+
+Two special cases have narrower comparisons. Built-in help describes the
+installed shell, so the test checks successful help lookup with its output
+redirected. For the custom `apply_patch` extension there is no Debian
+counterpart. The reference makes the equivalent file edit with `printf`.
+The byte-for-byte final tree and command output are still checked.

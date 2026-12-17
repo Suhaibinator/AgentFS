@@ -153,7 +153,7 @@ func TestTextCommands(t *testing.T) {
 		{command: "wc", args: []string{"-lwmc"}, stdin: "tête à\n deux", want: "1 3 12 14\n"},
 		{command: "sort", args: []string{"-nru"}, stdin: "2\n10\n2\n", want: "10\n2\n"},
 		{command: "sort", args: []string{"-nu"}, stdin: "9007199254740993\n1z\n01a\n2e3\n+1\n9007199254740992\n", want: "+1\n1z\n2e3\n9007199254740992\n9007199254740993\n"},
-		{command: "uniq", args: []string{"-c"}, stdin: "a\na\nb\na", want: "   2 a\n   1 b\n   1 a\n"},
+		{command: "uniq", args: []string{"-c"}, stdin: "a\na\nb\na", want: "      2 a\n      1 b\n      1 a\n"},
 		{command: "echo", args: []string{"don't", "expand"}, want: "don't expand\n"},
 		{command: "true"},
 		{command: "false", exit: 1},

@@ -55,7 +55,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	for tool := range strings.FieldsSeq("ls find tree cat head tail grep rg wc sort uniq mkdir rm mv cp sed touch seq printf timeout") {
+	for tool := range strings.FieldsSeq("ls find tree cat head tail grep rg wc sort uniq mkdir rm mv cp sed touch seq printf timeout git") {
 		exe, err := exec.LookPath(tool)
 		if err != nil {
 			if tool == "tree" || tool == "rg" || tool == "timeout" && runtime.GOOS == "darwin" {
@@ -154,6 +154,9 @@ type oracleCase struct {
 	exactStatus       bool
 	// linuxMatrix compares exact diagnostics and status across cache states.
 	linuxMatrix bool
+	denied      string // unreadable native file and denied provider read
+	linuxGit    bool   // run inside the reference fixture's real repository
+	prime       bool   // require a complete recursive search before the script
 	scratchOnly bool
 	utf8        bool
 	// bash runs the reference under /bin/bash instead of /bin/sh, for shell
@@ -236,6 +239,10 @@ func runOracle(t *testing.T, c oracleCase) {
 	if reference == "" {
 		reference = script
 	}
+	if c.prime {
+		const prepare = "rg -l gamma . >/dev/null || exit 99; "
+		script, reference = prepare+script, prepare+reference
+	}
 	files := c.allFiles()
 	for _, tool := range []string{"rg", "tree"} {
 		for token := range strings.FieldsSeq(reference) {
@@ -287,7 +294,15 @@ func runOracle(t *testing.T, c oracleCase) {
 
 	var archive oracleArchive
 	if c.linuxMatrix {
-		archive = archiveFixture(t, ctx, base, root)
+		archive = archiveFixture(t, ctx, base, root, c.linuxGit)
+	}
+	if c.denied != "" {
+		if os.Geteuid() == 0 {
+			t.Skip("permission oracle requires a non-root user")
+		}
+		if err := os.Chmod(filepath.Join(root, c.denied), 0); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var wantOut, wantErr capture
 	cwd, err := os.Create(filepath.Join(base, "final-cwd"))
@@ -318,6 +333,9 @@ func runOracle(t *testing.T, c oracleCase) {
 		locale = utf8Locale()
 	}
 	cmd.Env = []string{"PATH=" + unixTools, "HOME=" + base, "TMPDIR=" + base, "LC_ALL=" + locale, "TZ=UTC", "TERM=dumb", "RIPGREP_CONFIG_PATH="}
+	if c.linuxGit {
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_DIR="+filepath.Join(base, "git"), "GIT_WORK_TREE="+root)
+	}
 	cmd.ExtraFiles = []*os.File{cwd}
 	cmd.Stdout, cmd.Stderr = &wantOut, &wantErr
 	boundOracleProcess(cmd)
@@ -348,6 +366,12 @@ func runOracle(t *testing.T, c oracleCase) {
 	wantCwd := rewrite(strings.TrimSuffix(string(cwdData), "\n"))
 	if wantCwd != "/work" && !strings.HasPrefix(wantCwd, "/work/") {
 		t.Fatalf("reference left the fixture or failed to report its cwd: %q", wantCwd)
+	}
+	if c.denied != "" {
+		// Restore the fixture for the independent tree comparison.
+		if err := os.Chmod(filepath.Join(root, c.denied), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	wantTree := make(map[string]fileState)
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -399,12 +423,15 @@ func runOracle(t *testing.T, c oracleCase) {
 	}
 	for _, mode := range modes {
 		mounted := mode != "scratch"
-		if mounted && c.scratchOnly {
+		if mounted && c.scratchOnly || !mounted && (c.linuxGit || c.denied != "") {
 			continue
 		}
 		virtual, providers := virtualFixtureFiles(t, ctx, mounted, links, files)
 		if mode != "scratch" && mode != "mounted" {
-			archive.install(t, ctx, mode, virtual, providers)
+			archive.install(t, ctx, mode, virtual, providers, c.prime)
+		}
+		if c.denied != "" {
+			providers["fixture"] = deniedFile{providers["fixture"], c.denied}
 		}
 		virtual.State.Env["LC_ALL"] = locale
 		var gotOut, gotErr capture
@@ -444,6 +471,9 @@ func runOracle(t *testing.T, c oracleCase) {
 		restored, err := vfs.DecodeState(encoded, snapshotLimit)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if c.denied != "" {
+			providers["fixture"] = providers["fixture"].(deniedFile).Provider
 		}
 		fsys, err := vfs.Open(restored, providers)
 		if err != nil {

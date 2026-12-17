@@ -721,7 +721,7 @@ func uniqCommand(ctx context.Context, c *Call) error {
 			return nil
 		}
 		if strings.ContainsRune(flags, 'c') {
-			return writeText(c.Stdout, fmt.Sprintf("%4d %s\n", count, previous))
+			return writeText(c.Stdout, fmt.Sprintf("%7d %s\n", count, previous))
 		}
 		return writeText(c.Stdout, previous+"\n")
 	}

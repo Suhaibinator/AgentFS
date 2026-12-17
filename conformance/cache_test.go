@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -23,7 +24,7 @@ type oracleArchive struct {
 	body []byte
 }
 
-func archiveFixture(t *testing.T, ctx context.Context, base, root string) oracleArchive {
+func archiveFixture(t *testing.T, ctx context.Context, base, root string, commit bool) oracleArchive {
 	t.Helper()
 	git, err := exec.LookPath("git")
 	if err != nil {
@@ -40,8 +41,11 @@ func archiveFixture(t *testing.T, ctx context.Context, base, root string) oracle
 		}
 		return out
 	}
-	run("init", "-q")
+	run("init", "-q", "-b", "main", "--object-format=sha1")
 	run("add", "-f", "--all")
+	if commit {
+		run("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "fixture")
+	}
 	tree := strings.TrimSpace(string(run("write-tree")))
 	return oracleArchive{tree, run("archive", "--format=tar.gz", "--prefix=work/", tree)}
 }
@@ -49,7 +53,7 @@ func archiveFixture(t *testing.T, ctx context.Context, base, root string) oracle
 // Every mode starts with a fresh provider and an identical session. For
 // warm, reopen from disk with no in-memory snapshot. For evicted, shrink
 // the budget below one pack before reopening to force a real eviction.
-func (a oracleArchive) install(t *testing.T, ctx context.Context, mode string, virtual *vfs.FS, providers map[string]scm.Provider) {
+func (a oracleArchive) install(t *testing.T, ctx context.Context, mode string, virtual *vfs.FS, providers map[string]scm.Provider, prime bool) {
 	t.Helper()
 	root := t.TempDir()
 	open := func(budget int64) *snapshot.DiskCache {
@@ -100,11 +104,36 @@ func (a oracleArchive) install(t *testing.T, ctx context.Context, mode string, v
 		}
 	}
 	providers["fixture"] = wrap(open(budget))
-	if mode == "warm" {
+	if mode == "warm" || prime {
+		want := 1
+		if mode == "evicted" {
+			want++
+		}
 		t.Cleanup(func() {
-			if downloads != 1 {
-				t.Errorf("warm search made %d new downloads", downloads-1)
+			if downloads != want {
+				t.Errorf("%s fixture made %d downloads, want %d", mode, downloads, want)
 			}
 		})
 	}
+}
+
+// Apply the denial outside of the snapshot wrapper so an otherwise warm
+// fixture cannot bypass the host's current read policy.
+type deniedFile struct {
+	scm.Provider
+	path string
+}
+
+func (d deniedFile) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	if name == d.path {
+		return nil, fs.ErrPermission
+	}
+	return d.Provider.ReadFile(ctx, repo, commit, name)
+}
+
+func (d deniedFile) PrepareSearch(ctx context.Context, repo, commit string) error {
+	if p, ok := d.Provider.(scm.SearchPreparer); ok {
+		return p.PrepareSearch(ctx, repo, commit)
+	}
+	return nil
 }
