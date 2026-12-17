@@ -1,20 +1,12 @@
 package shell
 
 import (
-	_ "embed"
 	"fmt"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
 )
-
-// Standard file types from the pinned ripgrep 14.1.1 (Unlicense/MIT).
-// Regenerate with rg --type-list > shell/ripgrep-types.txt in the Linux
-// reference image. Matching uses only virtual names.
-//
-//go:embed ripgrep-types.txt
-var ripgrepTypes string
 
 type fileRule struct {
 	pattern *regexp.Regexp
@@ -116,40 +108,6 @@ func overrideGlob(glob string) (string, error) {
 	}
 	expr.WriteString(part)
 	return expr.String(), nil
-}
-
-type typeRule struct {
-	globs   []string
-	include bool
-}
-
-func (o *textSearch) addType(name string, include bool) error {
-	var patterns []string
-	for line := range strings.SplitSeq(ripgrepTypes, "\n") {
-		key, globs, ok := strings.Cut(line, ": ")
-		if ok && (key == name || name == "all") {
-			patterns = append(patterns, strings.Split(globs, ", ")...)
-		}
-	}
-	if len(patterns) == 0 {
-		return fmt.Errorf("unrecognized file type: %s", name)
-	}
-	o.types = append(o.types, typeRule{patterns, include})
-	return nil
-}
-
-func (o *textSearch) fileType(base string) (include, matched bool) {
-	for _, rule := range slices.Backward(o.types) {
-		for _, pattern := range rule.globs {
-			if ok, _ := path.Match(pattern, base); ok {
-				return rule.include, true
-			}
-		}
-		if rule.include {
-			matched = true
-		}
-	}
-	return false, matched
 }
 
 // Glob overrides take priority over ignore files. A type can whitelist a

@@ -33,6 +33,8 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
        rg [OPTIONS] -e PATTERN ... [PATH ...]
 
       --files              List candidate file paths
+      --type-add SPEC      Add a file type definition
+      --type-clear TYPE    Clear a file type definition
       --sort KEY           Sort by path or modified time
       --sortr KEY          Sort in reverse order
   -M, --max-columns N      Omit long lines
@@ -118,8 +120,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if options.help {
 		return writeText(c.Stdout, rgUsage)
 	}
+	if err := options.resolveTypes(); err != nil {
+		return failure(err)
+	}
 	if options.typeList {
-		return writeText(c.Stdout, ripgrepTypes)
+		return writeText(c.Stdout, options.typeListing())
 	}
 	flags := options.flags
 	var searchFailure error

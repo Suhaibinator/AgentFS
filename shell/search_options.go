@@ -45,6 +45,7 @@ type textSearch struct {
 	unrestricted, maxDepth               int
 	globs                                fileRules
 	types                                []typeRule
+	typeDefs                             *typeDefinitions
 	flags                                map[byte]bool
 	sources                              []patternSource
 	paths                                []string
@@ -477,6 +478,7 @@ var grepValueFlags = map[string]byte{
 
 var ripgrepValueFlags = map[string]byte{
 	"--replace": 'r', "--max-columns": 'M', "--max-filesize": 'Z', "--ignore-file": 'X', "--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
+	"--type-add": 'a', "--type-clear": 'y',
 	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K', "--colors": 'k',
 }
 
@@ -526,6 +528,8 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 	case 'g', 'G':
 		options.globArgs = append(options.globArgs, globArgument{value, flag == 'G'})
 		return nil
+	case 'a', 'y':
+		return options.editType(value, name == "--type-clear")
 	case 't', 'T':
 		return options.addType(value, flag == 't')
 	case 'p', 'P':
