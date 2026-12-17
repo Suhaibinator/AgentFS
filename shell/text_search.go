@@ -17,188 +17,6 @@ import (
 	"github.com/Suhaibinator/AgentFS/scm"
 )
 
-type textSearch struct {
-	flags    map[byte]bool
-	patterns []string
-	paths    []string
-	hidden   bool
-	noIgnore bool
-	help     bool
-}
-
-func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
-	options := textSearch{flags: make(map[byte]bool)}
-	var operands []string
-	for len(args) > 0 {
-		arg := args[0]
-		args = args[1:]
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			operands = append(operands, arg)
-			continue
-		}
-		switch arg {
-		case "--":
-			operands = append(operands, args...)
-			goto parsed
-		case "--no-messages":
-			arg = "-s"
-			if ripgrep {
-				options.flags['s'] = true
-				continue
-			}
-		case "--hidden":
-			if !ripgrep {
-				return options, usageErrorf("unsupported option %s", arg)
-			}
-			options.hidden = true
-			continue
-		case "--no-ignore":
-			if !ripgrep {
-				return options, fmt.Errorf("unsupported option %s", arg)
-			}
-			options.noIgnore = true
-			continue
-		case "--help":
-			if !ripgrep {
-				return options, usageErrorf("unsupported option %s", arg)
-			}
-			options.help = true
-			continue
-		case "--multiline", "--multiline-dotall":
-			if ripgrep {
-				return options, errors.New("multiline search is unsupported. Use multiple -e PATTERN options to search for alternatives on individual lines")
-			}
-		case "--line-number":
-			arg = "-n"
-		case "--ignore-case":
-			arg = "-i"
-		case "--case-sensitive":
-			if ripgrep {
-				arg = "-s"
-			}
-		case "--regexp":
-			arg = "-e"
-		case "--fixed-strings":
-			arg = "-F"
-		case "--text":
-			arg = "-a"
-		case "--invert-match":
-			arg = "-v"
-		case "--only-matching":
-			arg = "-o"
-		case "--count":
-			arg = "-c"
-		case "--files-with-matches":
-			arg = "-l"
-		case "--quiet":
-			arg = "-q"
-		case "--with-filename":
-			arg = "-H"
-		case "--no-filename":
-			if ripgrep {
-				arg = "-I"
-			} else {
-				arg = "-h"
-			}
-		case "--word-regexp":
-			arg = "-w"
-		case "--line-regexp":
-			arg = "-x"
-		}
-		if pattern, ok := strings.CutPrefix(arg, "--regexp="); ok {
-			options.patterns = append(options.patterns, pattern)
-			continue
-		}
-		for i := 1; i < len(arg); i++ {
-			flag := arg[i]
-			if flag == 'e' {
-				pattern := arg[i+1:]
-				if i+1 == len(arg) {
-					if len(args) == 0 {
-						if ripgrep {
-							return options, errors.New("missing value for flag -e: missing argument for option '-e'")
-						}
-						return options, fmt.Errorf("option requires an argument -- 'e'\n%s", grepUsage)
-					}
-					pattern = args[0]
-					args = args[1:]
-				}
-				options.patterns = append(options.patterns, pattern)
-				break
-			}
-			allowed := "aniFvclqHhxw"
-			if ripgrep {
-				allowed += "IsU"
-			} else {
-				allowed += "rREos"
-			}
-			if !strings.ContainsRune(allowed, rune(flag)) {
-				if ripgrep {
-					if flag == '-' {
-						return options, fmt.Errorf("unrecognized flag %s", arg)
-					}
-					return options, fmt.Errorf("unrecognized flag -%c", flag)
-				}
-				if flag == '-' {
-					return options, fmt.Errorf("unrecognized option '%s'\n%s", arg, grepUsage)
-				}
-				return options, fmt.Errorf("invalid option -- '%c'\n%s", flag, grepUsage)
-			}
-			if !ripgrep && flag == 'R' {
-				return options, errors.New("following symbolic links during recursion is unsupported. Use grep -r PATTERN PATH or pass explicit file paths")
-			}
-			if ripgrep {
-				switch flag {
-				case 'U':
-					return options, errors.New("multiline search is unsupported. Use multiple -e PATTERN options to search for alternatives on individual lines")
-				case 'h':
-					options.help = true
-					continue
-				case 'I':
-					flag = 'h'
-				case 's':
-					delete(options.flags, 'i')
-					continue
-				}
-			}
-			switch flag {
-			case 'H':
-				delete(options.flags, 'h')
-			case 'h':
-				delete(options.flags, 'H')
-			case 'c':
-				if ripgrep {
-					delete(options.flags, 'l')
-				}
-			case 'l':
-				if ripgrep {
-					delete(options.flags, 'c')
-				}
-			}
-			options.flags[flag] = true
-		}
-	}
-parsed:
-	if !ripgrep && options.flags['F'] && options.flags['E'] {
-		return options, errors.New("conflicting matcher options -F and -E. Use grep -F for fixed strings or grep -E for extended regular expressions")
-	}
-	if options.help {
-		return options, nil
-	}
-	if len(options.patterns) == 0 {
-		if len(operands) == 0 {
-			if ripgrep {
-				return options, errors.New("ripgrep requires at least one pattern to execute a search")
-			}
-			return options, errors.New(grepUsage)
-		}
-		options.patterns = []string{operands[0]}
-		operands = operands[1:]
-	}
-	options.paths = operands
-	return options, nil
-}
-
 func grepCommand(ctx context.Context, c *Call) error {
 	return runTextSearch(ctx, c, false)
 }
@@ -255,12 +73,16 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -e, --regexp PATTERN     Add a search pattern
   -F, --fixed-strings      Match literal strings
   -a, --text               Search text containing NUL bytes
+  -o, --only-matching      Print each match on its own line
+  -S, --smart-case         Ignore case unless a pattern contains uppercase
   -i, --ignore-case        Ignore case
   -s, --case-sensitive     Match case (default)
   -v, --invert-match       Select lines that do not match
   -w, --word-regexp        Match whole words
   -x, --line-regexp        Match whole lines
   -n, --line-number        Show line numbers
+  -N, --no-line-number     Suppress line numbers
+      --count-matches      Count occurrences
   -c, --count              Count matching lines
   -l, --files-with-matches Show matching file names
   -q, --quiet              Report matches through exit status
@@ -303,7 +125,8 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		return writeText(c.Stdout, rgUsage)
 	}
 	flags := options.flags
-	needPositions := flags['o'] && !flags['v'] && !flags['q'] && !flags['l'] && !flags['c']
+	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
+	needPositions := (flags['o'] && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l']
 	var expressions []string
 	utf8Locale := true
 	if ripgrep {
@@ -368,7 +191,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if flags['i'] {
 				pattern = "(?i)" + pattern
 			}
-			compiled, err = compileLineRegexp(pattern, unicodeWordRune)
+			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, false, needPositions)
 		} else if utf8Locale {
 			compiled, err = compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true, needPositions)
 		} else {
@@ -377,18 +200,20 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if err != nil {
 			return failure(err)
 		}
-		if needPositions {
+		if needPositions && !ripgrep {
 			compiled.Longest()
 		}
 		patterns = append(patterns, compiled)
 	}
-	// A single case-sensitive rg -F pattern must occur verbatim, except
-	// that a regexp can match U+FFFD on malformed UTF-8. Unlike grep -c,
-	// rg -c prints nothing when the file has no matches.
+	// Skip a file only if every match requires a literal prefix absent
+	// from its bytes. U+FFFD can match malformed UTF-8. An inverted
+	// search or --include-zero still needs to process a nonmatch.
 	var literal []byte
-	if ripgrep && flags['F'] && !flags['i'] && !flags['v'] && len(options.patterns) == 1 &&
-		!strings.ContainsRune(options.patterns[0], utf8.RuneError) {
-		literal = []byte(options.patterns[0])
+	if ripgrep && !flags['v'] && !options.includeZero {
+		prefix, _ := patterns[0].re.LiteralPrefix()
+		if !strings.ContainsRune(prefix, utf8.RuneError) {
+			literal = []byte(prefix)
+		}
 	}
 	paths := options.paths
 	recursive := ripgrep || flags['r']
@@ -450,7 +275,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			return false, nil
 		}
 		finish := func() error {
-			if flags['c'] && !flags['q'] && !flags['l'] && (count != 0 || !ripgrep) {
+			if flags['c'] && !flags['q'] && !flags['l'] && (count != 0 || !ripgrep || options.includeZero) {
 				return output(header + strconv.Itoa(count) + "\n")
 			}
 			return nil
@@ -484,6 +309,12 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				if stop, err := found(); stop || err != nil {
 					return printed, true, err
 				}
+				if countMatches {
+					count-- // count occurrences instead of the selected line
+					if err := patterns[0].visitMatches(ctx, string(line), func(_, _ int) error { count++; return nil }); err != nil {
+						return printed, true, err
+					}
+				}
 				if flags['c'] {
 					continue
 				}
@@ -494,7 +325,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				if needPositions {
 					lineText := string(line)
 					err := patterns[0].visitMatches(ctx, lineText, func(start, end int) error {
-						if start == end {
+						if start == end && !ripgrep {
 							return nil
 						}
 						printed = true
@@ -505,7 +336,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					}
 					continue
 				}
-				if flags['o'] {
+				if flags['o'] && !ripgrep {
 					continue // GNU grep selects inverted lines without printing their text.
 				}
 				printed = true

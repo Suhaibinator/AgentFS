@@ -200,8 +200,12 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 				kind = wordStartAssertion
 			case escape == '>' || strings.HasPrefix(pattern[i:], "b{end}"):
 				kind = wordEndAssertion
+			case escape == 'b':
+				kind = wordBoundaryAssertion
+			case escape == 'B':
+				kind = notWordBoundaryAssertion
 			}
-			if escape == 'b' {
+			if escape == 'b' && (kind == wordStartAssertion || kind == wordEndAssertion) {
 				end = i + strings.IndexByte(pattern[i:], '}') + 1
 			}
 			if kind != noAssertion {
@@ -218,8 +222,6 @@ func ripgrepEscapes(pattern string, limit int) (string, error) {
 			return "", errors.New("regex backreferences and octal escapes are unsupported. Use -F to match the escape literally, or use \\x{...} for a character value")
 		case escape == 'Q' || escape == 'E':
 			return "", errors.New("regex quoting escapes are unsupported. Use -F to search for literal text")
-		case escape == 'b' || escape == 'B':
-			return "", errors.New("Unicode word boundary assertions are unsupported. Use rg -w PATTERN for whole-word matching")
 		}
 		if replacement, ok := ripgrepShorthand(escape, inClass); ok {
 			if err := replace(i-1, i+1, replacement); err != nil {

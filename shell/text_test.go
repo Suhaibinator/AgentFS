@@ -270,8 +270,6 @@ func TestRipgrepSearchUsageErrors(t *testing.T) {
 		{[]string{"--multiline", "a"}, "multiple -e PATTERN"},
 		{[]string{"-e", `\141`}, "-F"},
 		{[]string{"-e", `\Qa\E`}, "-F"},
-		{[]string{"-e", `a\b`}, "rg -w PATTERN"},
-		{[]string{"-e", `a\B`}, "rg -w PATTERN"},
 		{[]string{"-e", `[a-z&&b-d]`}, "explicit characters or ranges"},
 		{[]string{"-e", `[a-z--b-d]`}, "explicit characters or ranges"},
 		{[]string{"-e", `[a-z~~b-d]`}, "explicit characters or ranges"},
