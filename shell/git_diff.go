@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"crypto/sha1" // Git's default blob IDs, used only for patch display.
 	"errors"
 	"fmt"
 	"io"
@@ -471,6 +472,37 @@ func (r gitRepo) printPatches(ctx context.Context, out io.Writer, deltas []gitDe
 	return nil
 }
 
+// Git's default patch header uses seven hexadecimal digits of the blob ID.
+// An absent side is all zeroes, distinct from a present but empty blob.
+func (f gitFile) patchID() string {
+	if !f.found {
+		return "0000000"
+	}
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00", len(f.data))
+	h.Write(f.data)
+	return fmt.Sprintf("%x", h.Sum(nil)[:4])[:7]
+}
+
+func gitPatchIndex(out io.Writer, parents []gitFile, result gitFile) {
+	// Opaque gitlinks do not expose their target commit as a blob.
+	if result.mode.Type() == fs.ModeIrregular {
+		return
+	}
+	ids := make([]string, len(parents))
+	for i, parent := range parents {
+		if parent.mode.Type() == fs.ModeIrregular {
+			return
+		}
+		ids[i] = parent.patchID()
+	}
+	fmt.Fprintf(out, "index %s..%s", strings.Join(ids, ","), result.patchID())
+	if len(parents) == 1 && parents[0].found && result.found && gitMode(parents[0].mode) == gitMode(result.mode) {
+		fmt.Fprintf(out, " %s", gitMode(result.mode))
+	}
+	fmt.Fprintln(out)
+}
+
 func gitPatchDelta(out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode) {
 	p, old, new := delta.path, delta.old, delta.new
 	change := gitChange(old, new)
@@ -506,7 +538,11 @@ func gitPatchDelta(out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode) 
 	if change == 'R' {
 		fmt.Fprintf(out, "similarity index %d%%\nrename from %s\nrename to %s\n", delta.score*100/gitMaxScore, gitQuotePath(from), gitQuotePath(p))
 	}
-	if bytes.Equal(old.data, new.data) {
+	same := bytes.Equal(old.data, new.data)
+	if !same || old.found != new.found {
+		gitPatchIndex(out, []gitFile{old}, new)
+	}
+	if same {
 		return
 	}
 	if old.found && oldMode.binary(old.data) || new.found && newMode.binary(new.data) {

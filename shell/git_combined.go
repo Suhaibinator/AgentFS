@@ -124,6 +124,7 @@ func gitCombinedPatch(out io.Writer, p gitCombinedPath) {
 	added := !deleted && !slices.Contains(p.added, false)
 	header := func() {
 		fmt.Fprintf(out, "diff --cc %s\n", gitQuotePath(p.path))
+		gitPatchIndex(out, p.parents, p.result)
 		if !modeDiffers {
 			return
 		}

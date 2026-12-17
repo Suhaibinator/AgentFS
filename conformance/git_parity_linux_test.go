@@ -39,13 +39,13 @@ func TestLinuxGitNegativeLocalCount(t *testing.T) {
 }
 
 // Git classifies a blob using only its first 8,000 bytes, for both working
-// and staged diffs. Filter for the actual hunk to keep object IDs out of the output.
+// and staged diffs.
 func TestLinuxCacheGitBinaryWindow(t *testing.T) {
 	for _, n := range []int{7999, 8000, 8030} {
 		t.Run(strconv.Itoa(n), func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, linuxGit: true, prime: true,
 				files:  []extraFile{{name: "sample", data: strings.Repeat("a", n) + "\x00\n"}},
-				script: "echo edit >>sample; git diff | grep -aE '^(Binary files|[+]edit)'; git add sample; git diff --cached | grep -aE '^(Binary files|[+]edit)'",
+				script: "echo edit >>sample; git diff; git add sample; git diff --cached",
 			})
 		})
 	}
@@ -89,7 +89,7 @@ func TestLinuxGitRevisionPrecedence(t *testing.T) {
 }
 
 func TestLinuxCacheGitDiffAttributes(t *testing.T) {
-	const edits = "echo changed >>a.txt; git diff | grep -aE '^(Binary files|[+]changed)'; git add a.txt; git diff --cached | grep -aE '^(Binary files|[+]changed)'"
+	const edits = "echo changed >>a.txt; git diff; git add a.txt; git diff --cached"
 	for _, script := range []string{
 		"echo 'a.txt -diff' >.gitattributes; " + edits,
 		"echo '*.txt binary' >.gitattributes; " + edits,
@@ -102,8 +102,8 @@ func TestLinuxCacheGitDiffAttributes(t *testing.T) {
 		"echo '**/a.txt -diff' >.gitattributes; cd dir; " + edits,
 		"echo 'dir/*.txt -diff' >.gitattributes; cd dir; " + edits,
 		"echo '* -diff' >.gitattributes; echo 'a.txt diff=other' >>.gitattributes; " + edits,
-		"echo '\"two words\" -diff' >.gitattributes; echo changed >>'two words'; git diff | grep 'Binary files'",
-		"echo 'sample diff' >.gitattributes; echo changed >>sample; git diff | grep -aE '^(Binary files|[+]changed)'",
+		"echo '\"two words\" -diff' >.gitattributes; echo changed >>'two words'; git diff",
+		"echo 'sample diff' >.gitattributes; echo changed >>sample; git diff",
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, linuxGit: true, prime: true, script: script,
@@ -126,8 +126,31 @@ func TestLinuxGitShowAttributes(t *testing.T) {
 			}
 			for _, attr := range []string{"-diff", "diff"} {
 				g.write(".gitattributes", "anchor "+attr+"\n", 0644)
-				g.compare(attr, gitMergeText, "show", "HEAD")
+				g.compare(attr, func(s string) string {
+					_, patch, ok := strings.Cut(s, "\n\ndiff --")
+					if !ok {
+						t.Fatalf("git show missing patch in %q", s)
+					}
+					return patch
+				}, "show", "HEAD")
 			}
+		})
+	}
+}
+
+func TestLinuxCacheGitPatchHeaders(t *testing.T) {
+	for _, script := range []string{
+		"rm empty; git diff; git add empty; git diff --cached",
+		"touch fresh; git add fresh; git diff --cached",
+		"printf changed >b.txt; git diff; git add b.txt; git diff --cached",
+		"echo changed >>'two words'; git diff",
+		"mv a.txt renamed; git add -A; git diff --cached",
+		"mv a.txt renamed; echo edit >>renamed; git add -A; git diff --cached",
+		"echo 'renamed -diff' >.gitattributes; mv a.txt renamed; echo edit >>renamed; git add a.txt renamed; git diff --cached",
+		"echo 'a.txt -diff' >.gitattributes; mv a.txt renamed; echo edit >>renamed; git add a.txt renamed; git diff --cached",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, linuxGit: true, prime: true, script: script})
 		})
 	}
 }

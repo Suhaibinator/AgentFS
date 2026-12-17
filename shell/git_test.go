@@ -243,7 +243,7 @@ func TestGitDiffSeparatesDistantEdits(t *testing.T) {
 	if err := filesystem.WriteFile(ctx, "file.txt", []byte(changed)); err != nil {
 		t.Fatal(err)
 	}
-	want := "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n" +
+	want := "diff --git a/file.txt b/file.txt\nindex 7650e76..189abd1 100644\n--- a/file.txt\n+++ b/file.txt\n" +
 		"@@ -1,5 +1,5 @@\n line 1\n-line 2\n+second\n line 3\n line 4\n line 5\n" +
 		"@@ -20,5 +20,5 @@\n line 20\n line 21\n line 22\n-line 23\n+second to last\n line 24\n"
 	if got := gitRun(t, ctx, filesystem, "diff"); got != want {
