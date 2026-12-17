@@ -133,7 +133,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		}
 	}
 	if options.heading && header != "" && !flags['c'] && !flags['l'] && !s.without {
-		output = headingOutput(output, options.style(pathStyle, name)+s.nameEnd, &s.printedHeading)
+		output = options.headingOutput(output, options.style(pathStyle, name)+s.nameEnd, &s.printedHeading)
 		header = ""
 		s.printedGroup = false
 	}
@@ -215,7 +215,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		if flags['c'] && !flags['q'] && !flags['l'] && (selected != 0 || !s.ripgrep || options.includeZero) {
 			end := "\n"
 			if s.ripgrep {
-				end = options.recordEnd
+				end = options.outputEnd()
 			}
 			return output(options.styleHeader(header) + strconv.Itoa(count) + end)
 		}
@@ -286,7 +286,17 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			if limited && around.after == 0 {
 				break
 			}
-			if limited && !s.ripgrep || !s.selects(line) {
+			subject := options.subject(line, offset <= len(text))
+			selection := subject
+			if options.crlf && flags['U'] {
+				// A pattern matching CR but never LF can use the line scanner.
+				selection = line
+			} else if options.crlfTextEnd && offset <= len(text) && len(subject) == len(line) {
+				// An absolute end anchor sees the unpaired LF while
+				// selecting the record. The printer strips it for offsets.
+				selection = text[start:offset]
+			}
+			if limited && !s.ripgrep || !s.selects(selection) {
 				if around.after > 0 || showContext && options.passthru {
 					around.after = max(0, around.after-1)
 					if err := around.line(i, line, start); err != nil {
@@ -313,7 +323,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			if !limited && s.countMatches || stats != nil {
 				hits := 0
 				if !flags['v'] && reportJSON == nil {
-					for range s.patterns[0].matchOffsets(ctx, string(line), offset <= len(text)) {
+					for range s.patterns[0].matchOffsets(ctx, string(subject), offset <= len(text)) {
 						hits++
 					}
 					if err := ctx.Err(); err != nil {
@@ -361,7 +371,11 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				continue // GNU grep selects inverted lines without printing their text.
 			}
 			printed = true
-			if err := output(options.matchPrefix(header, i, -1, start) + options.lineBody(string(line), offset <= len(text), false) + options.recordEnd); err != nil {
+			terminated := offset <= len(text)
+			raw := string(line)
+			body := options.lineBody(raw, terminated, false)
+			end := options.lineEnd(terminated, options.tooLong(raw, terminated))
+			if err := output(options.matchPrefix(header, i, -1, start) + body + end); err != nil {
 				return printed, true, err
 			}
 		}
@@ -459,7 +473,7 @@ func (s *searchRun) mappedNUL(ctx context.Context, data []byte, nul int) int {
 		if n := bytes.IndexByte(data[nul:], '\n'); n >= 0 {
 			end = nul + n
 		}
-		if s.selects(data[start:end]) {
+		if s.selects(s.options.subject(data[start:end], end < len(data))) {
 			return nul
 		}
 		next := bytes.IndexByte(data[end:], 0)

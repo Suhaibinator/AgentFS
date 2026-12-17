@@ -14,7 +14,8 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 	for _, inst := range m.prog.Inst {
 		switch inst.Op {
 		case syntax.InstEmptyWidth:
-			if syntax.EmptyOp(inst.Arg)&(syntax.EmptyBeginText|syntax.EmptyEndText) != 0 {
+			anchor := syntax.EmptyOp(inst.Arg)
+			if anchor&(syntax.EmptyBeginText|syntax.EmptyEndText) != 0 || m.crlf && anchor&(syntax.EmptyBeginLine|syntax.EmptyEndLine) != 0 {
 				return true
 			}
 		case syntax.InstRuneAnyNotNL:
@@ -213,15 +214,18 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 				groupMatches, _ = nextCount()
 			}
 		}
-		lineText := text[pos : offset-1]
+		terminated := offset <= len(data)
+		raw := text[pos : offset-1]
+		content := o.subject(line, terminated)
+		lineText := raw[:len(content)]
 		var colored highlightedLine
-		long := s.needPositions && o.tooLong(lineText, offset <= len(data))
+		long := s.needPositions && o.tooLong(raw, terminated)
 		// If the multiline printer has positions it styles every fragment,
 		// including reset-only highlights when the user cleared match colors.
 		style := o.color && (s.needPositions || stats != nil)
 		highlight := hit && !flags['v'] && !summary && !flags['o'] && !vim && (style || long && o.preview)
 		if highlight {
-			colored = o.highlight(lineText, offset <= len(data))
+			colored = o.highlightLine(lineText, long)
 		}
 		if selected {
 			if stats != nil {
@@ -253,14 +257,14 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 						return stop, err
 					}
 				}
-				lo, hi := max(0, start-pos), min(len(line), end-pos)
+				lo, hi := max(0, start-pos), min(len(content), end-pos)
 				switch {
 				case vim && !shown:
 					body, done, err := o.multilineLocation(lineText, lo, hi, groupMatches)
 					if err != nil {
 						return false, err
 					}
-					if err := output(o.matchPrefix(header, i, lo, pos) + body + o.recordEnd); err != nil {
+					if err := output(o.matchPrefix(header, i, lo, pos) + body + o.outputEnd()); err != nil {
 						return false, err
 					}
 					shown = done
@@ -269,7 +273,7 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 						return false, err
 					}
 				case flags['o'] && !summary && hi > lo:
-					if err := output(o.matchPrefix(header, i, start-base, start) + o.matchBody(lineText[lo:hi], true) + o.recordEnd); err != nil {
+					if err := output(o.matchPrefix(header, i, start-base, start) + o.matchBody(lineText[lo:hi], true) + o.outputEnd()); err != nil {
 						return false, err
 					}
 				}
@@ -286,13 +290,17 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 			}
 			groupEnd = offset
 		} else if selected && !summary && !vim && (!flags['o'] || flags['v']) {
-			body := o.lineBody(lineText, offset <= len(data), false)
+			body := o.lineBody(raw, terminated, false)
+			ending := o.lineEnd(terminated, o.tooLong(raw, terminated))
+			if (s.needPositions || stats != nil) && !flags['v'] {
+				body, ending = lineText, o.outputEnd()
+			}
 			if long && !o.preview {
 				body = o.omission("", false, groupMatches)
 			} else if highlight {
 				body = colored.body()
 			}
-			if err := output(o.matchPrefix(header, i, firstColumn, pos) + body + o.recordEnd); err != nil {
+			if err := output(o.matchPrefix(header, i, firstColumn, pos) + body + ending); err != nil {
 				return false, err
 			}
 		} else if !selected && !summary && (around.after > 0 || o.passthru) {

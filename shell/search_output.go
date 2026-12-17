@@ -38,6 +38,11 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 	printed := false
 	contextLine := separator == "-"
 	includeEnd := !ripgrep || terminated
+	original := text
+	crlf := o.crlf && terminated && strings.HasSuffix(text, "\r")
+	if crlf && !(contextLine && o.flags['U']) {
+		text = text[:len(text)-1]
+	}
 	if contextLine && terminated && o.flags['U'] {
 		text += o.recordEnd
 		includeEnd = false
@@ -52,6 +57,9 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 	}
 	if contextLine && terminated && o.flags['U'] {
 		text = strings.TrimSuffix(text, o.recordEnd)
+		if crlf {
+			text = strings.TrimSuffix(text, "\r")
+		}
 		spans := matches
 		matches = func(yield func(int, int) bool) {
 			for start, end := range spans {
@@ -62,14 +70,18 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 		}
 	}
 	whole := text
-	truncated := o.tooLong(text, terminated)
+	truncated := o.tooLong(original, terminated)
+	if o.template != nil {
+		truncated = o.tooLong(text, false)
+	}
+	ending := o.lineEnd(terminated, crlf || o.flags['o'] || o.colorMatches() || o.template != nil || truncated)
 	// A colored --vimgrep preview has one highlight (and its own count
 	// of omitted matches) per result. A plain preview repeats all matches.
 	perMatchPreview := truncated && o.preview && o.vimgrep && o.colorMatches()
 	var repeatedStyle int64
 	if !o.flags['o'] && (o.colorMatches() && !o.vimgrep || truncated && !perMatchPreview) {
 		before := o.styleBytes
-		h := o.highlight(text, terminated)
+		h := o.highlightLine(text, truncated)
 		column := -1
 		for start, end := range matches {
 			if column == -1 {
@@ -87,7 +99,7 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 		}
 		whole = h.body()
 		if !o.vimgrep || column < 0 {
-			return true, output(o.linePrefix(header, line, column, offset, separator) + whole + o.recordEnd)
+			return true, output(o.linePrefix(header, line, column, offset, separator) + whole + ending)
 		}
 		// The preview printer resets even an empty match style. Account
 		// for those bytes on every line the printer actually emits.
@@ -103,7 +115,7 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 			body = o.matchBody(text[start:end], false)
 			pos += start
 		} else if perMatchPreview {
-			h := o.highlight(text, terminated)
+			h := o.highlightLine(text, truncated)
 			if err := h.add(start, end); err != nil {
 				return printed, err
 			}
@@ -114,10 +126,10 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 			o.styleBytes += repeatedStyle
 		}
 		printed = true
-		if contextLine && o.vimgrep && !o.flags['o'] {
+		if o.vimgrep && !o.flags['o'] {
 			pos += start
 		}
-		if err := output(o.linePrefix(header, line, start, pos, separator) + body + o.recordEnd); err != nil {
+		if err := output(o.linePrefix(header, line, start, pos, separator) + body + ending); err != nil {
 			return printed, err
 		}
 		if !o.flags['o'] && !o.vimgrep {
@@ -125,19 +137,25 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 		}
 	}
 	if !printed && ripgrep && !contextLine && ctx.Err() == nil {
-		return true, output(o.matchPrefix(header, line, -1, offset) + whole + o.recordEnd)
+		return true, output(o.matchPrefix(header, line, -1, offset) + whole + ending)
 	}
 	return printed, ctx.Err()
 }
 
 // Emit headings only for files that actually produce output.
-func headingOutput(write func(string) error, name string, previous *bool) func(string) error {
+func (o *textSearch) headingOutput(write func(string) error, name string, previous *bool) func(string) error {
 	first := true
 	return func(value string) error {
 		if first {
 			first = false
 			if *previous {
-				name = "\n" + name
+				// A parallel search separates per-file buffers with LF.
+				// A single printer uses its configured record ending.
+				separator := "\n"
+				if o.singleThread {
+					separator = o.outputEnd()
+				}
+				name = separator + name
 			}
 			*previous = true
 			if err := write(name); err != nil {
@@ -190,6 +208,9 @@ func (o *textSearch) omission(preview string, contextLine bool, count int) strin
 func (o *textSearch) lineBody(text string, terminated, contextLine bool) string {
 	if !o.tooLong(text, terminated) {
 		return text
+	}
+	if o.crlf && terminated {
+		text = strings.TrimSuffix(text, "\r")
 	}
 	return o.omission(o.linePreview(text), contextLine, -1)
 }

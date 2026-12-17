@@ -35,6 +35,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
       --files              List candidate file paths
       --type-add SPEC      Add a file type definition
       --type-clear TYPE    Clear a file type definition
+      --crlf               Treat CRLF as a line terminator
       --sort KEY           Sort by path or modified time
       --sortr KEY          Sort in reverse order
   -M, --max-columns N      Omit long lines
@@ -154,7 +155,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 	}
 	nameEnd := "\n"
-	if flags['0'] || ripgrep && !options.files && options.recordEnd == "\x00" {
+	if ripgrep && !options.files {
+		nameEnd = options.outputEnd()
+	}
+	if flags['0'] {
 		nameEnd = "\x00"
 	}
 	without := flags['L'] && !flags['q']

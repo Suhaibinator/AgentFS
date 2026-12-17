@@ -63,7 +63,7 @@ func (j *jsonReport) record(kind string, line, start, end int, multiline bool) e
 	}
 	terminated := bytes.HasSuffix(raw, []byte(j.run.options.recordEnd))
 	if !multiline && terminated {
-		raw = raw[:len(raw)-1]
+		raw = j.run.options.subject(raw[:len(raw)-1], true)
 	}
 	comma := ""
 	text := string(raw)

@@ -10,6 +10,12 @@ import (
 func TestLinuxCacheStatistics(t *testing.T) {
 	duration := regexp.MustCompile("(?m)^[0-9]+[.][0-9]{6} seconds")
 	for _, script := range []string{
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --stats 'alpha$'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --stats -o 'alpha$'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --stats -C1 'alpha$'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --stats -U 'alpha\\r?\\nbeta'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --stats -U --column 'alpha$'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --stats -U -o 'alpha\\r\\nbeta'",
 		"printf '\\033[0malpha\\n' | rg --color=always --stats alpha",
 		"rg --color=always --colors column:fg:0x80 --colors match:bg:0,255,255 --stats --column -bH a a.txt",
 		"rg --color=always --colors match:none --colors line:none --stats -nH a a.txt",
@@ -61,6 +67,12 @@ func TestLinuxCacheJSON(t *testing.T) {
 		return number.ReplaceAllString(s, "${1}0")
 	}
 	for _, script := range []string{
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --json 'alpha$'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --json -o 'alpha$'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --json -C1 'alpha$'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --json -U 'alpha\\r?\\nbeta'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --json -U --column 'alpha$'",
+		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --json -U -o 'alpha\\r\\nbeta'",
 		"rg --json --files a.txt", "rg --files --json alpha a.txt",
 		"rg --type-list --json alpha a.txt", "rg --files --json --no-json alpha a.txt",
 		"rg --json --color=always --colors match:fg:green alpha a.txt",

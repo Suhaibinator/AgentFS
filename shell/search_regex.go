@@ -56,6 +56,9 @@ func (o *textSearch) ripgrepPattern(patterns []string) (string, error) {
 		}
 		return pattern, nil
 	}
+	if o.crlf && !o.flags['U'] && containsLiteral(parsed, '\r') {
+		return "", errors.New(strings.Replace(unsupportedRipgrepMultiline.Error(), `\n`, `\r`, 1))
+	}
 	if !o.flags['U'] && containsLiteral(parsed, '\n') {
 		return "", unsupportedRipgrepMultiline
 	}

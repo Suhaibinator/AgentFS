@@ -33,7 +33,7 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 	}
 	prefix := c.options.linePrefix(c.header, i, -1, offset, "-")
 	body := c.options.lineBody(string(b), terminated, true)
-	return c.output(prefix + body + c.options.recordEnd)
+	return c.output(prefix + body + c.options.lineEnd(terminated, c.options.tooLong(string(b), terminated)))
 }
 
 func (c *contextLines) before(ctx context.Context, i, offset, n int) error {

@@ -191,7 +191,10 @@ type highlightedLine struct {
 }
 
 func (o *textSearch) highlight(text string, terminated bool) highlightedLine {
-	short := o.tooLong(text, terminated)
+	return o.highlightLine(text, o.tooLong(text, terminated))
+}
+
+func (o *textSearch) highlightLine(text string, short bool) highlightedLine {
 	if short {
 		text = o.linePreview(text)
 	}

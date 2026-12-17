@@ -29,6 +29,7 @@ type lineRegexp struct {
 	byteMode      bool
 	rejectInvalid bool
 	hasAssertions bool
+	crlf, allowCR bool
 }
 
 type wordAssertion uint8
@@ -178,7 +179,7 @@ func regexpByteInput(input string, wantOffsets bool) (string, []int) {
 }
 
 func (m *lineRegexp) useVM(input string) bool {
-	return m.hasAssertions || m.rejectInvalid && !utf8.ValidString(input)
+	return m.hasAssertions || m.crlf && strings.ContainsAny(input, "\r\n") || m.rejectInvalid && !utf8.ValidString(input)
 }
 
 func (m *lineRegexp) MatchString(s string) bool {
@@ -192,7 +193,7 @@ func (m *lineRegexp) MatchString(s string) bool {
 }
 
 func (m *lineRegexp) Match(b []byte) bool {
-	if !m.byteMode && !m.hasAssertions && (!m.rejectInvalid || utf8.Valid(b)) {
+	if !m.byteMode && !m.hasAssertions && !m.crlf && (!m.rejectInvalid || utf8.Valid(b)) {
 		return m.re.Match(b)
 	}
 	return m.MatchString(string(b))
@@ -270,7 +271,7 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 
 // FindAllSubmatchIndex follows regexp.Regexp.FindAllSubmatchIndex.
 func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
-	if !m.byteMode && !m.hasAssertions && (!m.rejectInvalid || utf8.Valid(b)) {
+	if !m.byteMode && !m.hasAssertions && !m.crlf && (!m.rejectInvalid || utf8.Valid(b)) {
 		return m.re.FindAllSubmatchIndex(b, n)
 	}
 	input := string(b)
@@ -351,7 +352,7 @@ type vmPosition struct {
 	invalid    bool
 }
 
-func runeContext(input string, pos int) vmPosition {
+func (m *lineRegexp) runeContext(input string, pos int) vmPosition {
 	at := vmPosition{pos: pos, prev: -1, next: -1}
 	if pos > 0 {
 		at.prev, _ = utf8.DecodeLastRuneInString(input[:pos])
@@ -362,6 +363,20 @@ func runeContext(input string, pos int) vmPosition {
 		at.invalid = at.next == utf8.RuneError && width == 1
 	}
 	at.flag = syntax.EmptyOpContext(at.prev, at.next)
+	if m.crlf {
+		// A pair is a single line break. An unpaired CR or LF is
+		// also a boundary, without splitting the physical input line.
+		if at.prev == '\r' && at.next == '\n' {
+			at.flag &^= syntax.EmptyBeginLine | syntax.EmptyEndLine
+		} else {
+			if at.prev == '\r' {
+				at.flag |= syntax.EmptyBeginLine
+			}
+			if at.next == '\r' {
+				at.flag |= syntax.EmptyEndLine
+			}
+		}
+	}
 	return at
 }
 
@@ -438,7 +453,7 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 	clist := &vmQueue{seen: make([]bool, len(m.prog.Inst))}
 	nlist := &vmQueue{seen: make([]bool, len(m.prog.Inst))}
 	var matched []int
-	at := runeContext(input, start)
+	at := m.runeContext(input, start)
 	for {
 		if matched == nil {
 			caps := make([]int, ncap)
@@ -457,7 +472,7 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 		}
 		var nextAt vmPosition
 		if width > 0 {
-			nextAt = runeContext(input, at.pos+width)
+			nextAt = m.runeContext(input, at.pos+width)
 		}
 		for i := 0; i < len(clist.threads); i++ {
 			t := clist.threads[i]
@@ -476,7 +491,7 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 				}
 				continue
 			}
-			if width == 0 || at.invalid && m.rejectInvalid {
+			if width == 0 || at.invalid && m.rejectInvalid || m.crlf && !m.allowCR && (at.next == '\r' || at.next == '\n') {
 				continue
 			}
 			var ok bool
@@ -484,7 +499,7 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 			case syntax.InstRuneAny:
 				ok = true
 			case syntax.InstRuneAnyNotNL:
-				ok = at.next != '\n'
+				ok = at.next != '\n' && (!m.crlf || at.next != '\r')
 			default:
 				ok = inst.MatchRune(at.next)
 			}

@@ -21,6 +21,7 @@ type textSearch struct {
 	stats                                bool
 	mmap                                 *bool
 	recordEnd                            string
+	crlf, crlfTextEnd                    bool
 	template                             *string
 	replacement                          []replacementPart
 	maxColumns                           int
@@ -173,8 +174,8 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		options.after = contextLines
 	}
 	options.showContext = options.passthru || options.before > 0 || options.after > 0 || !ripgrep && (options.before == 0 || options.after == 0)
-	if ripgrep && options.recordEnd == "\x00" && options.groupSeparator != "" {
-		options.groupSeparator = strings.TrimSuffix(options.groupSeparator, "\n") + options.recordEnd
+	if ripgrep && options.groupSeparator != "" {
+		options.groupSeparator = strings.TrimSuffix(options.groupSeparator, "\n") + options.outputEnd()
 	}
 	if !ripgrep && options.flags['o'] {
 		options.showContext = false
@@ -248,6 +249,7 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		return true
 	}
 	if arg == "--null-data" {
+		o.crlf = false
 		o.recordEnd = "\x00"
 		return true
 	}
@@ -272,6 +274,10 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		return true
 	}
 	switch arg {
+	case "--crlf":
+		o.crlf, o.recordEnd = true, "\n"
+	case "--no-crlf":
+		o.crlf = false
 	case "--json", "--no-json":
 		if arg == "--json" {
 			o.resetMode()

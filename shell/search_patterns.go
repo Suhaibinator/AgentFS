@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"syscall"
@@ -172,13 +173,20 @@ func (options *textSearch) compilePatterns(c *Call, rawPatterns []string, ripgre
 			if flags['i'] {
 				pattern = "(?i)" + pattern
 			}
-			if flags['U'] || options.recordEnd == "\x00" {
+			if flags['U'] || options.crlf || options.recordEnd == "\x00" {
 				pattern = "(?m)" + pattern
 				if flags['U'] && options.dotall {
 					pattern = "(?s)" + pattern
 				}
 			}
-			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, false, needPositions || flags['U'])
+			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, false, needPositions || flags['U'] || options.crlf)
+			if err == nil && options.crlf {
+				compiled.crlf = true
+				compiled.allowCR = flags['U']
+				options.crlfTextEnd = slices.ContainsFunc(compiled.prog.Inst, func(inst syntax.Inst) bool {
+					return inst.Op == syntax.InstEmptyWidth && syntax.EmptyOp(inst.Arg)&syntax.EmptyEndText != 0
+				})
+			}
 		} else if utf8Locale {
 			compiled, err = compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true, needPositions)
 		} else {
