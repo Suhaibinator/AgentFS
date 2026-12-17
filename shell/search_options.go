@@ -10,7 +10,7 @@ import (
 
 type textSearch struct {
 	encoding                             searchEncoding
-	column, heading, vimgrep             bool
+	column, noColumn, heading, vimgrep   bool
 	dotall                               bool
 	grepFilters                          grepFilters
 	files, typeList, reverse, binary     bool
@@ -36,7 +36,6 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 	options := textSearch{flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, maxDepth: -1, groupSeparator: "--\n"}
 	contextLines := -1
 	var operands []string
-	var noColumn bool
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
@@ -65,222 +64,18 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			}
 			continue
 		}
-		if ripgrep && long == "--context-separator" || !ripgrep && long == "--group-separator" {
-			if !attached {
-				if len(args) == 0 {
-					return options, missingSearchValue(long, ripgrep)
-				}
-				value, args = args[0], args[1:]
-			}
-			options.groupSeparator = value + "\n"
-			continue
-		}
-		if ripgrep && arg == "--no-context-separator" || !ripgrep && arg == "--no-group-separator" {
-			options.groupSeparator = ""
-			continue
-		}
-		if ripgrep {
-			switch arg {
-			case "--no-encoding":
-				options.encoding = searchEncoding{}
-				continue
-			case "--heading", "--no-heading":
-				options.heading = arg == "--heading"
-				continue
-			case "--column", "--no-column":
-				options.column = arg == "--column"
-				noColumn = !options.column
-				continue
-			case "--vimgrep":
-				options.vimgrep = true
-				continue
-			case "--no-byte-offset":
-				delete(options.flags, 'b')
-				continue
-			case "--follow":
-				options.follow = true
-				continue
-			case "--no-follow":
-				options.follow = false
-				continue
-			case "--files":
-				options.files = true
-				continue
-			case "--type-list":
-				options.typeList = true
-				continue
-			case "--null":
-				arg = "-0"
-			case "--unrestricted":
-				arg = "-u"
-			case "--no-ignore-dot":
-				options.noDot = true
-				continue
-			case "--no-ignore-vcs":
-				options.noVCS = true
-				continue
-			case "--no-ignore-parent":
-				options.noParent = true
-				continue
-			case "--no-require-git":
-				options.noRequireGit = true
-				continue
-			case "--binary":
-				options.binary = true
-				continue
-			case "--no-binary":
-				options.binary = false
-				continue
-			case "--smart-case":
-				arg = "-S"
-			case "--no-line-number":
-				arg = "-N"
-			case "--no-hidden":
-				options.hidden = false
-				continue
-			case "--ignore":
-				options.noIgnore = false
-				continue
-			case "--no-fixed-strings":
-				delete(options.flags, 'F')
-				continue
-			case "--no-text":
-				delete(options.flags, 'a')
-				continue
-			case "--no-invert-match":
-				delete(options.flags, 'v')
-				continue
-			case "--no-only-matching":
-				delete(options.flags, 'o')
-				continue
-			case "--no-messages":
-				options.flags['s'] = true
-				continue
-			case "--messages":
-				delete(options.flags, 's')
-				continue
-			case "--include-zero":
-				options.includeZero = true
-				continue
-			case "--no-include-zero":
-				options.includeZero = false
-				continue
-			case "--count-matches":
-				options.flags['c'] = true
-				delete(options.flags, 'l')
-				delete(options.flags, 'L')
-				options.countMatches = true
-				continue
-			}
-		}
-		switch arg {
-		case "--":
+		if arg == "--" {
 			operands = append(operands, args...)
-			goto parsed
-		case "--no-messages":
-			arg = "-s"
-		case "--silent":
-			if !ripgrep {
-				arg = "-q"
-			}
-		case "--null":
-			arg = "-Z"
-		case "--basic-regexp":
-			if !ripgrep {
-				arg = "-G"
-			}
-		case "--extended-regexp":
-			if !ripgrep {
-				arg = "-E"
-			}
-		case "--no-ignore-case":
-			if !ripgrep {
-				delete(options.flags, 'i')
+			break
+		}
+		if strings.HasPrefix(arg, "--") {
+			if options.setLong(arg, ripgrep) {
 				continue
 			}
-		case "--files-without-match":
-			delete(options.flags, 'l')
 			if ripgrep {
-				delete(options.flags, 'c')
+				return options, fmt.Errorf("unrecognized flag %s", arg)
 			}
-			options.flags['L'] = true
-			continue
-		case "--hidden":
-			if !ripgrep {
-				return options, usageErrorf("unsupported option %s", arg)
-			}
-			options.hidden = true
-			continue
-		case "--no-ignore":
-			if !ripgrep {
-				return options, fmt.Errorf("unsupported option %s", arg)
-			}
-			options.noIgnore = true
-			continue
-		case "--help":
-			if !ripgrep {
-				return options, usageErrorf("unsupported option %s", arg)
-			}
-			options.help = true
-			continue
-		case "--multiline":
-			if ripgrep {
-				arg = "-U"
-			}
-		case "--no-multiline":
-			if ripgrep {
-				delete(options.flags, 'U')
-				continue
-			}
-		case "--multiline-dotall", "--no-multiline-dotall":
-			if ripgrep {
-				options.dotall = arg == "--multiline-dotall"
-				continue
-			}
-		case "--recursive":
-			if !ripgrep {
-				arg = "-r"
-			}
-		case "--dereference-recursive":
-			if !ripgrep {
-				arg = "-R"
-			}
-		case "--line-number":
-			arg = "-n"
-		case "--byte-offset":
-			arg = "-b"
-		case "--ignore-case":
-			arg = "-i"
-		case "--case-sensitive":
-			if ripgrep {
-				arg = "-s"
-			}
-		case "--fixed-strings":
-			arg = "-F"
-		case "--text":
-			arg = "-a"
-		case "--invert-match":
-			arg = "-v"
-		case "--only-matching":
-			arg = "-o"
-		case "--count":
-			arg = "-c"
-		case "--files-with-matches":
-			arg = "-l"
-		case "--quiet":
-			arg = "-q"
-		case "--with-filename":
-			arg = "-H"
-		case "--no-filename":
-			if ripgrep {
-				arg = "-I"
-			} else {
-				arg = "-h"
-			}
-		case "--word-regexp":
-			arg = "-w"
-		case "--line-regexp":
-			arg = "-x"
+			return options, fmt.Errorf("unrecognized option '%s'\n%s", arg, grepUsage)
 		}
 		for i := 1; i < len(arg); i++ {
 			flag := arg[i]
@@ -298,103 +93,23 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 				}
 				break
 			}
-			allowed := "abniFvclqHhxw"
+			allowed := "abniFvclqHhxwo"
 			if ripgrep {
-				allowed += "IsUSoN0u.L"
+				allowed += "IsUSN0u.L"
 			} else {
-				allowed += "rREosILZG"
+				allowed += "rREsILZG"
 			}
-			if !strings.ContainsRune(allowed, rune(flag)) {
+			if strings.IndexByte(allowed, flag) < 0 {
 				if ripgrep {
-					if flag == '-' {
-						return options, fmt.Errorf("unrecognized flag %s", arg)
-					}
 					return options, fmt.Errorf("unrecognized flag -%c", flag)
-				}
-				if flag == '-' {
-					return options, fmt.Errorf("unrecognized option '%s'\n%s", arg, grepUsage)
 				}
 				return options, fmt.Errorf("invalid option -- '%c'\n%s", flag, grepUsage)
 			}
-			if !ripgrep {
-				switch flag {
-				case 'r', 'R':
-					options.flags['r'] = true
-					options.follow = flag == 'R'
-					continue
-				case 'I':
-					delete(options.flags, 'a')
-				case 'a':
-					delete(options.flags, 'I')
-				case 'Z':
-					flag = '0'
-				case 'L':
-					delete(options.flags, 'l')
-				}
-			}
-			if ripgrep {
-				switch flag {
-				case 'L':
-					options.follow = true
-					continue
-				case '.':
-					options.hidden = true
-					continue
-				case 'u':
-					options.unrestricted++
-					options.noIgnore = true
-					if options.unrestricted >= 2 {
-						options.hidden = true
-					}
-					if options.unrestricted >= 3 {
-						options.binary = true
-					}
-					continue
-				case 'h':
-					options.help = true
-					continue
-				case 'I':
-					flag = 'h'
-				case 'i', 's', 'S':
-					delete(options.flags, 'S')
-					delete(options.flags, 'i')
-					if flag != 's' {
-						options.flags[flag] = true
-					}
-					continue
-				case 'N':
-					delete(options.flags, 'n')
-				case 'n':
-					delete(options.flags, 'N')
-				case 'w':
-					delete(options.flags, 'x')
-				case 'x':
-					delete(options.flags, 'w')
-				}
-			}
-			switch flag {
-			case 'H':
-				delete(options.flags, 'h')
-			case 'h':
-				delete(options.flags, 'H')
-			case 'c':
-				if ripgrep {
-					delete(options.flags, 'l')
-					delete(options.flags, 'L')
-					options.countMatches = false
-				}
-			case 'l':
-				delete(options.flags, 'L')
-				if ripgrep {
-					delete(options.flags, 'c')
-				}
-			}
-			options.flags[flag] = true
+			options.setShort(flag, ripgrep)
 		}
 	}
-parsed:
 	if options.vimgrep {
-		options.column = !noColumn
+		options.column = !options.noColumn
 		options.flags['H'] = !options.flags['h']
 	}
 	if (options.column || options.vimgrep) && !options.flags['N'] {
@@ -437,6 +152,194 @@ parsed:
 	return options, nil
 }
 
+// Alias spellings share the short option's interactions and precedence.
+var searchAliases = map[string]byte{
+	"--line-number": 'n', "--byte-offset": 'b', "--ignore-case": 'i',
+	"--fixed-strings": 'F', "--text": 'a', "--invert-match": 'v',
+	"--only-matching": 'o', "--count": 'c', "--files-with-matches": 'l',
+	"--quiet": 'q', "--with-filename": 'H', "--word-regexp": 'w', "--line-regexp": 'x',
+}
+
+var rgAliases = map[string]byte{
+	"--smart-case": 'S', "--case-sensitive": 's', "--no-line-number": 'N',
+	"--no-filename": 'I', "--multiline": 'U', "--follow": 'L', "--null": '0',
+	"--unrestricted": 'u', "--help": 'h', "--hidden": '.',
+}
+
+var grepAliases = map[string]byte{
+	"--no-messages": 's', "--silent": 'q', "--null": 'Z', "--basic-regexp": 'G',
+	"--extended-regexp": 'E', "--recursive": 'r', "--dereference-recursive": 'R',
+	"--no-filename": 'h',
+}
+
+func (o *textSearch) setLong(arg string, rg bool) bool {
+	flag := searchAliases[arg]
+	if flag == 0 {
+		if rg {
+			flag = rgAliases[arg]
+		} else {
+			flag = grepAliases[arg]
+		}
+	}
+	if flag != 0 {
+		o.setShort(flag, rg)
+		return true
+	}
+	if arg == "--files-without-match" {
+		delete(o.flags, 'l')
+		if rg {
+			delete(o.flags, 'c')
+		}
+		o.flags['L'] = true
+		return true
+	}
+	if !rg {
+		switch arg {
+		case "--no-ignore-case":
+			delete(o.flags, 'i')
+		case "--no-group-separator":
+			o.groupSeparator = ""
+		default:
+			return false
+		}
+		return true
+	}
+	switch arg {
+	case "--no-context-separator":
+		o.groupSeparator = ""
+	case "--no-encoding":
+		o.encoding = searchEncoding{}
+	case "--heading", "--no-heading":
+		o.heading = arg == "--heading"
+	case "--column", "--no-column":
+		o.column = arg == "--column"
+		o.noColumn = !o.column
+	case "--vimgrep":
+		o.vimgrep = true
+	case "--no-byte-offset":
+		delete(o.flags, 'b')
+	case "--no-follow":
+		o.follow = false
+	case "--files":
+		o.files = true
+	case "--type-list":
+		o.typeList = true
+	case "--ignore-dot", "--no-ignore-dot":
+		o.noDot = arg == "--no-ignore-dot"
+	case "--ignore-vcs", "--no-ignore-vcs":
+		o.noVCS = arg == "--no-ignore-vcs"
+	case "--ignore-parent", "--no-ignore-parent":
+		o.noParent = arg == "--no-ignore-parent"
+	case "--require-git", "--no-require-git":
+		o.noRequireGit = arg == "--no-require-git"
+	case "--binary", "--no-binary":
+		o.binary = arg == "--binary"
+	case "--no-hidden":
+		o.hidden = false
+	case "--ignore", "--no-ignore":
+		o.noIgnore = arg == "--no-ignore"
+	case "--no-fixed-strings":
+		delete(o.flags, 'F')
+	case "--no-text":
+		delete(o.flags, 'a')
+	case "--no-invert-match":
+		delete(o.flags, 'v')
+	case "--no-only-matching":
+		delete(o.flags, 'o')
+	case "--no-messages", "--messages":
+		o.flags['s'] = arg == "--no-messages"
+	case "--include-zero", "--no-include-zero":
+		o.includeZero = arg == "--include-zero"
+	case "--count-matches":
+		o.setShort('c', true)
+		o.countMatches = true
+	case "--no-multiline":
+		delete(o.flags, 'U')
+	case "--multiline-dotall", "--no-multiline-dotall":
+		o.dotall = arg == "--multiline-dotall"
+	default:
+		return false
+	}
+	return true
+}
+
+func (o *textSearch) setShort(flag byte, ripgrep bool) {
+	if !ripgrep {
+		switch flag {
+		case 'r', 'R':
+			o.flags['r'] = true
+			o.follow = flag == 'R'
+			return
+		case 'I':
+			delete(o.flags, 'a')
+		case 'a':
+			delete(o.flags, 'I')
+		case 'Z':
+			flag = '0'
+		case 'L':
+			delete(o.flags, 'l')
+		}
+	}
+	if ripgrep {
+		switch flag {
+		case 'L':
+			o.follow = true
+			return
+		case '.':
+			o.hidden = true
+			return
+		case 'u':
+			o.unrestricted++
+			o.noIgnore = true
+			if o.unrestricted >= 2 {
+				o.hidden = true
+			}
+			if o.unrestricted >= 3 {
+				o.binary = true
+			}
+			return
+		case 'h':
+			o.help = true
+			return
+		case 'I':
+			flag = 'h'
+		case 'i', 's', 'S':
+			delete(o.flags, 'S')
+			delete(o.flags, 'i')
+			if flag != 's' {
+				o.flags[flag] = true
+			}
+			return
+		case 'N':
+			delete(o.flags, 'n')
+		case 'n':
+			delete(o.flags, 'N')
+		case 'w':
+			delete(o.flags, 'x')
+		case 'x':
+			delete(o.flags, 'w')
+		}
+	}
+	switch flag {
+	case 'H':
+		delete(o.flags, 'h')
+	case 'h':
+		delete(o.flags, 'H')
+	case 'c':
+		if ripgrep {
+			delete(o.flags, 'l')
+			delete(o.flags, 'L')
+			o.countMatches = false
+		}
+	case 'l':
+		delete(o.flags, 'L')
+		if ripgrep {
+			delete(o.flags, 'c')
+		}
+	}
+	o.flags[flag] = true
+}
+
 // Smart case ignores regex syntax such as the S in \S. An uppercase
 // literal in any of the patterns makes the entire search case-sensitive.
 func smartIgnoreCase(patterns []string, fixed bool) bool {
@@ -466,13 +369,18 @@ func smartIgnoreCase(patterns []string, fixed bool) bool {
 	return literal
 }
 
-var searchValueFlags = map[string]byte{"--file": 'f', "--regexp": 'e', "--before-context": 'B', "--after-context": 'A', "--context": 'C', "--max-count": 'm'}
-
-var grepValueFlags = map[string]byte{
-	"--include": 'i', "--exclude": 'x', "--exclude-dir": 'D', "--binary-files": 'b',
+var searchValueFlags = map[string]byte{
+	"--file": 'f', "--regexp": 'e', "--before-context": 'B', "--after-context": 'A', "--context": 'C', "--max-count": 'm',
 }
 
-var ripgrepValueFlags = map[string]byte{"--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd', "--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K'}
+var grepValueFlags = map[string]byte{
+	"--group-separator": ':', "--include": 'i', "--exclude": 'x', "--exclude-dir": 'D', "--binary-files": 'b',
+}
+
+var ripgrepValueFlags = map[string]byte{
+	"--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
+	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K',
+}
 
 func missingSearchValue(name string, rg bool) error {
 	if rg {
@@ -486,6 +394,9 @@ func missingSearchValue(name string, rg bool) error {
 
 func (options *textSearch) setValue(flag byte, name, value string, rg bool, contextLines *int) error {
 	switch flag {
+	case ':':
+		options.groupSeparator = value + "\n"
+		return nil
 	case 'i', 'x':
 		options.grepFilters.files = append(options.grepFilters.files, grepRule{value, flag == 'i'})
 		return nil
