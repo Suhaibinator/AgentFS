@@ -245,7 +245,7 @@ func TestRecursiveSearchWithSubmodulesUsesArchive(t *testing.T) {
 			// neither a directory nor a regular file, which searches skip.
 			want := "-rw-r--r-- README\n---------- decNumber\n---------- oniguruma\n" +
 				"/hello/modules\n/hello/modules/deep\n/hello/modules/deep/libx\n" +
-				"cd: open directory /hello/vendor/oniguruma: not a directory\n"
+				"bash: line 1: cd: /hello/vendor/oniguruma: Not a directory\n"
 			if got := run("ls -l /hello/vendor | grep -v total; find /hello/modules; cd /hello/vendor/oniguruma 2>&1 || true"); got != want {
 				t.Fatalf("submodules shown as:\n%s\nwant:\n%s", got, want)
 			}
