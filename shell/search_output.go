@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"strconv"
+	"strings"
 
 	"github.com/rivo/uniseg"
 )
@@ -10,27 +11,54 @@ import (
 // Column numbers and byte offsets are in bytes, even in UTF-8 mode.
 // A whole-line result uses the offset of its line. -o uses the match.
 func (o *textSearch) matchPrefix(header string, line, column, offset int) string {
+	return o.linePrefix(header, line, column, offset, ":")
+}
+
+func (o *textSearch) linePrefix(header string, line, column, offset int, separator string) string {
 	header = o.styleHeader(header)
 	if o.flags['n'] {
-		header += o.style(lineStyle, strconv.Itoa(line+1)) + ":"
+		header += o.style(lineStyle, strconv.Itoa(line+1)) + separator
 	}
 	if o.column && column >= 0 {
-		header += o.style(columnStyle, strconv.Itoa(column+1)) + ":"
+		header += o.style(columnStyle, strconv.Itoa(column+1)) + separator
 	}
 	if o.flags['b'] {
-		header += o.style(columnStyle, strconv.Itoa(offset)) + ":"
+		header += o.style(columnStyle, strconv.Itoa(offset)) + separator
 	}
 	return header
 }
 
 func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, output func(string) error) (bool, error) {
+	return o.printLineMatches(ctx, pattern, text, header, line, offset, ripgrep, terminated, ":", output)
+}
+
+// Inverted searches print matches on context lines. In multiline mode
+// the matcher sees the record terminator even though the printer elides it.
+func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, separator string, output func(string) error) (bool, error) {
 	printed := false
-	matches := pattern.matchOffsets(ctx, text, !ripgrep || terminated)
+	contextLine := separator == "-"
+	includeEnd := !ripgrep || terminated
+	if contextLine && terminated && o.flags['U'] {
+		text += o.recordEnd
+		includeEnd = false
+	}
+	matches := pattern.matchOffsets(ctx, text, includeEnd)
 	if o.template != nil {
 		var err error
-		text, matches, err = o.replaceMatches(ctx, pattern, text, o.flags['o'] || o.color || o.vimgrep || o.maxColumns > 0, terminated)
+		text, matches, err = o.replaceMatches(ctx, pattern, text, o.flags['o'] || o.color || o.vimgrep || o.maxColumns > 0, includeEnd)
 		if err != nil {
 			return false, err
+		}
+	}
+	if contextLine && terminated && o.flags['U'] {
+		text = strings.TrimSuffix(text, o.recordEnd)
+		spans := matches
+		matches = func(yield func(int, int) bool) {
+			for start, end := range spans {
+				if !yield(min(start, len(text)), min(end, len(text))) {
+					return
+				}
+			}
 		}
 	}
 	whole := text
@@ -54,9 +82,12 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
+		if contextLine && column < 0 {
+			return false, nil
+		}
 		whole = h.body()
 		if !o.vimgrep || column < 0 {
-			return true, output(o.matchPrefix(header, line, column, offset) + whole + o.recordEnd)
+			return true, output(o.linePrefix(header, line, column, offset, separator) + whole + o.recordEnd)
 		}
 		// The preview printer resets even an empty match style. Account
 		// for those bytes on every line the printer actually emits.
@@ -83,14 +114,17 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 			o.styleBytes += repeatedStyle
 		}
 		printed = true
-		if err := output(o.matchPrefix(header, line, start, pos) + body + o.recordEnd); err != nil {
+		if contextLine && o.vimgrep && !o.flags['o'] {
+			pos += start
+		}
+		if err := output(o.linePrefix(header, line, start, pos, separator) + body + o.recordEnd); err != nil {
 			return printed, err
 		}
 		if !o.flags['o'] && !o.vimgrep {
 			break
 		}
 	}
-	if !printed && ripgrep && ctx.Err() == nil {
+	if !printed && ripgrep && !contextLine && ctx.Err() == nil {
 		return true, output(o.matchPrefix(header, line, -1, offset) + whole + o.recordEnd)
 	}
 	return printed, ctx.Err()

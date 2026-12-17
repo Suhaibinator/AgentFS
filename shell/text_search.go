@@ -159,11 +159,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	showPositions := flags['o'] || options.column || options.vimgrep || options.colorMatches() || options.template != nil ||
 		options.stats && !options.json && options.maxColumns > 0
 	needPositions := (showPositions && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
-	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || options.colorMatches() && options.showContext)
+	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || ripgrep && showPositions && options.showContext)
 	if err != nil {
 		return failure(err)
 	}
-	if !options.files && options.template != nil && needPositions {
+	if !options.files && options.template != nil && (needPositions || ripgrep && options.showContext) {
 		options.replacement = patterns[0].replacement(*options.template)
 	}
 	// Skip a file only if every match requires a literal prefix absent

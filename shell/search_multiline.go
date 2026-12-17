@@ -5,6 +5,7 @@ import (
 	"context"
 	"iter"
 	"regexp/syntax"
+	"strings"
 )
 
 // Like ripgrep, use ordinary line counting when -U has no effect on the
@@ -29,6 +30,37 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 		}
 	}
 	return false
+}
+
+// An inverted multiline search skips to the next record after the
+// first match. A second match on the same line must not exclude more
+// lines, even if it would extend beyond the end of the first match.
+func (m *lineRegexp) excludedLines(ctx context.Context, text string, separator byte) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		for pos := 0; pos < len(text) && ctx.Err() == nil; {
+			var match []int
+			if m.useVM(text) {
+				match = m.exec(text[pos:], 0, true)
+			} else {
+				match = m.re.FindStringIndex(text[pos:])
+			}
+			if match == nil {
+				return
+			}
+			start, end := pos+match[0], pos+match[1]
+			if start == end || text[end-1] != separator {
+				if n := strings.IndexByte(text[end:], separator); n >= 0 {
+					end += n + 1
+				} else {
+					end = len(text)
+				}
+			}
+			if !yield(start, end) {
+				return
+			}
+			pos = end
+		}
+	}
 }
 
 // A non-preview -M omission reports the count for the entire run of
@@ -88,7 +120,9 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 	}
 	text := string(data)
 	matches := pattern.matchOffsets(ctx, text, true)
-	if o.template != nil && !summary && !flags['v'] {
+	if flags['v'] {
+		matches = pattern.excludedLines(ctx, text, o.recordEnd[0])
+	} else if o.template != nil && !summary {
 		replaced, spans, err := o.replaceMatches(ctx, pattern, text, true, true)
 		if err != nil {
 			return false, err
@@ -130,12 +164,12 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 		offset += len(line) + 1
 		hit := ok && start < offset
 		selected := hit != flags['v']
-		if !selected {
+		if !selected || flags['v'] {
 			if err := flush(); err != nil {
 				return false, err
 			}
 		}
-		if selected && last+1 != i {
+		if selected && (last+1 != i || flags['v']) {
 			groups++
 			if o.maxCount >= 0 && groups > o.maxCount {
 				break
