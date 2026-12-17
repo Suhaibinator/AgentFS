@@ -37,9 +37,10 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 // lines, even if it would extend beyond the end of the first match.
 func (m *lineRegexp) excludedLines(ctx context.Context, text string, separator byte) iter.Seq2[int, int] {
 	return func(yield func(int, int) bool) {
+		useVM := m.useVM(text)
 		for pos := 0; pos < len(text) && ctx.Err() == nil; {
 			var match []int
-			if m.useVM(text) {
+			if useVM {
 				match = m.exec(text[pos:], 0, true)
 			} else {
 				match = m.re.FindStringIndex(text[pos:])
@@ -63,24 +64,30 @@ func (m *lineRegexp) excludedLines(ctx context.Context, text string, separator b
 	}
 }
 
+// A match ending in a separator belongs to the preceding line. Two
+// matches separated by an unselected line start distinct groups.
+func multilineGap(data []byte, separator byte, start, end, next int) bool {
+	if end > start && data[end-1] == separator {
+		end--
+	}
+	return bytes.Count(data[end:next], []byte{separator}) > 1
+}
+
 // A non-preview -M omission reports the count for the entire run of
 // adjacent matching lines. Look ahead only in this mode. Replaying the
 // iterator avoids retaining a potentially unbounded list of locations.
 func multilineCounts(matches iter.Seq2[int, int], data []byte, separator byte) iter.Seq[int] {
 	return func(yield func(int) bool) {
-		count, previous := 0, 0
+		count, lo, hi := 0, 0, 0
 		for start, end := range matches {
-			if count > 0 && bytes.Count(data[previous:start], []byte{separator}) > 1 {
+			if count > 0 && multilineGap(data, separator, lo, hi, start) {
 				if !yield(count) {
 					return
 				}
 				count = 0
 			}
 			count++
-			previous = end
-			if end > start && data[end-1] == separator {
-				previous--
-			}
+			lo, hi = start, end
 		}
 		if count != 0 {
 			yield(count)
@@ -151,7 +158,11 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 		groupLine = -1
 		return err
 	}
-	offset, groups, last := 0, 0, -2
+	offset, selectedCount, last := 0, 0, -2
+	// When a limit interrupts the final multiline group, rg's final
+	// context pass repeats the record that exhausted the budget.
+	tailLine, tailOffset := -1, 0
+	var tail []byte
 	// --column is relative to the start of an adjacent group. -o uses
 	// each match's start within that group, including continuation lines.
 	base, firstColumn, groupMatches := 0, -1, 0
@@ -169,10 +180,30 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 				return false, err
 			}
 		}
-		if selected && (last+1 != i || flags['v']) {
-			groups++
-			if o.maxCount >= 0 && groups > o.maxCount {
+		// A contiguous match group occupies one slot, even inside
+		// trailing context. Inverted results occupy one slot per line.
+		continuation := selected && last+1 == i && !flags['v']
+		limited := o.maxCount >= 0 && selectedCount >= o.maxCount
+		if limited && !continuation {
+			if around.after == 0 {
+				if flags['v'] && ok && start < pos {
+					start, end, ok = next()
+				}
 				break
+			}
+			if !flags['v'] && around.after == 1 && ok {
+				tailLine, tailOffset, tail = i, pos, line
+			}
+			if selected {
+				around.after--
+			}
+		}
+		if selected && !continuation {
+			if !summary {
+				selectedCount++
+				if o.passthru && selectedCount == o.maxCount && !flags['v'] {
+					tailLine, tailOffset, tail = i, pos, line
+				}
 			}
 			base = pos
 			if hit {
@@ -196,7 +227,7 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 			if stats != nil {
 				stats.lines++
 			}
-			if o.showContext && !summary {
+			if o.showContext && !summary && !limited {
 				if err := around.before(ctx, i, pos, o.before); err != nil {
 					return false, err
 				}
@@ -212,6 +243,9 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 		for ok && start < offset {
 			if !flags['v'] {
 				if start >= pos {
+					if summary {
+						selectedCount++
+					}
 					if stats != nil {
 						stats.matches++
 					}
@@ -270,6 +304,26 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 	}
 	if err := flush(); err != nil {
 		return false, err
+	}
+	// The multiline searcher reads ahead by one group before reporting
+	// it. If the last context line interrupted a gap, consume just that
+	// pending group to tell whether the final context pass was reached.
+	if tailLine >= 0 && tailLine > last {
+		for ok {
+			lo, hi := start, end
+			start, end, ok = next()
+			if ok && multilineGap(data, o.recordEnd[0], lo, hi, start) {
+				break
+			}
+		}
+	}
+	if tailLine >= 0 && !ok && ctx.Err() == nil {
+		if err := around.line(tailLine, tail, tailOffset); err != nil {
+			return false, err
+		}
+	}
+	if stats != nil && ok {
+		stats.searched = min(stats.searched, int64(end))
 	}
 	return false, ctx.Err()
 }

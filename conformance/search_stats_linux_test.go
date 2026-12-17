@@ -23,6 +23,13 @@ func TestLinuxCacheStatistics(t *testing.T) {
 		"rg -U --stats --vimgrep 'a\\nb' a.txt", "rg -U --stats --vimgrep -o 'a\\nb' a.txt",
 		"rg -U --stats --vimgrep -M2 'a\\nb|a' a.txt",
 		"rg -U --stats --vimgrep --color=always 'a\\nb|a' a.txt",
+		`rg -U --stats -m1 'a\nb|h' loc`,
+		`rg -U --stats -m1 -C1 'a\nb|h' loc`,
+		`rg -U --stats -m1 -C2 'a\nb' loc`,
+		`rg -U --stats -m2 -c 'a\nb|h' loc`,
+		`rg -U --stats -vm1 'a\nb' loc`,
+		`rg -U --stats -vm1 -A1 'a\nb' loc`,
+		`rg -U --stats -vb -C1 --vimgrep --color=always 'a\nb|h|m' loc`,
 		"rg --stats alpha a.txt", "rg --stats absent a.txt",
 		"rg --stats -n -o a a.txt", "rg --stats -v alpha a.txt",
 		"rg --stats -m1 -A1 . a.txt", "rg --stats --no-mmap -m1 alpha a.txt",
@@ -37,6 +44,7 @@ func TestLinuxCacheStatistics(t *testing.T) {
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "loc", data: "foo start\nalpha\nbeta test beta\ngamma\nalpha\nbeta\nlast\n"},
 				{name: "binary", data: "alpha\x00beta\nalpha2\n"},
 			}, normalize: func(s string) string { return duration.ReplaceAllString(s, "TIME seconds") }})
 		})
@@ -59,6 +67,11 @@ func TestLinuxCacheJSON(t *testing.T) {
 		"rg --json --colors match:fg:bad alpha a.txt",
 		"rg --json --color=always alpha a.txt", "rg -p --json alpha a.txt",
 		"rg -U --json --vimgrep 'a\\nb' a.txt",
+		`rg -U --json -m1 'a\nb|h' loc`,
+		`rg -U --json -m1 -A1 'a\nb' loc`,
+		`rg -U --json -m1 -A2 'a\nb' loc`,
+		`rg -U --json -v -C1 'a\nb|h' loc`,
+		`rg -U --json -v -C1 'a\n' loc`,
 		"rg --json alpha a.txt", "rg --json absent a.txt",
 		"rg --json -n -o a a.txt", "rg --json -N -r ignored alpha a.txt",
 		"rg --json -v alpha a.txt", "rg --json -v -C1 alpha a.txt",
@@ -80,6 +93,7 @@ func TestLinuxCacheJSON(t *testing.T) {
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script, normalize: times, files: []extraFile{
+				{name: "loc", data: "foo start\nalpha\nbeta test beta\ngamma\nalpha\nbeta\nlast\n"},
 				{name: "binary", data: "alpha\x00beta\nalpha2\n"}, {name: "invalid", data: "alpha\xffxy\n"},
 				{name: "bom", data: "\ufeffalpha\n"}, {name: "markup", data: "<alpha & École>\n"},
 			}})
