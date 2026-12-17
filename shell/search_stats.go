@@ -25,6 +25,9 @@ func (s *searchStats) add(f *searchStats) {
 }
 
 func (s *searchRun) summary() error {
+	if s.options.json {
+		return s.jsonSummary()
+	}
 	v := s.stats
 	return s.writeResult(fmt.Sprintf("\n%d matches\n%d matched lines\n%d files contained matches\n%d files searched\n%d bytes printed\n%d bytes searched\n%.6f seconds spent searching\n%.6f seconds\n",
 		v.matches, v.lines, v.withMatch, v.searches, v.printed, v.searched, v.elapsed.Seconds(), time.Since(s.started).Seconds()))

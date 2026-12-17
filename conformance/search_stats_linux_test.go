@@ -12,6 +12,7 @@ func TestLinuxCacheStatistics(t *testing.T) {
 	for _, script := range []string{
 		"rg --stats alpha a.txt", "rg --stats absent a.txt",
 		"rg --stats -n -o a a.txt", "rg --stats -v alpha a.txt",
+		"rg --stats -m1 -A1 . a.txt", "rg --stats --no-mmap -m1 alpha a.txt",
 		"rg --stats -nC1 beta a.txt", "rg --stats -m1 -A1 alpha a.txt",
 		"rg --stats -j1 alpha a.txt b.txt", "rg --stats --sort path -g '*.txt' alpha .",
 		"rg --stats -j1 -l alpha a.txt b.txt", "rg --stats -j1 -c alpha a.txt b.txt",
@@ -25,6 +26,44 @@ func TestLinuxCacheStatistics(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
 				{name: "binary", data: "alpha\x00beta\nalpha2\n"},
 			}, normalize: func(s string) string { return duration.ReplaceAllString(s, "TIME seconds") }})
+		})
+	}
+}
+
+// Ripgrep reports the same duration in seconds, nanoseconds and rounded
+// human-readable form. Preserve the event schema, order and field types.
+func TestLinuxCacheJSON(t *testing.T) {
+	human := regexp.MustCompile("\"human\":\"[0-9]+[.][0-9]{6}s\"")
+	number := regexp.MustCompile("(\"(?:secs|nanos)\":)[0-9]+")
+	times := func(s string) string {
+		s = human.ReplaceAllString(s, "\"human\":\"TIME\"")
+		return number.ReplaceAllString(s, "${1}0")
+	}
+	for _, script := range []string{
+		"rg --json alpha a.txt", "rg --json absent a.txt",
+		"rg --json -n -o a a.txt", "rg --json -N -r ignored alpha a.txt",
+		"rg --json -v alpha a.txt", "rg --json -v -C1 alpha a.txt",
+		"rg --json -C1 beta a.txt", "rg --json -m1 -A1 alpha a.txt",
+		"rg --json -j1 alpha a.txt b.txt", "rg --json --sort path -g '*.txt' alpha .",
+		"rg --json -j1 -q alpha a.txt", "rg --json -j1 -q absent a.txt",
+		"rg --json -I --heading -0 alpha a.txt", "rg --json alpha missing",
+		"rg --json -U 'a\\nb' a.txt", "rg --json -U '\\n' a.txt",
+		"rg --json --passthru alpha a.txt", "rg --json --passthru absent a.txt",
+		"rg --json alpha binary", "rg --json -a alpha binary",
+		"rg --json -g binary alpha .", "rg --json alpha invalid",
+		"rg --json alpha bom", "rg --json alpha markup", "rg --json -i école markup",
+		"rg --json --null-data alpha binary", "rg --json -e '' b.txt", "rg --json '$' b.txt",
+		"rg --json -m1 -A1 . a.txt", "rg --json -U -C1 'a\\nb' a.txt",
+		"rg --json -e '(' a.txt", "rg --json 'gamma$' b.txt",
+		"rg --json --no-json alpha a.txt", "rg --json -c alpha a.txt",
+		"rg -c --json alpha a.txt", "rg --json -l alpha a.txt",
+		"printf 'aa\\n' | rg --json a", "rg --json alpha <a.txt",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, normalize: times, files: []extraFile{
+				{name: "binary", data: "alpha\x00beta\nalpha2\n"}, {name: "invalid", data: "alpha\xffxy\n"},
+				{name: "bom", data: "\ufeffalpha\n"}, {name: "markup", data: "<alpha & École>\n"},
+			}})
 		})
 	}
 }

@@ -76,7 +76,7 @@ var errReplacementLimit = errors.New("replacement exceeds output limit")
 // Positions for --column, --vimgrep and -o refer to the replaced text.
 // Bound both the expanded text and the position table independently of
 // how much a capture is repeated. Nothing is written to the filesystem.
-func (o *textSearch) replaceMatches(ctx context.Context, m *lineRegexp, text string, all bool) (string, iter.Seq2[int, int], error) {
+func (o *textSearch) replaceMatches(ctx context.Context, m *lineRegexp, text string, all, includeEnd bool) (string, iter.Seq2[int, int], error) {
 	var out strings.Builder
 	var spans [][2]int
 	appendText := func(s string) bool {
@@ -87,7 +87,7 @@ func (o *textSearch) replaceMatches(ctx context.Context, m *lineRegexp, text str
 		return true
 	}
 	prev := 0
-	for match := range m.matchIndices(ctx, text, true) {
+	for match := range m.matchIndices(ctx, text, true, includeEnd) {
 		if !appendText(text[prev:match[0]]) {
 			return "", nil, errReplacementLimit
 		}

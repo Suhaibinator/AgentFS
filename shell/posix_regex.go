@@ -201,9 +201,9 @@ func (m *lineRegexp) Match(b []byte) bool {
 // matchOffsets streams non-overlapping matches using offsets in the original
 // input. Keeping the whole line in the VM preserves anchors and word borders
 // while advancing past each match.
-func (m *lineRegexp) matchOffsets(ctx context.Context, text string) iter.Seq2[int, int] {
+func (m *lineRegexp) matchOffsets(ctx context.Context, text string, includeEnd bool) iter.Seq2[int, int] {
 	return func(yield func(int, int) bool) {
-		for match := range m.matchIndices(ctx, text, false) {
+		for match := range m.matchIndices(ctx, text, false, includeEnd) {
 			if !yield(match[0], match[1]) {
 				return
 			}
@@ -213,7 +213,7 @@ func (m *lineRegexp) matchOffsets(ctx context.Context, text string) iter.Seq2[in
 
 // Yield one match at a time, optionally retaining internal submatch offsets
 // for ripgrep replacement. Word assertions stay in the internal numbering.
-func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures bool) iter.Seq[[]int] {
+func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, includeEnd bool) iter.Seq[[]int] {
 	return func(yield func([]int) bool) {
 		input := text
 		var offsets []int
@@ -246,6 +246,11 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures boo
 				return
 			}
 			start, end := match[0], match[1]
+			// Ripgrep can select a final unterminated line by its end
+			// anchor, but does not report a submatch past the last byte.
+			if !includeEnd && start == len(input) {
+				return
+			}
 			if start != end || end != previousEnd {
 				if offsets != nil {
 					match[0], match[1] = offsets[start], offsets[end]

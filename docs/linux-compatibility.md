@@ -16,7 +16,6 @@ also occur without a disk cache.
 | Script | Expected on the pinned Linux image | Observed in AgentFS |
 | --- | --- | --- |
 | `rg -P 'a(?=l)' a.txt` and `grep -P 'a(?=l)' a.txt` | Print `alpha` with the PCRE2 engine | Reject `-P` with status 2 |
-| `rg --json alpha a.txt` | Emit begin, match, end and summary records | Reject the flag with status 2 |
 | `rg --color=always alpha a.txt` | Include ANSI escape sequences even through a pipe | Reject forced color with status 2 |
 | `rg --sort modified alpha a.txt` | Print `alpha` and order multiple inputs by modification time | Reject this sort key with status 2 |
 | `rg --version` | Report ripgrep 14.1.1 and build features | Reject the flag with status 2 |

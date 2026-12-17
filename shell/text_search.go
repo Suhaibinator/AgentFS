@@ -63,6 +63,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
       --heading            Group results under file names
   -n, --line-number        Show line numbers
   -N, --no-line-number     Suppress line numbers
+      --json               Write JSON Lines with matches and search statistics
       --stats              Report search statistics
       --count-matches      Count occurrences
   -A, --after-context N    Show N following lines

@@ -11,6 +11,7 @@ import (
 // A huge -B value never causes a proportional allocation. The group marker
 // spans inputs, but the cursor and pending after-context belong to one file.
 type contextLines struct {
+	json              *jsonReport
 	options           *textSearch
 	data              []byte
 	last, after       int
@@ -21,6 +22,10 @@ type contextLines struct {
 }
 
 func (c *contextLines) line(i int, b []byte, offset int) error {
+	c.last = i
+	if c.json != nil {
+		return c.json.record("context", i, offset, offset+len(b)+1, false)
+	}
 	prefix := c.header
 	if c.numbers {
 		prefix += strconv.Itoa(i+1) + "-"
@@ -28,7 +33,6 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 	if c.offsets {
 		prefix += strconv.Itoa(offset) + "-"
 	}
-	c.last = i
 	return c.output(prefix + c.options.lineBody(string(b), offset+len(b) < len(c.data), true) + c.options.recordEnd)
 }
 

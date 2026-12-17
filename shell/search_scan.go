@@ -78,7 +78,7 @@ func (s *searchRun) selects(line []byte) bool {
 
 // search reads one input. It returns stopTextSearch when -q has found a
 // match, which ends the whole search.
-func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool) error {
+func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool) (result error) {
 	options, flags := s.options, s.options.flags
 	mode := s.inputMode(explicit)
 	s.searched = true
@@ -94,6 +94,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		return ctx.Err()
 	}
 	var stats *searchStats
+	var reportJSON *jsonReport
 	if s.stats != nil {
 		start := time.Now()
 		stats = &searchStats{searches: 1, searched: int64(len(data))}
@@ -101,6 +102,14 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			stats.elapsed = time.Since(start)
 			if stats.lines > 0 {
 				stats.withMatch = 1
+			}
+			if reportJSON != nil {
+				if !reportJSON.began {
+					return
+				}
+				if result == nil {
+					result = reportJSON.end()
+				}
 			}
 			s.stats.add(stats)
 		}()
@@ -143,6 +152,16 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		stats.searched = int64(nul)
 		if mode == binaryQuit && nul < 64<<10 {
 			stats.searched = 0
+		}
+	}
+	if options.json && !flags['q'] {
+		reportJSON = &jsonReport{ctx: ctx, run: s, path: jsonBytes(name), stats: stats, data: data, binary: nul}
+		if mode == binaryConvert {
+			// JSON retains the original bytes in every reported line.
+			mode = binaryAsText
+			if streamed {
+				stats.searched = int64(len(data))
+			}
 		}
 	}
 	count, selected := 0, 0
@@ -189,7 +208,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			}
 			return output(name + s.nameEnd)
 		}
-		if flags['c'] && !flags['q'] && !flags['l'] && (count != 0 || !s.ripgrep || options.includeZero) {
+		if flags['c'] && !flags['q'] && !flags['l'] && (selected != 0 || !s.ripgrep || options.includeZero) {
 			end := "\n"
 			if s.ripgrep {
 				end = options.recordEnd
@@ -215,7 +234,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				return true, output(fmt.Sprintf("%sbinary file matches (found \"\\0\" byte around offset %d)\n", prefix, nul))
 			}
 		}
-		stop, err := options.searchMultiline(ctx, s.patterns[0], data, header, &s.printedGroup, output, report, stats)
+		stop, err := options.searchMultiline(ctx, s.patterns[0], data, header, &s.printedGroup, output, report, stats, reportJSON)
 		if stop || err != nil {
 			return err
 		}
@@ -250,6 +269,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		var around contextLines
 		if showContext {
 			around = options.contextLines(text, &s.printedGroup, header, output)
+			around.json = reportJSON
 		}
 		offset := 0
 		for i, line := range splitSearchLines(text, options.recordEnd) {
@@ -286,10 +306,10 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 					around.after = options.after
 				}
 			}
-			if !limited && (s.countMatches || stats != nil) {
+			if !limited && s.countMatches || stats != nil {
 				hits := 0
-				if !flags['v'] {
-					for range s.patterns[0].matchOffsets(ctx, string(line)) {
+				if !flags['v'] && reportJSON == nil {
+					for range s.patterns[0].matchOffsets(ctx, string(line), offset <= len(text)) {
 						hits++
 					}
 					if err := ctx.Err(); err != nil {
@@ -300,14 +320,29 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 					stats.lines++
 					stats.matches += hits
 					if selected == options.maxCount {
-						stats.searched = min(stats.searched, int64(offset))
+						// Mapped searches count through the last selected line,
+						// including a match inside trailing context. Streams
+						// report the position before the current buffer.
+						through := min(offset, len(data))
+						if streamed {
+							through = (through - 1) / bufferSize * bufferSize
+						} else if nul >= 0 {
+							through = min(through, nul)
+						}
+						stats.searched = int64(through)
 					}
 				}
-				if s.countMatches {
+				if s.countMatches && !limited {
 					count += hits - 1
 				}
 			}
 			if flags['c'] || flags['l'] || flags['q'] || s.without {
+				continue
+			}
+			if reportJSON != nil {
+				if err := reportJSON.record("match", i, start, offset, false); err != nil {
+					return printed, true, err
+				}
 				continue
 			}
 			if s.needPositions {

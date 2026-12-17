@@ -24,10 +24,10 @@ func (o *textSearch) matchPrefix(header string, line, column, offset int) string
 
 func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, output func(string) error) (bool, error) {
 	printed := false
-	matches := pattern.matchOffsets(ctx, text)
+	matches := pattern.matchOffsets(ctx, text, !ripgrep || terminated)
 	if o.template != nil {
 		var err error
-		text, matches, err = o.replaceMatches(ctx, pattern, text, o.flags['o'] || o.vimgrep || o.maxColumns > 0)
+		text, matches, err = o.replaceMatches(ctx, pattern, text, o.flags['o'] || o.vimgrep || o.maxColumns > 0, terminated)
 		if err != nil {
 			return false, err
 		}
@@ -60,6 +60,9 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 		if !o.flags['o'] && !o.vimgrep {
 			break
 		}
+	}
+	if !printed && ripgrep && ctx.Err() == nil {
+		return true, output(o.matchPrefix(header, line, -1, offset) + whole + o.recordEnd)
 	}
 	return printed, ctx.Err()
 }

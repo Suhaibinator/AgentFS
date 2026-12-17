@@ -14,6 +14,7 @@ type globArgument struct {
 }
 
 type textSearch struct {
+	json                                 bool
 	stats                                bool
 	mmap                                 *bool
 	recordEnd                            string
@@ -147,6 +148,13 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 	if (options.column || options.vimgrep) && !options.flags['N'] {
 		options.flags['n'] = true
 	}
+	if options.json {
+		options.stats = true
+		options.template = nil
+		options.heading = false
+		options.groupSeparator = ""
+		delete(options.flags, 'o')
+	}
 	// Per-side options override -C regardless of flag order.
 	if options.before < 0 {
 		options.before = contextLines
@@ -225,6 +233,7 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		return true
 	}
 	if arg == "--files-without-match" {
+		o.json = false
 		delete(o.flags, 'l')
 		if rg {
 			delete(o.flags, 'c')
@@ -244,6 +253,13 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		return true
 	}
 	switch arg {
+	case "--json", "--no-json":
+		o.json = arg == "--json"
+		if o.json {
+			delete(o.flags, 'l')
+			delete(o.flags, 'L')
+			delete(o.flags, 'c')
+		}
 	case "--stats", "--no-stats":
 		o.stats = arg == "--stats"
 	case "--no-config":
@@ -389,12 +405,14 @@ func (o *textSearch) setShort(flag byte, ripgrep bool) {
 	case 'h':
 		delete(o.flags, 'H')
 	case 'c':
+		o.json = false
 		if ripgrep {
 			delete(o.flags, 'l')
 			delete(o.flags, 'L')
 			o.countMatches = false
 		}
 	case 'l':
+		o.json = false
 		delete(o.flags, 'L')
 		if ripgrep {
 			delete(o.flags, 'c')

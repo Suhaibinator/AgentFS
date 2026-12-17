@@ -33,7 +33,7 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 // Merge the stream of non-overlapping match spans with the stream of
 // input lines. Hold one pending span, even for matches covering the whole
 // file. A match ending in a newline belongs to the preceding line.
-func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, data []byte, header string, printedGroup *bool, output func(string) error, found func() (bool, error), stats *searchStats) (bool, error) {
+func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, data []byte, header string, printedGroup *bool, output func(string) error, found func() (bool, error), stats *searchStats, reportJSON *jsonReport) (bool, error) {
 	flags := o.flags
 	summary := flags['c'] || flags['l'] || flags['L'] || flags['q']
 	if flags['v'] && summary {
@@ -42,9 +42,9 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 		return false, nil
 	}
 	text := string(data)
-	matches := pattern.matchOffsets(ctx, text)
+	matches := pattern.matchOffsets(ctx, text, true)
 	if o.template != nil && !summary && !flags['v'] {
-		replaced, spans, err := o.replaceMatches(ctx, pattern, text, true)
+		replaced, spans, err := o.replaceMatches(ctx, pattern, text, true, true)
 		if err != nil {
 			return false, err
 		}
@@ -54,6 +54,17 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 	defer stop()
 	start, end, ok := next()
 	around := o.contextLines(data, printedGroup, header, output)
+	around.json = reportJSON
+	// JSON combines adjacent matching records into one multiline event.
+	groupLine, groupStart, groupEnd := -1, 0, 0
+	flush := func() error {
+		if groupLine < 0 {
+			return nil
+		}
+		err := reportJSON.record("match", groupLine, groupStart, groupEnd, true)
+		groupLine = -1
+		return err
+	}
 	offset, groups, last := 0, 0, -2
 	column := -1
 	for i, line := range splitSearchLines(data, o.recordEnd) {
@@ -64,6 +75,11 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 		offset += len(line) + 1
 		hit := ok && start < offset
 		selected := hit != flags['v']
+		if !selected {
+			if err := flush(); err != nil {
+				return false, err
+			}
+		}
 		if selected && last+1 != i {
 			groups++
 		}
@@ -119,7 +135,12 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 			}
 			start, end, ok = next()
 		}
-		if selected && !summary && (!flags['o'] || flags['v']) {
+		if selected && reportJSON != nil {
+			if groupLine < 0 {
+				groupLine, groupStart = i, pos
+			}
+			groupEnd = offset
+		} else if selected && !summary && (!flags['o'] || flags['v']) {
 			if err := output(prefix + o.lineBody(string(line), offset <= len(data), false) + o.recordEnd); err != nil {
 				return false, err
 			}
@@ -129,6 +150,9 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 				return false, err
 			}
 		}
+	}
+	if err := flush(); err != nil {
+		return false, err
 	}
 	return false, ctx.Err()
 }
