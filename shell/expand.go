@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -333,12 +333,17 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 			remaining = component[len(component)-len(tail)-1:]
 		}
 		literal, wildcard := literalPattern(part)
-		if byteMode && wildcard {
-			part = patternBytes(part)
-		}
-		part = shellPattern(part)
-		if _, err := path.Match(part, ""); err != nil {
-			return nil, nil
+		var matcher *regexp.Regexp
+		if wildcard {
+			if byteMode {
+				part = patternBytes(part)
+			}
+			// Match whole characters, including when a * is followed by
+			// another wildcard. Compile once for all directory entries.
+			matcher = compileShellPattern(part)
+			if matcher == nil {
+				return nil, nil
+			}
 		}
 		var next []string
 		for _, prefix := range prefixes {
@@ -398,7 +403,7 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 				if byteMode {
 					name = patternBytes(name)
 				}
-				if matched, _ := path.Match(part, name); matched {
+				if matcher.MatchString(name) {
 					candidate := join(entry.Name)
 					e.bytes += len(candidate) + 1
 					if e.bytes > maxExpansionBytes {

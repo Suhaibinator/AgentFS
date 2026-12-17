@@ -23,7 +23,7 @@ func (e *expansion) caseMatch(ctx context.Context, w word, subject string) (bool
 		pattern = patternBytes(pattern)
 		subject = patternBytes(subject)
 	}
-	matcher := compileCasePattern(pattern)
+	matcher := compileShellPattern(pattern)
 	if matcher == nil {
 		return false, ctx.Err()
 	}
@@ -43,7 +43,7 @@ func (s caseSubject) ReadRune() (rune, int, error) {
 	return s.input.ReadRune()
 }
 
-func compileCasePattern(pattern string) *regexp.Regexp {
+func compileShellPattern(pattern string) *regexp.Regexp {
 	pattern = shellPattern(pattern)
 	var re strings.Builder
 	re.WriteString(`(?s)\A`)

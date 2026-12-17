@@ -106,6 +106,7 @@ func TestLinuxCacheBashPatterns(t *testing.T) {
 	for _, utf8 := range []bool{false, true} {
 		for _, script := range []string{
 			`touch xé.txt x中.txt; printf '<%s>\n' x?.txt x??.txt x???.txt xé.*`,
+			`touch xé.txt x中.txt; printf '<%s>\n' x*?.txt x*??.txt x*???.txt x*????.txt`,
 			`case é in ?) echo one;; ??) echo two;; esac; [[ é == ? ]]; echo "$?"`,
 			`case é in [[=é=]]) echo matched;; *) echo missed;; esac; [[ é == [[.é.]] ]]`,
 		} {
