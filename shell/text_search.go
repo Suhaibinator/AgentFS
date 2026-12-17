@@ -1,13 +1,10 @@
 package shell
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"iter"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -30,40 +27,6 @@ var unsupportedRipgrepMultiline = errors.New(`the literal "\n" is not allowed in
 
 Consider enabling multiline mode with the --multiline flag (or -U for short).
 When multiline mode is enabled, new line characters can be matched.`)
-
-// binarySearch selects how a search treats input that contains a NUL byte.
-type binarySearch uint8
-
-const (
-	// binaryAsText searches the bytes as text (-a).
-	binaryAsText binarySearch = iota
-	// binaryConvert searches the rest of the input with NUL as a line
-	// terminator and suppresses matching lines, as rg does for named inputs.
-	binaryConvert
-	// binaryQuit stops searching the file, as rg does during traversal.
-	binaryQuit
-	// binaryGrep is GNU grep's handling: NUL terminates lines, and the first
-	// selected line is reported on standard error instead of printed.
-	binaryGrep
-)
-
-// splitSearchLines yields slices of data without their line terminators.
-func splitSearchLines(data []byte, terminators string) iter.Seq2[int, []byte] {
-	return func(yield func(int, []byte) bool) {
-		rest := data
-		for i := 0; len(rest) > 0; i++ {
-			end := bytes.IndexAny(rest, terminators)
-			if end < 0 {
-				yield(i, rest)
-				return
-			}
-			if !yield(i, rest[:end]) {
-				return
-			}
-			rest = rest[end+1:]
-		}
-	}
-}
 
 const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
        rg [OPTIONS] -e PATTERN ... [PATH ...]
@@ -178,95 +141,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
 	needPositions := ((flags['o'] || options.column || options.vimgrep) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
-	var expressions []string
-	utf8Locale := true
-	if options.files {
-		// A file listing has no pattern and never reads candidate contents.
-	} else if ripgrep {
-		pattern, err := ripgrepPattern(rawPatterns, flags['F'], flags['U'], flags['a'])
-		if err != nil {
-			return failure(err)
-		}
-		expressions = append(expressions, pattern)
-	} else {
-		if c.FS != nil && c.FS.State != nil {
-			utf8Locale = usesUTF8Locale(c.FS.State.Env)
-		}
-		var warnings []string
-		dialect := posixDialect{
-			extended: flags['E'], gnuGrep: true,
-			byteMode: !utf8Locale, unicodeClasses: utf8Locale, ignoreCase: flags['i'],
-			backreferenceHint: "Use grep -F for literal text",
-			warning:           func(message string) { warnings = append(warnings, message) },
-		}
-		for _, argument := range rawPatterns {
-			for pattern := range strings.SplitSeq(argument, "\n") {
-				if flags['F'] {
-					pattern = posixFixedPattern(pattern, utf8Locale, flags['i'])
-				} else {
-					var err error
-					raw := pattern
-					if pattern, err = translatePOSIX(pattern, dialect); err != nil {
-						return failure(grepSyntaxError(raw, err))
-					}
-				}
-				expressions = append(expressions, pattern)
-			}
-		}
-		for _, warning := range warnings {
-			if err := writeText(c.Stderr, "grep: warning: "+warning+"\n"); err != nil {
-				return err
-			}
-		}
-	}
-	// A single alternation chooses the earliest, longest POSIX match
-	// across all -e patterns before advancing, including overlapping ones.
-	if needPositions && len(expressions) > 1 {
-		expressions = []string{strings.Join(expressions, "|")}
-	}
-	var patterns []*lineRegexp
-	for _, pattern := range expressions {
-		if flags['x'] {
-			pattern = "^(?:" + pattern + ")$"
-		} else if flags['w'] && (needPositions || flags['U']) {
-			pattern = wordMarker(previousNonWordAssertion, 0) + "(?:" + pattern + ")" + wordMarker(nextNonWordAssertion, 0)
-		} else if flags['w'] {
-			word := "[:alnum:]_"
-			if ripgrep {
-				word = ripgrepWordClass
-			} else if utf8Locale {
-				word = `\p{L}\p{Nd}_`
-			}
-			delimiter := "[^" + word + "]"
-			pattern = "(?:^|" + delimiter + ")(?:" + pattern + ")(?:$|" + delimiter + ")"
-		}
-		var compiled *lineRegexp
-		if ripgrep {
-			if flags['i'] {
-				pattern = "(?i)" + pattern
-			}
-			if flags['U'] {
-				pattern = "(?m)" + pattern
-				if options.dotall {
-					pattern = "(?s)" + pattern
-				}
-			}
-			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, false, needPositions || flags['U'])
-		} else if utf8Locale {
-			compiled, err = compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true, needPositions)
-		} else {
-			compiled, err = compileLineRegexpMode(pattern, asciiWordRune, true, false, needPositions)
-		}
-		if err != nil {
-			if ripgrep {
-				return failure(ripgrepSyntaxError(rawPatterns, err))
-			}
-			return failure(errors.New("Invalid regular expression"))
-		}
-		if needPositions && !ripgrep {
-			compiled.Longest()
-		}
-		patterns = append(patterns, compiled)
+	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions)
+	if err != nil {
+		return failure(err)
 	}
 	// Skip a file only if every match requires a literal prefix absent
 	// from its bytes. U+FFFD can match malformed UTF-8. An inverted
@@ -290,276 +167,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if options.maxCount == 0 {
 		return Exit(1)
 	}
-	printedGroup, printedHeading := false, false
-	matched := false
-	searched := false
-	var outputErr error
-	writeResult := func(value string) error {
-		outputErr = writeText(c.Stdout, value)
-		return outputErr
+	run := searchRun{
+		call: c, options: &options, ripgrep: ripgrep,
+		patterns: patterns, literal: literal, multiline: multiline,
+		nameEnd: nameEnd, without: without, needPositions: needPositions, countMatches: countMatches,
 	}
-	selects := func(line []byte) bool {
-		for _, pattern := range patterns {
-			if pattern.Match(line) {
-				return !flags['v']
-			}
-		}
-		return flags['v']
-	}
-	// search reads one input. It returns stopTextSearch when -q has found a
-	// match, which ends the whole search.
-	search := func(name string, data []byte, prefix bool, mode binarySearch, streamed bool) error {
-		searched = true
-		var bom bool
-		if ripgrep {
-			var err error
-			data, bom, err = options.encoding.decode(data)
-			if err != nil {
-				return fmt.Errorf("%s: Invalid or incomplete multibyte or wide character", name)
-			}
-		}
-		if len(literal) != 0 && !bytes.Contains(data, literal) {
-			return ctx.Err()
-		}
-		header := ""
-		if !flags['h'] && (prefix || flags['H']) {
-			header = name + ":"
-			if flags['0'] {
-				header = name + nameEnd
-			}
-		}
-		output := writeResult
-		if options.heading && header != "" && !flags['c'] && !flags['l'] && !without {
-			output = headingOutput(output, name+nameEnd, &printedHeading)
-			header = ""
-			printedGroup = false
-		}
-		nul := -1
-		if mode != binaryAsText {
-			nul = bytes.IndexByte(data, 0)
-		}
-		if nul < 0 {
-			mode = binaryAsText
-		}
-		count, selected := 0, 0
-		found := func() (bool, error) {
-			// GNU grep -L reports the ordinary match status. Ripgrep
-			// --files-without-match succeeds when a name was emitted.
-			if without {
-				if !ripgrep {
-					matched = true
-				}
-				return true, nil
-			}
-			matched = true
-			selected++
-			count++
-			if flags['q'] {
-				return true, stopTextSearch
-			}
-			if flags['l'] {
-				return true, output(name + nameEnd)
-			}
-			return false, nil
-		}
-		finish := func() error {
-			if without {
-				if ripgrep {
-					matched = true
-				}
-				return output(name + nameEnd)
-			}
-			if flags['c'] && !flags['q'] && !flags['l'] && (count != 0 || !ripgrep || options.includeZero) {
-				return output(header + strconv.Itoa(count) + "\n")
-			}
-			return nil
-		}
-		if multiline {
-			if mode == binaryQuit {
-				return nil
-			}
-			report := found
-			if mode == binaryConvert && !flags['c'] {
-				report = func() (bool, error) {
-					if stop, err := found(); stop || err != nil {
-						return stop, err
-					}
-					prefix := ""
-					if header != "" {
-						prefix = name + ": "
-					}
-					return true, output(fmt.Sprintf("%sbinary file matches (found \"\\0\" byte around offset %d)\n", prefix, nul))
-				}
-			}
-			stop, err := options.searchMultiline(ctx, patterns[0], data, header, &printedGroup, output, report)
-			if stop || err != nil {
-				return err
-			}
-			return finish()
-		}
-		if mode == binaryGrep {
-			if flags['I'] {
-				return finish()
-			}
-			for _, line := range splitSearchLines(data, "\n\x00") {
-				if selected == options.maxCount {
-					break
-				}
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if !selects(line) {
-					continue
-				}
-				if stop, err := found(); stop || err != nil {
-					return err
-				}
-				if !flags['c'] {
-					return writeText(c.Stderr, fmt.Sprintf("grep: %s: binary file matches\n", name))
-				}
-			}
-			return finish()
-		}
-		// searchLines searches text lines and reports whether it printed one.
-		searchLines := func(text []byte) (printed, stop bool, err error) {
-			showContext := options.showContext && !flags['l'] && !flags['q'] && !flags['c']
-			var around contextLines
-			if showContext {
-				around = options.contextLines(text, &printedGroup, header, output)
-			}
-			offset := 0
-			for i, line := range splitSearchLines(text, "\n") {
-				if err := ctx.Err(); err != nil {
-					return printed, true, err
-				}
-				start := offset
-				offset += len(line) + 1
-				limited := selected == options.maxCount
-				if limited && around.after == 0 {
-					break
-				}
-				if limited && !ripgrep || !selects(line) {
-					if around.after > 0 {
-						around.after--
-						if err := around.line(i, line, start); err != nil {
-							return printed, true, err
-						}
-					}
-					continue
-				}
-				if limited {
-					// Within trailing context rg retains the match separator.
-					around.after--
-					around.last = i
-				} else {
-					if stop, err := found(); stop || err != nil {
-						return printed, true, err
-					}
-					if showContext {
-						if err := around.before(ctx, i, start, options.before); err != nil {
-							return printed, true, err
-						}
-						around.after = options.after
-					}
-				}
-				if countMatches {
-					count-- // count occurrences instead of the selected line
-					if err := patterns[0].visitMatches(ctx, string(line), func(_, _ int) error { count++; return nil }); err != nil {
-						return printed, true, err
-					}
-				}
-				if flags['c'] {
-					continue
-				}
-				if needPositions {
-					wrote, err := options.printMatches(ctx, patterns[0], string(line), header, i, start, ripgrep, output)
-					printed = printed || wrote
-					if err != nil {
-						return printed, true, err
-					}
-					continue
-				}
-				if flags['o'] && !ripgrep {
-					continue // GNU grep selects inverted lines without printing their text.
-				}
-				printed = true
-				if err := output(options.matchPrefix(header, i, -1, start) + string(line) + "\n"); err != nil {
-					return printed, true, err
-				}
-			}
-			return printed, false, nil
-		}
-		if mode == binaryAsText {
-			if _, stop, err := searchLines(data); stop || err != nil {
-				return err
-			}
-			return finish()
-		}
-		// ripgrep checks each buffer it reads for a NUL byte before it
-		// searches that buffer. A stream (stdin, or a file found while
-		// walking a directory) passes through a decoder that first sniffs
-		// at most three bytes for a byte-order mark, so complete lines in
-		// those bytes are searched as text before the NUL is seen. A named
-		// file is memory-mapped on Linux and checked as a whole. AgentFS
-		// treats the rest of each input as one buffer. When the sniffed
-		// bytes were a byte-order mark there is no line before the check.
-		early := 0
-		if streamed && !bom && !(mode == binaryQuit && flags['c']) {
-			head := data[:min(3, len(data))]
-			if bytes.IndexByte(head, 0) < 0 {
-				early = bytes.LastIndexByte(head, '\n') + 1
-			}
-		}
-		printed, stop, err := searchLines(data[:early])
-		if stop || err != nil {
-			return err
-		}
-		notePrefix := ""
-		if header != "" {
-			notePrefix = name + ": "
-		}
-		binaryNote := fmt.Sprintf("(found \"\\0\" byte around offset %d)\n", nul)
-		// During a directory walk ripgrep stops searching a binary file,
-		// discarding any count, and warns if it already printed a line.
-		if mode == binaryQuit {
-			if printed {
-				return output(notePrefix + "WARNING: stopped searching binary file after match " + binaryNote)
-			}
-			return nil
-		}
-		// A named input is searched with NUL as a line terminator, and the
-		// first match is reported in place of the line.
-		for _, line := range splitSearchLines(data[early:], "\n\x00") {
-			if selected == options.maxCount {
-				break
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if !selects(line) {
-				continue
-			}
-			if stop, err := found(); stop || err != nil {
-				return err
-			}
-			if !flags['c'] {
-				return output(notePrefix + "binary file matches " + binaryNote)
-			}
-		}
-		return finish()
-	}
-	inputMode := func(explicit bool) binarySearch {
-		switch {
-		case flags['a']:
-			return binaryAsText
-		case !ripgrep:
-			return binaryGrep
-		case explicit || options.binary:
-			return binaryConvert
-		}
-		return binaryQuit
-	}
-
 	stdin := c.Stdin
 	if stdin == nil {
 		stdin = strings.NewReader("")
@@ -582,7 +194,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if err != nil {
 			return unreadable(displayName, false, err)
 		}
-		return search(displayName, data, prefix, inputMode(explicit), !explicit)
+		return run.search(ctx, displayName, data, prefix, explicit, !explicit)
 	}
 	var prepareSearch func(context.Context, string) error
 	prepareDir := func(name string) error {
@@ -620,11 +232,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				displayName = strings.TrimPrefix(displayName, "./")
 			}
 			if options.files {
-				matched = true
+				run.matched = true
 				if flags['q'] {
 					return stopTextSearch
 				}
-				return writeResult(displayName + nameEnd)
+				return run.writeResult(displayName + nameEnd)
 			}
 			return readFile(name, displayName, len(paths) > 1 || depth > 0, depth == 0)
 		},
@@ -633,11 +245,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		var searchErr error
 		switch {
 		case target == "-" && options.files:
-			matched = true
+			run.matched = true
 			if flags['q'] {
 				return nil
 			}
-			searchErr = writeResult("<stdin>" + nameEnd)
+			searchErr = run.writeResult("<stdin>" + nameEnd)
 		case target == "-":
 			name := "(standard input)"
 			if ripgrep {
@@ -650,7 +262,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			case len(data) > defaultIntermediateBytes:
 				searchErr = fmt.Errorf("standard input exceeds %d bytes. Save it to a file and search the file", defaultIntermediateBytes)
 			default:
-				searchErr = search(name, data, len(paths) > 1, inputMode(true), true)
+				searchErr = run.search(ctx, name, data, len(paths) > 1, true, true)
 			}
 		case !recursive:
 			resolved, entry, err := resolveTextPath(ctx, c.FS, target)
@@ -665,8 +277,8 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if searchErr == stopTextSearch {
 			return nil
 		}
-		if outputErr != nil {
-			return outputErr
+		if run.outputErr != nil {
+			return run.outputErr
 		}
 		if searchErr != nil {
 			if target == "-" {
@@ -680,10 +292,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if searchFailure != nil {
 		return searchFailure
 	}
-	if ripgrep && !options.files && len(options.paths) == 0 && !searched {
+	if ripgrep && !options.files && len(options.paths) == 0 && !run.searched {
 		return failure(errors.New("No files were searched, which means ripgrep probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped."))
 	}
-	if !matched {
+	if !run.matched {
 		return Exit(1)
 	}
 	return nil

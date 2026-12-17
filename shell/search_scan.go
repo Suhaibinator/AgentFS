@@ -1,0 +1,332 @@
+package shell
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"iter"
+	"strconv"
+)
+
+// binarySearch selects how a search treats input that contains a NUL byte.
+type binarySearch uint8
+
+const (
+	// binaryAsText searches the bytes as text (-a).
+	binaryAsText binarySearch = iota
+	// binaryConvert searches the rest of the input with NUL as a line
+	// terminator and suppresses matching lines, as rg does for named inputs.
+	binaryConvert
+	// binaryQuit stops searching the file, as rg does during traversal.
+	binaryQuit
+	// binaryGrep is GNU grep's handling: NUL terminates lines, and the first
+	// selected line is reported on standard error instead of printed.
+	binaryGrep
+)
+
+// splitSearchLines yields slices of data without their line terminators.
+func splitSearchLines(data []byte, terminators string) iter.Seq2[int, []byte] {
+	return func(yield func(int, []byte) bool) {
+		rest := data
+		for i := 0; len(rest) > 0; i++ {
+			end := bytes.IndexAny(rest, terminators)
+			if end < 0 {
+				yield(i, rest)
+				return
+			}
+			if !yield(i, rest[:end]) {
+				return
+			}
+			rest = rest[end+1:]
+		}
+	}
+}
+
+// searchRun keeps the compiled query and output state shared by all inputs
+// in one invocation. Each call to search has its own counts and context.
+type searchRun struct {
+	call                                            *Call
+	options                                         *textSearch
+	ripgrep                                         bool
+	patterns                                        []*lineRegexp
+	literal                                         []byte
+	nameEnd                                         string
+	without, multiline, needPositions, countMatches bool
+
+	printedGroup, printedHeading bool
+	matched, searched            bool
+	outputErr                    error
+}
+
+func (s *searchRun) writeResult(value string) error {
+	s.outputErr = writeText(s.call.Stdout, value)
+	return s.outputErr
+}
+
+func (s *searchRun) selects(line []byte) bool {
+	flags := s.options.flags
+	for _, pattern := range s.patterns {
+		if pattern.Match(line) {
+			return !flags['v']
+		}
+	}
+	return flags['v']
+}
+
+// search reads one input. It returns stopTextSearch when -q has found a
+// match, which ends the whole search.
+func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool) error {
+	options, flags := s.options, s.options.flags
+	mode := s.inputMode(explicit)
+	s.searched = true
+	var bom bool
+	if s.ripgrep {
+		var err error
+		data, bom, err = options.encoding.decode(data)
+		if err != nil {
+			return fmt.Errorf("%s: Invalid or incomplete multibyte or wide character", name)
+		}
+	}
+	if len(s.literal) != 0 && !bytes.Contains(data, s.literal) {
+		return ctx.Err()
+	}
+	header := ""
+	if !flags['h'] && (prefix || flags['H']) {
+		header = name + ":"
+		if flags['0'] {
+			header = name + s.nameEnd
+		}
+	}
+	output := s.writeResult
+	if options.heading && header != "" && !flags['c'] && !flags['l'] && !s.without {
+		output = headingOutput(output, name+s.nameEnd, &s.printedHeading)
+		header = ""
+		s.printedGroup = false
+	}
+	nul := -1
+	if mode != binaryAsText {
+		nul = bytes.IndexByte(data, 0)
+	}
+	if nul < 0 {
+		mode = binaryAsText
+	}
+	count, selected := 0, 0
+	found := func() (bool, error) {
+		// GNU grep -L reports the ordinary match status. Ripgrep
+		// --files-without-match succeeds when a name was emitted.
+		if s.without {
+			if !s.ripgrep {
+				s.matched = true
+			}
+			return true, nil
+		}
+		s.matched = true
+		selected++
+		count++
+		if flags['q'] {
+			return true, stopTextSearch
+		}
+		if flags['l'] {
+			return true, output(name + s.nameEnd)
+		}
+		return false, nil
+	}
+	finish := func() error {
+		if s.without {
+			if s.ripgrep {
+				s.matched = true
+			}
+			return output(name + s.nameEnd)
+		}
+		if flags['c'] && !flags['q'] && !flags['l'] && (count != 0 || !s.ripgrep || options.includeZero) {
+			return output(header + strconv.Itoa(count) + "\n")
+		}
+		return nil
+	}
+	if s.multiline {
+		if mode == binaryQuit {
+			return nil
+		}
+		report := found
+		if mode == binaryConvert && !flags['c'] {
+			report = func() (bool, error) {
+				if stop, err := found(); stop || err != nil {
+					return stop, err
+				}
+				prefix := ""
+				if header != "" {
+					prefix = name + ": "
+				}
+				return true, output(fmt.Sprintf("%sbinary file matches (found \"\\0\" byte around offset %d)\n", prefix, nul))
+			}
+		}
+		stop, err := options.searchMultiline(ctx, s.patterns[0], data, header, &s.printedGroup, output, report)
+		if stop || err != nil {
+			return err
+		}
+		return finish()
+	}
+	if mode == binaryGrep {
+		if flags['I'] {
+			return finish()
+		}
+		for _, line := range splitSearchLines(data, "\n\x00") {
+			if selected == options.maxCount {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !s.selects(line) {
+				continue
+			}
+			if stop, err := found(); stop || err != nil {
+				return err
+			}
+			if !flags['c'] {
+				return writeText(s.call.Stderr, fmt.Sprintf("grep: %s: binary file matches\n", name))
+			}
+		}
+		return finish()
+	}
+	// searchLines searches text lines and reports whether it printed one.
+	searchLines := func(text []byte) (printed, stop bool, err error) {
+		showContext := options.showContext && !flags['l'] && !flags['q'] && !flags['c']
+		var around contextLines
+		if showContext {
+			around = options.contextLines(text, &s.printedGroup, header, output)
+		}
+		offset := 0
+		for i, line := range splitSearchLines(text, "\n") {
+			if err := ctx.Err(); err != nil {
+				return printed, true, err
+			}
+			start := offset
+			offset += len(line) + 1
+			limited := selected == options.maxCount
+			if limited && around.after == 0 {
+				break
+			}
+			if limited && !s.ripgrep || !s.selects(line) {
+				if around.after > 0 {
+					around.after--
+					if err := around.line(i, line, start); err != nil {
+						return printed, true, err
+					}
+				}
+				continue
+			}
+			if limited {
+				// Within trailing context rg retains the match separator.
+				around.after--
+				around.last = i
+			} else {
+				if stop, err := found(); stop || err != nil {
+					return printed, true, err
+				}
+				if showContext {
+					if err := around.before(ctx, i, start, options.before); err != nil {
+						return printed, true, err
+					}
+					around.after = options.after
+				}
+			}
+			if s.countMatches {
+				count-- // count occurrences instead of the selected line
+				if err := s.patterns[0].visitMatches(ctx, string(line), func(_, _ int) error { count++; return nil }); err != nil {
+					return printed, true, err
+				}
+			}
+			if flags['c'] {
+				continue
+			}
+			if s.needPositions {
+				wrote, err := options.printMatches(ctx, s.patterns[0], string(line), header, i, start, s.ripgrep, output)
+				printed = printed || wrote
+				if err != nil {
+					return printed, true, err
+				}
+				continue
+			}
+			if flags['o'] && !s.ripgrep {
+				continue // GNU grep selects inverted lines without printing their text.
+			}
+			printed = true
+			if err := output(options.matchPrefix(header, i, -1, start) + string(line) + "\n"); err != nil {
+				return printed, true, err
+			}
+		}
+		return printed, false, nil
+	}
+	if mode == binaryAsText {
+		if _, stop, err := searchLines(data); stop || err != nil {
+			return err
+		}
+		return finish()
+	}
+	// ripgrep checks each buffer it reads for a NUL byte before it
+	// searches that buffer. A stream (stdin, or a file found while
+	// walking a directory) passes through a decoder that first sniffs
+	// at most three bytes for a byte-order mark, so complete lines in
+	// those bytes are searched as text before the NUL is seen. A named
+	// file is memory-mapped on Linux and checked as a whole. AgentFS
+	// treats the rest of each input as one buffer. When the sniffed
+	// bytes were a byte-order mark there is no line before the check.
+	early := 0
+	if streamed && !bom && !(mode == binaryQuit && flags['c']) {
+		head := data[:min(3, len(data))]
+		if bytes.IndexByte(head, 0) < 0 {
+			early = bytes.LastIndexByte(head, '\n') + 1
+		}
+	}
+	printed, stop, err := searchLines(data[:early])
+	if stop || err != nil {
+		return err
+	}
+	notePrefix := ""
+	if header != "" {
+		notePrefix = name + ": "
+	}
+	binaryNote := fmt.Sprintf("(found \"\\0\" byte around offset %d)\n", nul)
+	// During a directory walk ripgrep stops searching a binary file,
+	// discarding any count, and warns if it already printed a line.
+	if mode == binaryQuit {
+		if printed {
+			return output(notePrefix + "WARNING: stopped searching binary file after match " + binaryNote)
+		}
+		return nil
+	}
+	// A named input is searched with NUL as a line terminator, and the
+	// first match is reported in place of the line.
+	for _, line := range splitSearchLines(data[early:], "\n\x00") {
+		if selected == options.maxCount {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !s.selects(line) {
+			continue
+		}
+		if stop, err := found(); stop || err != nil {
+			return err
+		}
+		if !flags['c'] {
+			return output(notePrefix + "binary file matches " + binaryNote)
+		}
+	}
+	return finish()
+}
+
+func (s *searchRun) inputMode(explicit bool) binarySearch {
+	flags := s.options.flags
+	switch {
+	case flags['a']:
+		return binaryAsText
+	case !s.ripgrep:
+		return binaryGrep
+	case explicit || s.options.binary:
+		return binaryConvert
+	}
+	return binaryQuit
+}

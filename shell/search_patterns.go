@@ -95,3 +95,102 @@ func invalidPatternBytes(name string, line int, raw []byte) error {
 	}
 	return fmt.Errorf(`%s:%d: found invalid UTF-8 in pattern at byte offset %d: %s (disable Unicode mode and use hex escape sequences to match arbitrary bytes in a pattern, e.g., '(?-u)\xFF')`, name, line, offset, &escaped)
 }
+
+// compilePatterns translates the command's pattern dialect once, before
+// walking any inputs. Only build the position-tracking VM when required.
+func (options *textSearch) compilePatterns(c *Call, rawPatterns []string, ripgrep, needPositions bool) ([]*lineRegexp, error) {
+	flags := options.flags
+	var expressions []string
+	utf8Locale := true
+	if options.files {
+		return nil, nil // listing paths needs no matcher
+	}
+	if ripgrep {
+		pattern, err := ripgrepPattern(rawPatterns, flags['F'], flags['U'], flags['a'])
+		if err != nil {
+			return nil, err
+		}
+		expressions = append(expressions, pattern)
+	} else {
+		if c.FS != nil && c.FS.State != nil {
+			utf8Locale = usesUTF8Locale(c.FS.State.Env)
+		}
+		var warnings []string
+		dialect := posixDialect{
+			extended: flags['E'], gnuGrep: true,
+			byteMode: !utf8Locale, unicodeClasses: utf8Locale, ignoreCase: flags['i'],
+			backreferenceHint: "Use grep -F for literal text",
+			warning:           func(message string) { warnings = append(warnings, message) },
+		}
+		for _, argument := range rawPatterns {
+			for pattern := range strings.SplitSeq(argument, "\n") {
+				if flags['F'] {
+					pattern = posixFixedPattern(pattern, utf8Locale, flags['i'])
+				} else {
+					var err error
+					raw := pattern
+					if pattern, err = translatePOSIX(pattern, dialect); err != nil {
+						return nil, grepSyntaxError(raw, err)
+					}
+				}
+				expressions = append(expressions, pattern)
+			}
+		}
+		for _, warning := range warnings {
+			if err := writeText(c.Stderr, "grep: warning: "+warning+"\n"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// A single alternation chooses the earliest, longest POSIX match
+	// across all -e patterns before advancing, including overlapping ones.
+	if needPositions && len(expressions) > 1 {
+		expressions = []string{strings.Join(expressions, "|")}
+	}
+	var patterns []*lineRegexp
+	for _, pattern := range expressions {
+		if flags['x'] {
+			pattern = "^(?:" + pattern + ")$"
+		} else if flags['w'] && (needPositions || flags['U']) {
+			pattern = wordMarker(previousNonWordAssertion, 0) + "(?:" + pattern + ")" + wordMarker(nextNonWordAssertion, 0)
+		} else if flags['w'] {
+			word := "[:alnum:]_"
+			if ripgrep {
+				word = ripgrepWordClass
+			} else if utf8Locale {
+				word = `\p{L}\p{Nd}_`
+			}
+			delimiter := "[^" + word + "]"
+			pattern = "(?:^|" + delimiter + ")(?:" + pattern + ")(?:$|" + delimiter + ")"
+		}
+		var compiled *lineRegexp
+		var err error
+		if ripgrep {
+			if flags['i'] {
+				pattern = "(?i)" + pattern
+			}
+			if flags['U'] {
+				pattern = "(?m)" + pattern
+				if options.dotall {
+					pattern = "(?s)" + pattern
+				}
+			}
+			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, false, needPositions || flags['U'])
+		} else if utf8Locale {
+			compiled, err = compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true, needPositions)
+		} else {
+			compiled, err = compileLineRegexpMode(pattern, asciiWordRune, true, false, needPositions)
+		}
+		if err != nil {
+			if ripgrep {
+				return nil, ripgrepSyntaxError(rawPatterns, err)
+			}
+			return nil, errors.New("Invalid regular expression")
+		}
+		if needPositions && !ripgrep {
+			compiled.Longest()
+		}
+		patterns = append(patterns, compiled)
+	}
+	return patterns, nil
+}
