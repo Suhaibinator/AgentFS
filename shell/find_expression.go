@@ -249,7 +249,7 @@ func (p *findParser) predicate(option, value string) (findExpression, error) {
 		if option == "-iname" || option == "-ipath" {
 			mode |= pattern.NoGlobCase
 		}
-		matcher, err := compileFindPattern(value, mode, usesUTF8Locale(p.call.FS.State.Env))
+		matches, err := compileFindGlob(value, mode, usesUTF8Locale(p.call.FS.State.Env))
 		if err != nil {
 			return nil, usageErrorf("invalid %s pattern %q: %v", option, value, err)
 		}
@@ -258,7 +258,7 @@ func (p *findParser) predicate(option, value string) (findExpression, error) {
 			if basename {
 				name = path.Base(name)
 			}
-			return matcher.MatchString(name), nil
+			return matches(name), nil
 		}, nil
 	case "-type":
 		mode, err := findType(value)
@@ -311,7 +311,43 @@ var unicodeFindClasses = strings.NewReplacer(
 	"[:word:]", "\\pL\\p{Nd}_",
 )
 
+func compileFindGlob(value string, mode pattern.Mode, utf8 bool) (func(string) bool, error) {
+	primary, err := compileFindPattern(value, mode, utf8)
+	if err != nil {
+		return nil, err
+	}
+	if !utf8 {
+		return func(name string) bool {
+			input, _ := regexpByteInput(name, false)
+			return primary.MatchString(input)
+		}, nil
+	}
+	// GNU find also tries a byte match after a wide-character mismatch.
+	// For example, in C.UTF-8 both '?' and '??' match a two-byte letter.
+	if !strings.ContainsAny(value, "?[") {
+		return primary.MatchString, nil
+	}
+	fallback, err := compileFindPattern(value, mode, false)
+	if err != nil {
+		// A valid character range can be invalid when split into bytes.
+		return primary.MatchString, nil
+	}
+	return func(name string) bool {
+		if primary.MatchString(name) {
+			return true
+		}
+		input, _ := regexpByteInput(name, false)
+		return input != name && fallback.MatchString(input)
+	}, nil
+}
+
 func compileFindPattern(value string, mode pattern.Mode, unicodeClasses bool) (*regexp.Regexp, error) {
+	// In the C locale, both the pattern and the path are sequences of
+	// bytes. Map each byte to one rune before compiling the glob so that
+	// '?' and bracket expressions also consume exactly one byte.
+	if !unicodeClasses {
+		value, _ = regexpByteInput(value, false)
+	}
 	expression, err := pattern.Regexp(value, mode)
 	if err != nil {
 		return nil, err
@@ -386,17 +422,21 @@ func (n *findNewer) matches(e *findEntry) (bool, error) {
 func findDelete(e *findEntry) (bool, error) {
 	filesystem := e.walker.parser.call.FS
 	if e.node.Mode.IsDir() {
+		// GNU find skips the literal starting "." before trying to remove
+		// the directory, even when -maxdepth left children behind.
+		if e.target == "." {
+			return true, nil
+		}
+		if path.Base(e.target) == "." {
+			return false, e.walker.diagnostic(e.ctx, fmt.Errorf("cannot delete '%s': Invalid argument", e.target))
+		}
 		children, err := filesystem.ReadDir(e.ctx, e.target)
 		if err != nil {
 			return false, err
 		}
-		if len(children) != 0 {
-			err := fmt.Errorf("cannot delete %q: directory not empty", e.target)
+		if len(children) != 0 || path.Base(e.target) == ".." {
+			err := fmt.Errorf("cannot delete '%s': Directory not empty", e.target)
 			return false, e.walker.diagnostic(e.ctx, err)
-		}
-		// Native find leaves the starting '.' directory in place.
-		if path.Clean(e.target) == "." {
-			return true, nil
 		}
 	}
 	if err := filesystem.Remove(e.ctx, e.target, e.node.Mode.IsDir()); err != nil {
