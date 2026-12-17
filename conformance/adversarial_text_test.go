@@ -46,7 +46,7 @@ func TestAdversarialListing(t *testing.T) {
 	for _, args := range []string{"dir", "-a dir"} {
 		t.Run("tree_symlink_targets/"+args, func(t *testing.T) {
 			// tree shows each link's target after an arrow.
-			runOracle(t, oracleCase{script: "tree " + args, reference: "tree --noreport --charset UTF-8 -n -N " + args, links: true})
+			runOracle(t, oracleCase{script: "tree --noreport --charset UTF-8 -n -N " + args, links: true})
 		})
 	}
 }

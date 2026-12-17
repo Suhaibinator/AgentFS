@@ -246,9 +246,15 @@ func unixMode(mode fs.FileMode) string {
 }
 
 func tree(ctx context.Context, call *Call) error {
-	options, targets, err := parseListingArgs(call.Args, "ad", true)
+	options, targets, err := parseListingArgs(call.Args, "adnN", true)
 	if err != nil {
 		return err
+	}
+	var counts treeCounts
+	options.byteNames = !usesUTF8Locale(call.FS.State.Env)
+	options.ascii = options.byteNames
+	if options.charset != "" {
+		options.ascii = !strings.EqualFold(options.charset, "UTF-8") && !strings.EqualFold(options.charset, "UTF8")
 	}
 	var status error
 	for _, target := range targets {
@@ -258,60 +264,126 @@ func tree(ctx context.Context, call *Call) error {
 		}
 		if err != nil {
 			status = Exit(2)
+		} else if !entry.Mode.IsDir() {
+			counts.files++
 		}
 		if err != nil || !entry.Mode.IsDir() {
-			if _, err := fmt.Fprintf(call.Stdout, "%s  [error opening dir]\n", target); err != nil {
+			if _, err := fmt.Fprintf(call.Stdout, "%s  [error opening dir]\n", options.treeName(target)); err != nil {
 				return err
 			}
 			continue
 		}
-		if _, err := fmt.Fprintln(call.Stdout, target); err != nil {
+		if _, err := fmt.Fprintln(call.Stdout, options.treeName(target)); err != nil {
 			return err
 		}
-		if err := printTree(ctx, call, target, "", options, 1); err != nil {
+		if err := counts.printTree(ctx, call, target, "", options, 1); err != nil {
+			return err
+		}
+	}
+	if !options.noReport {
+		dirs, files := "directories", "files"
+		if counts.dirs == 1 {
+			dirs = "directory"
+		}
+		if counts.files == 1 {
+			files = "file"
+		}
+		report := fmt.Sprintf("\n%d %s", counts.dirs, dirs)
+		if !options.flags['d'] {
+			report += fmt.Sprintf(", %d %s", counts.files, files)
+		}
+		if err := writeText(call.Stdout, report+"\n"); err != nil {
 			return err
 		}
 	}
 	return status
 }
 
-func printTree(ctx context.Context, call *Call, target, prefix string, options listingOptions, depth int) error {
+func (o listingOptions) treeName(name string) string {
+	if o.flags['N'] {
+		return name
+	}
+	var out strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if o.byteNames {
+			switch c {
+			case ' ', '\\':
+				out.WriteByte('\\')
+				out.WriteByte(c)
+				continue
+			case '\a', '\b', '\f', '\n', '\r', '\t', '\v':
+				out.WriteString(strconv.QuoteRune(rune(c))[1:3])
+				continue
+			}
+		}
+		if c < 32 || c == 127 || o.byteNames && c >= 128 {
+			fmt.Fprintf(&out, "\\%03o", c)
+		} else {
+			out.WriteByte(c)
+		}
+	}
+	return out.String()
+}
+
+type treeCounts struct{ dirs, files int }
+
+func (counts *treeCounts) printTree(ctx context.Context, call *Call, target, prefix string, options listingOptions, depth int) error {
 	entries, err := visibleEntries(ctx, call.FS, target, options.flags['a'])
 	if err != nil {
 		return err
 	}
-	if options.flags['d'] {
-		filtered := entries[:0]
-		for _, entry := range entries {
-			if entry.Mode.IsDir() {
-				filtered = append(filtered, entry)
-			}
+	// tree counts a link to a directory as a directory without following
+	// the link during descent. It also counts nonempty top-level operands.
+	filtered := entries[:0]
+	for _, entry := range entries {
+		dir := entry.Mode.IsDir()
+		if entry.Mode.Type() == fs.ModeSymlink {
+			_, dest, err := resolveTextPath(ctx, call.FS, path.Join(target, entry.Name))
+			dir = err == nil && dest.Mode.IsDir()
 		}
-		entries = filtered
+		if dir {
+			counts.dirs++
+		} else if options.flags['d'] {
+			continue
+		} else {
+			counts.files++
+		}
+		filtered = append(filtered, entry)
+	}
+	entries = filtered
+	if depth == 1 && len(entries) > 0 {
+		counts.dirs++
 	}
 	for i, child := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		branch, indent := "├── ", "│   "
+		if options.ascii {
+			branch, indent = "|-- ", "|   "
+		}
 		if i == len(entries)-1 {
 			branch, indent = "└── ", "    "
+			if options.ascii {
+				branch = "`-- "
+			}
 		}
 		childPath := path.Join(target, child.Name)
-		label := child.Name
+		label := options.treeName(child.Name)
 		if child.Mode.Type() == fs.ModeSymlink {
 			// tree shows a link's stored target and does not follow it.
 			link, err := call.FS.ReadBlob(ctx, childPath)
 			if err != nil {
 				return err
 			}
-			label += " -> " + string(link)
+			label += " -> " + options.treeName(string(link))
 		}
 		if _, err := fmt.Fprintln(call.Stdout, prefix+branch+label); err != nil {
 			return err
 		}
 		if child.Mode.IsDir() && (options.maxDepth < 0 || depth < options.maxDepth) {
-			if err := printTree(ctx, call, childPath, prefix+indent, options, depth+1); err != nil {
+			if err := counts.printTree(ctx, call, childPath, prefix+indent, options, depth+1); err != nil {
 				return err
 			}
 		}
@@ -320,8 +392,10 @@ func printTree(ctx context.Context, call *Call, target, prefix string, options l
 }
 
 type listingOptions struct {
-	flags    map[rune]bool
-	maxDepth int
+	flags                      map[rune]bool
+	maxDepth                   int
+	noReport, ascii, byteNames bool
+	charset                    string
 }
 
 func parseListingArgs(args []string, allowed string, allowDepth bool) (listingOptions, []string, error) {
@@ -333,6 +407,14 @@ func parseListingArgs(args []string, allowed string, allowDepth bool) (listingOp
 		case arg == "--":
 			targets = append(targets, args[i+1:]...)
 			i = len(args)
+		case allowDepth && arg == "--noreport":
+			options.noReport = true
+		case allowDepth && arg == "--charset":
+			i++
+			if i == len(args) {
+				return options, nil, usageErrorf("--charset requires a charset")
+			}
+			options.charset = args[i]
 		case allowDepth && arg == "-L":
 			i++
 			if i == len(args) {

@@ -53,7 +53,7 @@ func TestListingLinksAndDotEntries(t *testing.T) {
 		{"ls", []string{"-l", "/project/empty"}, "total 0\n"},
 		{"ls", []string{"-la", "/project/empty"}, "total 0\ndrwxr-xr-x .\ndrwxr-xr-x ..\n"},
 		{"ls", []string{"-a", "/"}, ".\n..\nproject\n"},
-		{"tree", []string{"/project"}, "/project\n├── +page\n├── a.txt\n├── dangling -> none\n├── empty\n├── link -> a.txt\n├── pkg\n│   └── a.go\n└── z.go\n"},
+		{"tree", []string{"/project"}, "/project\n├── +page\n├── a.txt\n├── dangling -> none\n├── empty\n├── link -> a.txt\n├── pkg\n│   └── a.go\n└── z.go\n\n3 directories, 6 files\n"},
 	} {
 		var stdout bytes.Buffer
 		call := &Call{FS: filesystem, Args: test.args, Stdout: &stdout}

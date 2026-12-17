@@ -74,6 +74,8 @@ func TestLinuxCacheMatrix(t *testing.T) {
 		"rg -n alpha dir/link", "rg alpha dir/dangling", "rg --files dir/link",
 		"grep -rn alpha dir/link", "grep alpha dir/dangling",
 		"echo private >a.txt; cat dir/link; rg -n private dir/link",
+		"tree -L 1 .", "tree dir", "tree -d dir", "tree emptydir", "tree missing",
+		"tree --noreport --charset UTF-8 -n -N dir",
 		"cat missing",
 		"cat dir",
 		"not_installed",
