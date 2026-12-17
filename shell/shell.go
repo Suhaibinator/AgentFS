@@ -380,8 +380,15 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			if err != nil {
 				return redirectError(call, target, err)
 			}
-			call.Stdin, call.HasStdin = &fileInput{bytes.NewReader(contents)}, true
 			inputPath = fsys.Abs(resolved)
+			call.HasStdin = true
+			if inputPath == vfs.NullDevice {
+				// /dev/null has no regular-file metadata for utilities
+				// that inspect their input descriptor, such as wc.
+				call.Stdin = strings.NewReader("")
+			} else {
+				call.Stdin = &fileInput{bytes.NewReader(contents)}
+			}
 			continue
 		}
 		var writer io.Writer = io.Discard

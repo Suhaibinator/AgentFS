@@ -82,3 +82,35 @@ func TestLinuxCacheHeadSharedInput(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheWCWords(t *testing.T) {
+	for _, script := range []string{
+		"wc -w words", "wc -w <words", "cat words | wc -w", "wc -w breaks",
+		"LC_ALL=C.UTF-8 wc -w words", "LC_ALL=C.UTF-8 wc -w breaks",
+		"POSIXLY_CORRECT=1 wc -w breaks", "LC_ALL=C.UTF-8 POSIXLY_CORRECT=1 wc -w breaks",
+		"wc -wmc words", "wc -lwmc breaks", "LC_ALL=C.UTF-8 wc -lwmc breaks",
+		"LC_ALL=C.UTF-8 wc -lwmc invalid", "wc -lwmc invalid",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "words", data: "a\u2003b\n"},
+				{name: "breaks", data: "a\u00a0b\u0085c\u2007d\u202fe\u2060f\u2028g\u3000h\n"},
+				{name: "invalid", data: "a\xffb\n\xff \u00a0\n"},
+			}})
+		})
+	}
+}
+
+func TestLinuxCacheWCColumns(t *testing.T) {
+	for _, script := range []string{
+		"wc a.txt", "wc <a.txt", "wc", "wc -wc a.txt", "wc -ww a.txt", "wc -l a.txt b.txt",
+		"wc empty", "wc -lc a.txt b.txt empty", "wc -cw .", "wc -w .",
+		"wc a.txt missing b.txt 2>&1", "wc a.txt dir b.txt 2>&1", "wc missing",
+		"wc /dev/null", "wc /dev/null a.txt", "wc - <a.txt", "wc -wc - - <a.txt", "{ read first; wc -wc; } <b.txt",
+		"cat a.txt | wc", "printf x | wc -wmc - b.txt", "wc -wmc a.txt - </dev/null",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}

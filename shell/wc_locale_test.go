@@ -9,7 +9,7 @@ func TestWCCharacterCountsWithInvalidUTF8(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, stdout, stderr := runScript(t, workspace, "LC_ALL=C.UTF-8 wc -lmc invalid.txt; LC_ALL=C wc -m invalid.txt")
-	if status != 0 || stdout != "1 4 10 invalid.txt\n10 invalid.txt\n" || stderr != "" {
+	if status != 0 || stdout != " 1  4 10 invalid.txt\n10 invalid.txt\n" || stderr != "" {
 		t.Fatalf("status = %d, stdout = %q, stderr = %q", status, stdout, stderr)
 	}
 }
