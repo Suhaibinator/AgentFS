@@ -114,3 +114,22 @@ func TestLinuxCacheWCColumns(t *testing.T) {
 		})
 	}
 }
+
+// These cases differ on BSD. The Linux command contract follows GNU
+// tools, including the descriptor position visible to a subsequent cat.
+func TestLinuxCacheGNUTextBehavior(t *testing.T) {
+	for _, script := range []string{
+		"grep -x alpha binary", "grep -cx alpha binary",
+		"grep -r delta", "grep -r delta .",
+		"{ head -n 1; cat; } <<'EOF'\nfirst\nsecond\nEOF\n",
+		"{ tail -n 0; cat; } <a.txt",
+		"uniq b.txt", "printf 'alpha' | uniq",
+		"printf 'alpha\\nalpha\\n' | uniq -du", "printf 'alpha\\nalpha\\n' | uniq -ud",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "binary", data: "alpha\x00alpha\n"},
+			}})
+		})
+	}
+}
