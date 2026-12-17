@@ -19,6 +19,10 @@ func (e *expansion) caseMatch(ctx context.Context, w word, subject string) (bool
 	if !strings.ContainsAny(pattern, `\*?[`) {
 		return pattern == subject, nil
 	}
+	if !e.utf8Locale() {
+		pattern, _ = regexpByteInput(pattern, false)
+		subject, _ = regexpByteInput(subject, false)
+	}
 	matcher := compileCasePattern(pattern)
 	if matcher == nil {
 		return false, ctx.Err()

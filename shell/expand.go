@@ -313,6 +313,7 @@ func (e *expansion) words(ctx context.Context, w word) ([]string, error) {
 
 func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) {
 	prefixes := []string{""}
+	byteMode := !e.utf8Locale()
 	for remaining := pattern; remaining != ""; {
 		component := strings.TrimLeft(remaining, "/")
 		separator := remaining[:len(remaining)-len(component)]
@@ -327,11 +328,14 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 		if directory {
 			remaining = component[len(component)-len(tail)-1:]
 		}
+		literal, wildcard := literalPattern(part)
+		if byteMode && wildcard {
+			part, _ = regexpByteInput(part, false)
+		}
 		part = shellPattern(part)
 		if _, err := path.Match(part, ""); err != nil {
 			return nil, nil
 		}
-		literal, wildcard := literalPattern(part)
 		var next []string
 		for _, prefix := range prefixes {
 			e.visits++
@@ -386,7 +390,11 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 				if directory && !entry.Mode.IsDir() || strings.HasPrefix(entry.Name, ".") && !strings.HasPrefix(literal, ".") {
 					continue
 				}
-				if matched, _ := path.Match(part, entry.Name); matched {
+				name := entry.Name
+				if byteMode {
+					name, _ = regexpByteInput(name, false)
+				}
+				if matched, _ := path.Match(part, name); matched {
 					candidate := join(entry.Name)
 					e.bytes += len(candidate) + 1
 					if e.bytes > maxExpansionBytes {
@@ -419,6 +427,7 @@ func literalPattern(pattern string) (string, bool) {
 func shellPattern(pattern string) string {
 	var result strings.Builder
 	inClass, first := false, false
+	bracketsPossible := true
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
 		switch {
@@ -428,13 +437,44 @@ func shellPattern(pattern string) string {
 			result.WriteByte(pattern[i])
 			first = false
 		case c == '[' && !inClass:
+			// An unclosed [ is literal. Wildcards after it still match.
+			// Stop looking for a closing bracket after the first miss
+			// to avoid rescanning a long run of unmatched brackets.
+			start := i + 1
+			negated := start < len(pattern) && (pattern[start] == '!' || pattern[start] == '^')
+			if negated {
+				start++
+			}
+			if start < len(pattern) && pattern[start] == ']' {
+				start++ // A leading ] belongs to the class.
+			}
+			if !bracketsPossible || caseClassEnd(pattern, start) < 0 {
+				bracketsPossible = false
+				result.WriteString("\\[")
+				continue
+			}
 			result.WriteByte(c)
 			inClass, first = true, true
-			if i+1 < len(pattern) && (pattern[i+1] == '!' || pattern[i+1] == '^') {
+			if negated {
 				i++
 				result.WriteByte('^')
 			}
 		default:
+			// In C and C.UTF-8 a single-character collating symbol
+			// or equivalence class represents just that character.
+			if inClass && c == '[' && i+4 < len(pattern) && (pattern[i+1] == '=' || pattern[i+1] == '.') {
+				r, width := utf8.DecodeRuneInString(pattern[i+2:])
+				end := i + 2 + width
+				if end+1 < len(pattern) && pattern[end] == pattern[i+1] && pattern[end+1] == ']' {
+					if strings.ContainsRune("\\]-^[", r) {
+						result.WriteByte('\\')
+					}
+					result.WriteString(pattern[i+2 : end])
+					i = end + 1
+					first = false
+					continue
+				}
+			}
 			if inClass && c == '[' && strings.HasPrefix(pattern[i:], "[:") {
 				// Character class names have at most six bytes. Limit the
 				// search so a malformed class cannot repeatedly scan a large

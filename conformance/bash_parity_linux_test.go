@@ -81,3 +81,33 @@ func TestLinuxCacheBashDirectories(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheBashPatterns(t *testing.T) {
+	for _, script := range []string{
+		`touch 'x[1.txt'; printf '<%s>\n' x[*.txt`,
+		`touch 'x[1.txt' 'x[!2.txt' 'x[[3.txt' 'x[]4.txt'; printf '<%s>\n' x[!*.txt x[[*.txt x[]*.txt`,
+		`touch 'x[1.txt'; p='x[*.txt'; printf '<%s>\n' "$p" $p x\[*.txt x[[]*.txt`,
+		`case 'x[a' in x[*) echo matched;; *) echo missed;; esac; [[ 'x[a' == x[* ]]`,
+		`case a in [[=a=]]) echo matched;; *) echo missed;; esac`,
+		`case a in [[.a.]]) echo matched;; *) echo missed;; esac`,
+		`case b in [a[=b=]]) echo matched;; *) echo missed;; esac`,
+		`case x in [![.a.]]) echo matched;; *) echo missed;; esac`,
+		`[[ a == [[=a=]] ]] && [[ b == [[.b.]] ]]`,
+		`touch x!.txt x^.txt xy.txt; printf '<%s>\n' [[=a=]].txt x[[.y.]].txt x[[=!=]].txt x[[=^=]].txt`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`touch xé.txt x中.txt; printf '<%s>\n' x?.txt x??.txt x???.txt xé.*`,
+			`case é in ?) echo one;; ??) echo two;; esac; [[ é == ? ]]; echo "$?"`,
+			`case é in [[=é=]]) echo matched;; *) echo missed;; esac; [[ é == [[.é.]] ]]`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: utf8, script: script})
+			})
+		}
+	}
+}
