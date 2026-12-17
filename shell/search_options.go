@@ -146,6 +146,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 	}
 	if options.vimgrep {
+		options.heading = false
 		options.column = !options.noColumn
 		options.flags['H'] = !options.flags['h']
 	}

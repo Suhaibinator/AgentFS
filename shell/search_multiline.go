@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"iter"
 	"regexp/syntax"
@@ -30,6 +31,49 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 	return false
 }
 
+// A non-preview -M omission reports the count for the entire run of
+// adjacent matching lines. Look ahead only in this mode. Replaying the
+// iterator avoids retaining a potentially unbounded list of locations.
+func multilineCounts(matches iter.Seq2[int, int], data []byte, separator byte) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		count, previous := 0, 0
+		for start, end := range matches {
+			if count > 0 && bytes.Count(data[previous:start], []byte{separator}) > 1 {
+				if !yield(count) {
+					return
+				}
+				count = 0
+			}
+			count++
+			previous = end
+			if end > start && data[end-1] == separator {
+				previous--
+			}
+		}
+		if count != 0 {
+			yield(count)
+		}
+	}
+}
+
+// Show the first line of a match for --vimgrep. If that line is too
+// long, rg prints the omission and continues to the next fragment.
+// The limit in this mode excludes the line terminator.
+func (o *textSearch) multilineLocation(line string, start, end, count int) (string, bool, error) {
+	long := o.tooLong(line, false)
+	if long && !o.preview {
+		return o.omission("", false, count), false, nil
+	}
+	if !long && !o.color {
+		return line, true, nil
+	}
+	h := o.highlight(line, false)
+	if err := h.add(start, end); err != nil {
+		return "", false, err
+	}
+	return h.body(), !long, nil
+}
+
 // Merge the stream of non-overlapping match spans with the stream of
 // input lines. Hold one pending span, even for matches covering the whole
 // file. A match ending in a newline belongs to the preceding line.
@@ -49,7 +93,14 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 		if err != nil {
 			return false, err
 		}
-		data, matches = []byte(replaced), spans
+		text, data, matches = replaced, []byte(replaced), spans
+	}
+	vim := o.vimgrep && !summary && !flags['o'] && !flags['v'] && reportJSON == nil
+	var nextCount func() (int, bool)
+	if o.maxColumns > 0 && !o.preview && s.needPositions && !summary && !flags['o'] && reportJSON == nil {
+		var stopCount func()
+		nextCount, stopCount = iter.Pull(multilineCounts(matches, data, o.recordEnd[0]))
+		defer stopCount()
 	}
 	next, stop := iter.Pull2(matches)
 	defer stop()
@@ -67,7 +118,10 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 		return err
 	}
 	offset, groups, last := 0, 0, -2
-	column := -1
+	// --column is relative to the start of an adjacent group. -o uses
+	// each match's start within that group, including continuation lines.
+	base, firstColumn, groupMatches := 0, -1, 0
+	shown := false
 	for i, line := range splitSearchLines(data, o.recordEnd) {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -83,25 +137,26 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 		}
 		if selected && last+1 != i {
 			groups++
+			if o.maxCount >= 0 && groups > o.maxCount {
+				break
+			}
+			base = pos
+			if hit {
+				firstColumn = start - base
+			}
+			if nextCount != nil {
+				groupMatches, _ = nextCount()
+			}
 		}
-		if o.maxCount >= 0 && groups > o.maxCount {
-			break
-		}
-		if hit && start >= pos {
-			column = start - pos
-		}
-		if !hit {
-			column = -1
-		}
-		firstColumn := column
+		lineText := text[pos : offset-1]
 		var colored highlightedLine
-		preview := s.needPositions && o.tooLong(string(line), offset <= len(data))
+		long := s.needPositions && o.tooLong(lineText, offset <= len(data))
 		// If the multiline printer has positions it styles every fragment,
 		// including reset-only highlights when the user cleared match colors.
 		style := o.color && (s.needPositions || stats != nil)
-		highlight := hit && !flags['v'] && !summary && !flags['o'] && (style || preview)
+		highlight := hit && !flags['v'] && !summary && !flags['o'] && !vim && (style || long && o.preview)
 		if highlight {
-			colored = o.highlight(string(line), offset <= len(data))
+			colored = o.highlight(lineText, offset <= len(data))
 		}
 		if selected {
 			if stats != nil {
@@ -126,22 +181,28 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 					if stats != nil {
 						stats.matches++
 					}
-					column = start - pos
 					if stop, err := found(); stop || err != nil {
 						return stop, err
 					}
 				}
-				if highlight {
-					if err := colored.add(max(0, start-pos), min(len(line), end-pos)); err != nil {
+				lo, hi := max(0, start-pos), min(len(line), end-pos)
+				switch {
+				case vim && !shown:
+					body, done, err := o.multilineLocation(lineText, lo, hi, groupMatches)
+					if err != nil {
 						return false, err
 					}
-				}
-				if flags['o'] && !summary {
-					lo, hi := max(start, pos), min(end, offset-1)
-					if hi > lo {
-						if err := output(o.matchPrefix(header, i, column, start) + o.matchBody(string(data[lo:hi]), true) + o.recordEnd); err != nil {
-							return false, err
-						}
+					if err := output(o.matchPrefix(header, i, lo, pos) + body + o.recordEnd); err != nil {
+						return false, err
+					}
+					shown = done
+				case highlight:
+					if err := colored.add(lo, hi); err != nil {
+						return false, err
+					}
+				case flags['o'] && !summary && hi > lo:
+					if err := output(o.matchPrefix(header, i, start-base, start) + o.matchBody(lineText[lo:hi], true) + o.recordEnd); err != nil {
+						return false, err
 					}
 				}
 			}
@@ -149,15 +210,18 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 				break
 			}
 			start, end, ok = next()
+			shown = false
 		}
 		if selected && reportJSON != nil {
 			if groupLine < 0 {
 				groupLine, groupStart = i, pos
 			}
 			groupEnd = offset
-		} else if selected && !summary && (!flags['o'] || flags['v']) {
-			body := o.lineBody(string(line), offset <= len(data), false)
-			if highlight {
+		} else if selected && !summary && !vim && (!flags['o'] || flags['v']) {
+			body := o.lineBody(lineText, offset <= len(data), false)
+			if long && !o.preview {
+				body = o.omission("", false, groupMatches)
+			} else if highlight {
 				body = colored.body()
 			}
 			if err := output(o.matchPrefix(header, i, firstColumn, pos) + body + o.recordEnd); err != nil {
