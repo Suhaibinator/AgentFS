@@ -218,3 +218,24 @@ func TestLinuxCacheEncodings(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCachePatternFiles(t *testing.T) {
+	for _, script := range []string{
+		"rg -on -f patterns a.txt", "grep -on -f patterns a.txt",
+		"rg -o -f patterns -e alpha a.txt", "rg -o -e alpha -f patterns a.txt",
+		"rg --file=patterns -n a.txt", "grep --file=patterns -n a.txt",
+		"rg -f empty a.txt", "grep -f empty a.txt", "grep -v -f empty a.txt",
+		"rg -f missing a.txt", "grep -f missing a.txt", "rg -f dir a.txt",
+		"rg -f invalid a.txt", "rg -f", "grep -f",
+		"echo alpha | rg -n -f - a.txt", "echo alpha | grep -n -f - a.txt",
+		"echo alpha | rg -f - --sort path", "echo alpha | rg -f - -",
+		"echo gamma >patterns; rg -n -f patterns b.txt",
+		"echo alpha >patterns; rg -f patterns <a.txt",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "patterns", data: "alph\r\neta\n"}, {name: "invalid", data: "ok\nhi\xff!\n"},
+			}})
+		})
+	}
+}

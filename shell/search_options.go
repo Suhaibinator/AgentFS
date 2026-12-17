@@ -20,7 +20,7 @@ type textSearch struct {
 	globs                                fileRules
 	types                                []typeRule
 	flags                                map[byte]bool
-	patterns                             []string
+	sources                              []patternSource
 	paths                                []string
 	hidden                               bool
 	noIgnore                             bool
@@ -284,7 +284,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 		for i := 1; i < len(arg); i++ {
 			flag := arg[i]
-			if strings.IndexByte("eABCm", flag) >= 0 || ripgrep && strings.IndexByte("gtTdjE", flag) >= 0 {
+			if strings.IndexByte("efABCm", flag) >= 0 || ripgrep && strings.IndexByte("gtTdjE", flag) >= 0 {
 				name := "-" + string(flag)
 				value := arg[i+1:]
 				if value == "" {
@@ -423,18 +423,15 @@ parsed:
 	if options.help {
 		return options, nil
 	}
-	if len(options.patterns) == 0 {
+	if len(options.sources) == 0 {
 		if len(operands) == 0 {
 			if ripgrep {
 				return options, errors.New("ripgrep requires at least one pattern to execute a search")
 			}
 			return options, errors.New(grepUsage)
 		}
-		options.patterns = []string{operands[0]}
+		options.sources = []patternSource{{value: operands[0]}}
 		operands = operands[1:]
-	}
-	if options.flags['S'] {
-		options.flags['i'] = smartIgnoreCase(options.patterns, options.flags['F'])
 	}
 	options.paths = operands
 	return options, nil
@@ -469,7 +466,7 @@ func smartIgnoreCase(patterns []string, fixed bool) bool {
 	return literal
 }
 
-var searchValueFlags = map[string]byte{"--regexp": 'e', "--before-context": 'B', "--after-context": 'A', "--context": 'C', "--max-count": 'm'}
+var searchValueFlags = map[string]byte{"--file": 'f', "--regexp": 'e', "--before-context": 'B', "--after-context": 'A', "--context": 'C', "--max-count": 'm'}
 
 var grepValueFlags = map[string]byte{
 	"--include": 'i', "--exclude": 'x', "--exclude-dir": 'D', "--binary-files": 'b',
@@ -522,8 +519,8 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		}
 		return nil
 	}
-	if flag == 'e' {
-		options.patterns = append(options.patterns, value)
+	if flag == 'e' || flag == 'f' {
+		options.sources = append(options.sources, patternSource{value: value, file: flag == 'f'})
 		return nil
 	}
 	n, err := strconv.Atoi(value)

@@ -74,6 +74,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -L, --follow             Follow symbolic links
   -d, --max-depth N        Limit directory descent
   -E, --encoding LABEL     Decode input using a specified encoding
+  -f, --file FILE          Read patterns from a file or stdin
   -e, --regexp PATTERN     Add a search pattern
   -F, --fixed-strings      Match literal strings
   -a, --text               Search text containing NUL bytes
@@ -143,6 +144,17 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		return writeText(c.Stdout, ripgrepTypes)
 	}
 	flags := options.flags
+	var rawPatterns []string
+	var patternStdin bool
+	if !options.files {
+		rawPatterns, patternStdin, err = options.loadPatterns(ctx, c, ripgrep)
+		if err != nil {
+			return failure(err)
+		}
+		if len(rawPatterns) == 0 && (ripgrep || !flags['v']) {
+			return Exit(1)
+		}
+	}
 	nameEnd := "\n"
 	if flags['0'] {
 		nameEnd = "\x00"
@@ -155,7 +167,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if options.files {
 		// A file listing has no pattern and never reads candidate contents.
 	} else if ripgrep {
-		pattern, err := ripgrepPattern(options.patterns, flags['F'], flags['U'], flags['a'])
+		pattern, err := ripgrepPattern(rawPatterns, flags['F'], flags['U'], flags['a'])
 		if err != nil {
 			return failure(err)
 		}
@@ -171,7 +183,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			backreferenceHint: "Use grep -F for literal text",
 			warning:           func(message string) { warnings = append(warnings, message) },
 		}
-		for _, argument := range options.patterns {
+		for _, argument := range rawPatterns {
 			for pattern := range strings.SplitSeq(argument, "\n") {
 				if flags['F'] {
 					pattern = posixFixedPattern(pattern, utf8Locale, flags['i'])
@@ -231,7 +243,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 		if err != nil {
 			if ripgrep {
-				return failure(ripgrepSyntaxError(options.patterns, err))
+				return failure(ripgrepSyntaxError(rawPatterns, err))
 			}
 			return failure(errors.New("Invalid regular expression"))
 		}
@@ -253,7 +265,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	multiline := flags['U'] && !options.files && patterns[0].needsWholeInput()
 	paths := options.paths
 	recursive := ripgrep || flags['r']
-	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin || options.files) {
+	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin || options.files || patternStdin) {
 		paths = []string{"."}
 	}
 	if len(paths) == 0 {
