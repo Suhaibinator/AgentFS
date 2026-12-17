@@ -196,6 +196,10 @@ func (p *astAdapter) parameter(n *syntax.ParamExp, depth int, mode literalMode) 
 	if !n.Length && n.Exp == nil && n.Slice == nil && n.Repl == nil {
 		return piece{variable: true, value: name, quoted: quoted}, nil
 	}
+	if p.extended && n.Length && (name == "@" || name == "*") {
+		// Both positional lengths have the value of $#.
+		return piece{variable: true, value: "#", quoted: quoted}, nil
+	}
 	if !p.extended || name == "@" || name == "*" {
 		return unsupported()
 	}

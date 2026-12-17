@@ -64,7 +64,11 @@ func (e *expansion) lookupParameter(name string) (string, bool) {
 		return strconv.Itoa(e.status), true
 	case name == "#":
 		return strconv.Itoa(len(e.positionals)), true
-	case name == "@" || name == "*":
+	case name == "@":
+		// In scalar contexts such as assignments, Bash joins $@ with
+		// spaces even when the first character of IFS is different.
+		return strings.Join(e.positionals, " "), true
+	case name == "*":
 		return strings.Join(e.positionals, e.ifsSeparator()), true
 	case name == "$":
 		return processID, true
@@ -182,12 +186,17 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 	}
 	if err := e.expandParts(ctx, w, split, false, false, func(part expandedPart) error {
 		if part.startsArgument {
-			if !part.quoted && len(ifs) > 0 && strings.ContainsRune(" \t\n", rune(ifs[0])) {
+			switch {
+			case part.quoted || ifs == "":
+				flush(present && !pendingWhitespace)
+			case strings.ContainsRune(" \t\n", rune(ifs[0])):
 				// A whitespace separator can combine with an IFS delimiter
 				// at the start of the following argument.
 				pendingWhitespace = true
-			} else {
-				flush(present && !pendingWhitespace)
+			default:
+				// A non-whitespace separator preserves empty fields
+				// between adjacent arguments and other delimiters.
+				flush(true)
 			}
 		}
 		return appendValue(part.text, part.quoted, part.expanded)

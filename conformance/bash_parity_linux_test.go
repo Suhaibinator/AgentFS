@@ -24,3 +24,34 @@ func TestLinuxCacheBashAssignments(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheBashFields(t *testing.T) {
+	for _, script := range []string{
+		`f() { IFS=:; a="$@"; b="$*"; c=$@; d=$*; echo "$a/$b/$c/$d"; }; f a b`,
+		`f() { IFS=; a="$@"; b="$*"; c=$@; d=$*; echo "$a/$b/$c/$d"; }; f a b`,
+		`f() { IFS=:; local a="$@" b="$*"; echo "$a/$b"; }; f a b`,
+		`f() { IFS=:; echo "${x:="$@"}"; echo "$x"; }; f a b`,
+		`f() { echo "${#@}/${#*}/$#"; }; f; f x 'ab cd' '' yz`,
+		`f() { IFS=:; printf '<%s>' $@; echo; printf '<%s>' $*; echo; }; f 'a:' '' b; f a '' '' b; f 'a:' ':b'`,
+		`f() { IFS=:; printf '<%s>' pre$@post; echo; printf '<%s>' pre$*post; echo; }; f '' '' '' ''; f 'x:' 'y:'; f x '' y`,
+		`f() { IFS=': '; printf '<%s>' $*; echo; printf '<%s>' $@; echo; }; f '  a' ' ' bc; f 'a' '  ' ''; f 'a' ' :: b '`,
+		`f() { IFS=''; printf '<%s>' $*; echo; printf '<%s>' $@; echo; }; f '  a' ' ' bc; f '' x '' y`,
+		`f() { IFS=:; printf '<%s>' "$@"; echo; printf '<%s>' "$*"; echo; }; f a '' b; f; f '' ''`,
+		`v=é; f() { echo "$l"; }; LC_ALL=C.UTF-8 l=${#v} f; echo "${#v}"`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`v=é; echo "${#v}"`,
+			`v=é中ár; printf '<%s>\n' "${v:1}" "${v:1:2}" "${v: -2:1}" "${v:0:-1}"`,
+			`v=abc; echo "${v:9}.${v: -5:2}.${v:3}.${v:0:0}.${v:2:999}"`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: utf8, script: script})
+			})
+		}
+	}
+}
