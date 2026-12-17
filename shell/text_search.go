@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Suhaibinator/AgentFS/internal/searchscope"
 	"github.com/Suhaibinator/AgentFS/scm"
 )
 
@@ -249,6 +250,8 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
 
 // Search failures use status 2, while status 1 indicates zero matching lines.
 func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
+	ctx, release := searchscope.Begin(ctx)
+	defer release()
 	command := "grep"
 	if ripgrep {
 		command = "rg"

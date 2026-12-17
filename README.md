@@ -127,6 +127,37 @@ workspaceProvider := snapshot.New(provider, snapshot.Config{
 })
 ```
 
+### Optional shared disk cache
+
+A Go host can reuse verified snapshots after memory eviction and across sessions, including after restarting with an existing cache directory. Open one cache for the application and close it after all its users have finished. For example, after enabling archive downloads as above, the host can use a 2 GiB budget on a pod's ephemeral filesystem.
+
+```go
+cache, err := snapshot.NewDiskCache(cacheDir, 2<<30)
+if err != nil {
+    return err // or run with a nil Disk
+}
+defer cache.Close()
+
+scope, err := cache.Scope(tenantID, "https://api.github.com")
+if err != nil {
+    return err
+}
+workspaceProvider := snapshot.New(provider, snapshot.Config{
+    Disk:         scope,
+    Authorize:    checkRepositoryRead,
+    FetchArchive: provider.FetchArchive,
+    DiskError:    func(err error) { log.Printf("snapshot cache: %v", err) },
+})
+```
+
+Use trusted, stable security domain and provider identifiers and a repository name that uniquely identifies the repository within that scope. Rotate the scope if identities are reused. Always check the caller's **current** repository-wide grant in `Authorize`, including on hits. Keep credentials and callbacks in separately authorized provider wrappers. Pass only pinned upstream commits to the provider. The cache key includes the scope, repository and commit. A cache hit never grants access.
+
+The host must control the directory and its parents, with exclusive ownership of the `agentfs-snapshots-v1` subdirectory by one cache instance. Share the instance across goroutines. Use separate directories for independent processes. Treat files as confidential plaintext. Never expose the directory to agents, including via an import, host command or shared volume they can access directly. Session overlays, deletions, staging and unpublished commits remain in the private session attachment. Save and restore it independently of the cache.
+
+The first load still uses the archive parser's memory and entry limits. A completed tree is packed into a single file under a hashed name. On-demand blobs must all be verified before publication. Incomplete trees stay in memory. The wrapper can then read an existing pack with just its directory metadata and blob offsets in memory. It checks the manifest against its cache key and each blob against its Git ID. Repository paths and link targets are data inside the pack and never host paths.
+
+Fills for the same key share a download. A rename publishes the finished file, and opening the cache cleans up abandoned writes. The budget covers logical file sizes including staged writes. Eviction skips active disk readers. A full or lost volume, invalid pack or failed write falls back to memory or authorized provider reads. Report operational failures via host callbacks. An empty cache works after a pod replacement with the same session state, grants and upstream access.
+
 ### Optional remote writes
 
 The remote adapters read through the provider API. Enable publication for an individual repository with `WithGitHTTP` only when the actor has write access to the target branch. Supply a trusted, matching Smart HTTP clone URL, an HTTP client configured for the Git endpoint's credentials, and an author identity. The adapter uses its pinned API tree reader to build Git objects.

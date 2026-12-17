@@ -1,5 +1,5 @@
 // Package snapshot optionally accelerates immutable Git reads with verified
-// repository archives. Archives are parsed in memory and never written to disk.
+// repository archives. By default, all storage is in memory.
 package snapshot
 
 import (
@@ -112,6 +112,11 @@ type Differences struct {
 // Accepted, if set, is called under the same rules, once for each archive
 // that was verified and cached although it differs from the commit's tree.
 type Config struct {
+	// Disk enables reuse of verified snapshots after memory eviction or
+	// across wrappers. DiskError reports optional storage failures to the
+	// host. It must be concurrency safe and must not call the wrapper.
+	Disk                 *DiskScope
+	DiskError            func(error)
 	FetchArchive         func(ctx context.Context, repo, commit string) (Archive, error)
 	Authorize            func(ctx context.Context, repo string) error
 	Rejected             func(repo, commit string, reason error)
@@ -132,6 +137,9 @@ type tree struct {
 	size  int64
 	dirs  map[string][]scm.TreeEntry // verified entries sorted by name
 	files map[string][]byte
+	// Trees restored from disk retain only metadata and verified blob ranges.
+	disk    *diskItem
+	offsets map[string]span
 	// blobs holds the blob IDs of the files that the commit's tree has and
 	// the archive does not serve, because it left them out or rewrote them.
 	// They are read with readBlob and checked against their ID.
@@ -265,9 +273,19 @@ func (p *provider) PrepareSearch(ctx context.Context, repo, commit string) error
 	k := key{repo: repo, commit: commit}
 	for {
 		p.mu.Lock()
-		if elem := p.items[k]; elem != nil {
-			p.lru.MoveToFront(elem)
+		if t := p.cached(k); t != nil {
 			p.mu.Unlock()
+			if t.disk != nil {
+				if err := t.disk.pin(ctx); err != nil {
+					p.diskFailure(ctx, t.disk, err)
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if t.disk.removed.Load() {
+						continue
+					}
+				}
+			}
 			return nil
 		}
 		if elem := p.rejected[k]; elem != nil {
@@ -318,6 +336,20 @@ func (p *provider) fly(ctx context.Context, k key, f *flight) error {
 		p.mu.Unlock()
 		close(f.done)
 	}()
+	if scope := p.config.Disk; scope != nil && scope.cache != nil {
+		release, err := scope.cache.fill(ctx, scope.name(k))
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err := p.check(ctx, k.repo); err != nil {
+			return err
+		}
+		if p.get(ctx, k) != nil {
+			f.aborted = false
+			return nil
+		}
+	}
 	reason, err := p.loadArchive(ctx, k)
 	if err != nil {
 		return err
@@ -402,7 +434,19 @@ func (p *provider) loadArchive(ctx context.Context, k key) (reason, err error) {
 			p.remember(k, err)
 		}
 		return err, nil
-	case !p.put(v.tree, reserved):
+	}
+	if p.config.Disk != nil && len(v.blobs) == 0 {
+		if err := p.check(ctx, k.repo); err != nil {
+			p.release(reserved)
+			return nil, err
+		}
+		p.persist(ctx, v.tree)
+		if ctx.Err() != nil {
+			p.release(reserved)
+			return nil, ctx.Err()
+		}
+	}
+	if !p.put(v.tree, reserved) {
 		// Verification added the tree's paths to the archive, and other
 		// archives took the room for them meanwhile.
 		return errors.New("the archive cache is full of archives that are being verified"), nil
@@ -433,7 +477,7 @@ func (p *provider) archivedDir(ctx context.Context, repo, commit, dir string) ([
 	if err := p.check(ctx, repo); err != nil {
 		return nil, false, err
 	}
-	if archived := p.get(key{repo: repo, commit: commit}); archived != nil {
+	if archived := p.get(ctx, key{repo: repo, commit: commit}); archived != nil {
 		if dir != "" && !validPath(dir) {
 			return nil, false, fs.ErrInvalid
 		}
@@ -485,9 +529,20 @@ func (p *provider) ReadFile(ctx context.Context, repo, commit, name string) ([]b
 	if err := p.check(ctx, repo); err != nil {
 		return nil, err
 	}
-	if archived := p.get(key{repo: repo, commit: commit}); archived != nil {
+	if archived := p.get(ctx, key{repo: repo, commit: commit}); archived != nil {
 		if name == "" || !validPath(name) {
 			return nil, fs.ErrInvalid
+		}
+		if part, ok := archived.offsets[name]; ok {
+			data, err := archived.disk.read(ctx, part)
+			if err == nil {
+				return data, nil
+			}
+			p.diskFailure(ctx, archived.disk, err)
+			if err := p.check(ctx, repo); err != nil {
+				return nil, err
+			}
+			return p.Provider.ReadFile(ctx, repo, commit, name)
 		}
 		if data, ok := archived.files[name]; ok {
 			return bytes.Clone(data), nil
@@ -521,21 +576,23 @@ func (p *provider) blob(ctx context.Context, t *tree, name string, id []byte) ([
 	if !bytes.Equal(objectID(t.newHash, "blob", data), id) {
 		return nil, fmt.Errorf("the provider's content for blob %x of %q does not hash to it", id, name)
 	}
-	p.keep(t, name, bytes.Clone(data))
+	if p.keep(t, name, bytes.Clone(data)) {
+		p.persist(ctx, t)
+	}
 	return data, nil
 }
 
 // keep adds a verified blob to a cached archive, if there is room for it.
-func (p *provider) keep(t *tree, name string, data []byte) {
+func (p *provider) keep(t *tree, name string, data []byte) bool {
 	size := int64(len(data))
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	elem := p.items[t.key]
 	if elem == nil || elem.Value.(*tree) != t {
-		return
+		return false
 	}
 	if _, kept := t.fetched[name]; kept || size > p.config.MaxEntryBytes || size > p.config.MaxCacheBytes-p.reserved-t.size {
-		return
+		return false
 	}
 	// The archive is now the most recently used, so this evicts others.
 	p.lru.MoveToFront(elem)
@@ -543,17 +600,36 @@ func (p *provider) keep(t *tree, name string, data []byte) {
 	t.fetched[name] = data
 	t.size += size
 	p.used += size
+	// Once complete, no goroutine can add another entry to fetched.
+	return len(t.fetched) == len(t.blobs)
 }
 
-func (p *provider) get(k key) *tree {
+func (p *provider) get(ctx context.Context, k key) *tree {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	t := p.cached(k)
+	p.mu.Unlock()
+	if t != nil {
+		return t
+	}
+	return p.restoreTree(ctx, k)
+}
+
+// cached requires p.mu. A disk eviction invalidates references held by
+// other providers without calling into them under the disk lock.
+func (p *provider) cached(k key) *tree {
 	elem := p.items[k]
 	if elem == nil {
 		return nil
 	}
+	t := elem.Value.(*tree)
+	if t.disk != nil && t.disk.removed.Load() {
+		p.lru.Remove(elem)
+		delete(p.items, k)
+		p.used -= t.size
+		return nil
+	}
 	p.lru.MoveToFront(elem)
-	return elem.Value.(*tree)
+	return t
 }
 
 // evict drops the least recently used archives until size more bytes fit.
@@ -607,6 +683,9 @@ func (p *provider) put(t *tree, reserved int64) bool {
 	p.used -= reserved
 	p.reserved -= reserved
 	p.wake()
+	if p.cached(t.key) != nil {
+		return true
+	}
 	if t.size > p.config.MaxCacheBytes-p.reserved {
 		return false
 	}

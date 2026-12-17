@@ -23,6 +23,8 @@ import (
 
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/snapshot"
+	"github.com/Suhaibinator/AgentFS/shell"
+	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
 func TestGitHubArchiveSnapshot(t *testing.T) {
@@ -58,8 +60,9 @@ func TestGitHubArchiveSnapshot(t *testing.T) {
 			if !correctTree {
 				rootID = strings.Repeat("1", 40)
 			}
-			var metadata, downloads, blobs int
+			var metadata, downloads, blobs, requests, checks int
 			p := fakeProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				requests++
 				switch r.URL.Path {
 				case "/api/v3/repos/owner/repo/git/commits/" + commit:
 					metadata++
@@ -97,10 +100,21 @@ func TestGitHubArchiveSnapshot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wrapped := snapshot.New(p, snapshot.Config{
-				Authorize:    func(context.Context, string) error { return nil },
+			disk, err := snapshot.NewDiskCache(t.TempDir(), 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer disk.Close()
+			scope, err := disk.Scope("team", "example.test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := snapshot.Config{
+				Disk:         scope,
+				Authorize:    func(context.Context, string) error { checks++; return nil },
 				FetchArchive: p.FetchArchive,
-			})
+			}
+			wrapped := snapshot.New(p, config)
 			if err := wrapped.(interface {
 				PrepareSearch(context.Context, string, string) error
 			}).PrepareSearch(ctx, "owner/repo", commit); err != nil {
@@ -113,6 +127,28 @@ func TestGitHubArchiveSnapshot(t *testing.T) {
 			data, err := wrapped.ReadFile(ctx, "owner/repo", commit, "file")
 			if err != nil || string(data) != want || metadata != wantMetadata || downloads != 1 || blobs != wantBlobs {
 				t.Fatalf("ReadFile = %q, %v; commit/download/blob requests = %d/%d/%d", data, err, metadata, downloads, blobs)
+			}
+			if correctTree {
+				// The only shared state is the disk cache. Even a new wrapper
+				// must make no GitHub request for the entire walk.
+				state := vfs.NewState()
+				state.Mounts["/src"] = vfs.Mount{Provider: "gh", Repository: "owner/repo", Commit: commit}
+				for _, script := range []string{"rg -n archive /src", "grep -rn archive /src", "rg -q archive /src"} {
+					before, grants := requests, checks
+					ws, err := vfs.Open(state, map[string]scm.Provider{"gh": snapshot.New(p, config)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					var out, diag bytes.Buffer
+					status, err := shell.New().Run(ctx, ws, script, &out, &diag)
+					want := "/src/file:1:archive data\n"
+					if strings.Contains(script, "-q") {
+						want = ""
+					}
+					if status != 0 || err != nil || out.String() != want || diag.Len() != 0 || requests != before || downloads != 1 || checks <= grants {
+						t.Errorf("%s: %d %v, output %q, stderr %q, %d requests, %d downloads, %d grant checks", script, status, err, out.String(), diag.String(), requests-before, downloads, checks-grants)
+					}
+				}
 			}
 		})
 	}
