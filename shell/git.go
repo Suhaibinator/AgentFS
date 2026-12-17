@@ -83,7 +83,7 @@ func runGit(ctx context.Context, call *Call) error {
 	case "tag":
 		return r.tag(ctx, args)
 	case "checkout", "switch":
-		return r.checkout(ctx, subcommand, args)
+		return r.checkout(ctx, subcommand, args, gitKeepIgnored)
 	case "add":
 		return r.add(ctx, args)
 	case "commit":
@@ -795,7 +795,7 @@ func (r gitRepo) fastForward(ctx context.Context) error {
 	old := r.mount
 	next := old
 	next.Commit, next.DetachedAt = tip, ""
-	if err := r.switchMount(ctx, next, nil); err != nil {
+	if err := r.switchMount(ctx, next, gitRequireClean, nil); err != nil {
 		return err
 	}
 	fmt.Fprintf(r.call.Stdout, "Updating %s..%s\nFast-forward\n", shortCommit(old.Commit), shortCommit(tip))

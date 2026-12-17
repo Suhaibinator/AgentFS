@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path"
 	"slices"
 	"strings"
 
@@ -290,10 +291,19 @@ func (r gitRepo) subject(ctx context.Context, commit string) (string, error) {
 	return gitSubject(commits[0].Message), nil
 }
 
+// Only explicit Git commands may carry ignored files to another revision.
+// Host commands such as gh pr checkout require a clean overlay.
+type gitSwitchPolicy uint8
+
+const (
+	gitRequireClean gitSwitchPolicy = iota
+	gitKeepIgnored
+)
+
 // checkout implements git checkout and git switch for branches and detached
 // commits. Feedback goes to standard error as in git; the tracking sentence
 // for a branch goes to standard output.
-func (r gitRepo) checkout(ctx context.Context, command string, args []string) error {
+func (r gitRepo) checkout(ctx context.Context, command string, args []string, policy gitSwitchPolicy) error {
 	req, err := parseGitSwitch(command, args)
 	if err != nil {
 		return err
@@ -390,7 +400,7 @@ func (r gitRepo) checkout(ctx context.Context, command string, args []string) er
 		}
 		return err
 	}
-	if err := r.switchMount(ctx, next, feedback); err != nil {
+	if err := r.switchMount(ctx, next, policy, feedback); err != nil {
 		return err
 	}
 	if req.quiet {
@@ -427,13 +437,39 @@ func gitSameHead(current, next vfs.Mount) bool {
 		current.Commit == next.Commit && current.Branch == next.Branch
 }
 
-// switchMount moves the mount's HEAD to next, a complete mount for the same
-// root, if the workspace has no staged changes, unpublished commits or
-// working changes and the current directory exists in next. ready runs
+// canKeepIgnored checks an untracked file against the current ignore rules,
+// then walks the target tree one component at a time. A missing entry makes
+// the path safe. A file, symlink or gitlink anywhere on the path, or a
+// directory at the leaf, would collide with the local file.
+func (r gitRepo) canKeepIgnored(ctx context.Context, next vfs.Mount, ignores *gitIgnores, p string) (bool, error) {
+	if ignored, err := ignores.ignored(ctx, p); err != nil || !ignored {
+		return false, err
+	}
+	dir := ""
+	for part := range strings.SplitSeq(r.relative(p), "/") {
+		entry, found, err := scm.LookupEntry(ctx, r.provider, next.Repository, next.Commit, dir, part)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return true, nil
+		}
+		if !entry.Mode.IsDir() {
+			return false, nil
+		}
+		dir = path.Join(dir, part)
+	}
+	return false, nil
+}
+
+// switchMount moves the mount's HEAD to next if no working changes, staged
+// changes or unpublished commits would be lost. Only ignored untracked files
+// can be kept, within the same repository and after checking the target tree.
+// The current directory must still exist in next. ready runs
 // after those checks and before any change, and its error leaves the state
 // untouched. When next leaves HEAD where it is, nothing changes. switchMount
 // never writes output.
-func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, ready func(context.Context) error) error {
+func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwitchPolicy, ready func(context.Context) error) error {
 	if gitSameHead(r.mount, next) {
 		if ready != nil {
 			return ready(ctx)
@@ -444,13 +480,35 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, ready func(con
 	if len(state.Pending[r.root]) != 0 || len(r.index()) != 0 {
 		return fmt.Errorf("checkout requires an empty index and no unpublished commits")
 	}
+	var ignores *gitIgnores
+	if policy == gitKeepIgnored && next.Provider == r.mount.Provider && next.Repository == r.mount.Repository {
+		ignores = r.ignores()
+	}
+	keep := make(map[string]bool)
 	for _, p := range gitPaths(r.candidates(r.root)) {
 		base, index, work, err := r.files(ctx, p)
 		if err != nil {
 			return err
 		}
-		if gitChange(base, index) != ' ' || gitChange(index, work) != ' ' {
+		if gitChange(base, index) == ' ' && gitChange(index, work) == ' ' {
+			continue
+		}
+		safe := false
+		if ignores != nil && !base.found && !index.found && work.found && state.Overlay[p].Kind == vfs.File {
+			safe, err = r.canKeepIgnored(ctx, next, ignores, p)
+			if err != nil {
+				return err
+			}
+		}
+		if !safe {
 			return fmt.Errorf("checkout would overwrite local changes: %s", r.relative(p))
+		}
+		// Retain private parent directories and their modification times.
+		for name := p; !keep[name]; name = path.Dir(name) {
+			keep[name] = true
+			if name == r.root {
+				break
+			}
 		}
 	}
 	if state.Cwd != r.root && gitWithin(state.Cwd, r.root) {
@@ -476,14 +534,17 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, ready func(con
 			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	state.Mounts[r.root] = next
-	for p := range state.Overlay {
-		if r.owns(p) {
+	for p, node := range state.Overlay {
+		if r.owns(p) && (!keep[p] || node.Kind == vfs.Delete) {
 			delete(state.Overlay, p)
 		}
 	}
 	for p := range state.Modified {
-		if r.owns(p) {
+		if r.owns(p) && !keep[p] {
 			delete(state.Modified, p)
 		}
 	}
