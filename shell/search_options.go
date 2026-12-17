@@ -9,6 +9,7 @@ import (
 )
 
 type textSearch struct {
+	grepFilters                          grepFilters
 	files, typeList, reverse, binary     bool
 	follow, singleThread                 bool
 	noDot, noVCS, noParent, noRequireGit bool
@@ -41,8 +42,12 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 		long, value, attached := strings.Cut(arg, "=")
 		flag := searchValueFlags[long]
-		if ripgrep && flag == 0 {
-			flag = ripgrepValueFlags[long]
+		if flag == 0 {
+			if ripgrep {
+				flag = ripgrepValueFlags[long]
+			} else {
+				flag = grepValueFlags[long]
+			}
 		}
 		if flag != 0 {
 			if !attached {
@@ -143,6 +148,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			case "--count-matches":
 				options.flags['c'] = true
 				delete(options.flags, 'l')
+				delete(options.flags, 'L')
 				options.countMatches = true
 				continue
 			}
@@ -153,6 +159,32 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			goto parsed
 		case "--no-messages":
 			arg = "-s"
+		case "--silent":
+			if !ripgrep {
+				arg = "-q"
+			}
+		case "--null":
+			arg = "-Z"
+		case "--basic-regexp":
+			if !ripgrep {
+				arg = "-G"
+			}
+		case "--extended-regexp":
+			if !ripgrep {
+				arg = "-E"
+			}
+		case "--no-ignore-case":
+			if !ripgrep {
+				delete(options.flags, 'i')
+				continue
+			}
+		case "--files-without-match":
+			delete(options.flags, 'l')
+			if ripgrep {
+				delete(options.flags, 'c')
+			}
+			options.flags['L'] = true
+			continue
 		case "--hidden":
 			if !ripgrep {
 				return options, usageErrorf("unsupported option %s", arg)
@@ -238,7 +270,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			if ripgrep {
 				allowed += "IsUSoN0u.L"
 			} else {
-				allowed += "rREos"
+				allowed += "rREosILZG"
 			}
 			if !strings.ContainsRune(allowed, rune(flag)) {
 				if ripgrep {
@@ -252,10 +284,21 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 				}
 				return options, fmt.Errorf("invalid option -- '%c'\n%s", flag, grepUsage)
 			}
-			if !ripgrep && (flag == 'r' || flag == 'R') {
-				options.flags['r'] = true
-				options.follow = flag == 'R'
-				continue
+			if !ripgrep {
+				switch flag {
+				case 'r', 'R':
+					options.flags['r'] = true
+					options.follow = flag == 'R'
+					continue
+				case 'I':
+					delete(options.flags, 'a')
+				case 'a':
+					delete(options.flags, 'I')
+				case 'Z':
+					flag = '0'
+				case 'L':
+					delete(options.flags, 'l')
+				}
 			}
 			if ripgrep {
 				switch flag {
@@ -307,9 +350,11 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			case 'c':
 				if ripgrep {
 					delete(options.flags, 'l')
+					delete(options.flags, 'L')
 					options.countMatches = false
 				}
 			case 'l':
+				delete(options.flags, 'L')
 				if ripgrep {
 					delete(options.flags, 'c')
 				}
@@ -331,8 +376,8 @@ parsed:
 	}
 	options.before = max(0, options.before)
 	options.after = max(0, options.after)
-	if !ripgrep && options.flags['F'] && options.flags['E'] {
-		return options, errors.New("conflicting matcher options -F and -E. Use grep -F for fixed strings or grep -E for extended regular expressions")
+	if !ripgrep && (options.flags['F'] && options.flags['E'] || options.flags['G'] && (options.flags['E'] || options.flags['F'])) {
+		return options, errors.New("conflicting matchers specified")
 	}
 	if options.files || options.typeList {
 		options.paths = operands
@@ -389,6 +434,10 @@ func smartIgnoreCase(patterns []string, fixed bool) bool {
 
 var searchValueFlags = map[string]byte{"--regexp": 'e', "--before-context": 'B', "--after-context": 'A', "--context": 'C', "--max-count": 'm'}
 
+var grepValueFlags = map[string]byte{
+	"--include": 'i', "--exclude": 'x', "--exclude-dir": 'D', "--binary-files": 'b',
+}
+
 var ripgrepValueFlags = map[string]byte{"--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd', "--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K'}
 
 func missingSearchValue(name string, rg bool) error {
@@ -403,6 +452,19 @@ func missingSearchValue(name string, rg bool) error {
 
 func (options *textSearch) setValue(flag byte, name, value string, rg bool, contextLines *int) error {
 	switch flag {
+	case 'i', 'x':
+		options.grepFilters.files = append(options.grepFilters.files, grepRule{value, flag == 'i'})
+		return nil
+	case 'D':
+		options.grepFilters.dirs = append(options.grepFilters.dirs, strings.TrimRight(value, "/"))
+		return nil
+	case 'b':
+		if value != "without-match" && value != "text" && value != "binary" {
+			return errors.New("unknown binary-files type")
+		}
+		options.flags['I'] = value == "without-match"
+		options.flags['a'] = value == "text"
+		return nil
 	case 'g', 'G':
 		glob, negate := strings.CutPrefix(value, "!")
 		return options.globs.add(glob, !negate, flag == 'G')

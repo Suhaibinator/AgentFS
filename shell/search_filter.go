@@ -179,3 +179,38 @@ func (o *textSearch) visible(cwd, name string, dir bool, families [][]ignoreRule
 	}
 	return whitelist || o.hidden || !strings.HasPrefix(base, ".")
 }
+
+type grepRule struct {
+	pattern string
+	include bool
+}
+
+type grepFilters struct {
+	files []grepRule
+	dirs  []string
+}
+
+// GNU grep applies file rules in command-line order. Last match wins.
+// A leading --include changes the default for unmatched names to excluded.
+func (g grepFilters) visible(name string, dir, explicit bool) bool {
+	matches := func(glob string) bool {
+		if match, _ := path.Match(glob, path.Base(name)); match {
+			return true
+		}
+		if explicit {
+			if match, _ := path.Match(glob, name); match {
+				return true
+			}
+		}
+		return false
+	}
+	if dir {
+		return !slices.ContainsFunc(g.dirs, matches)
+	}
+	for _, rule := range slices.Backward(g.files) {
+		if matches(rule.pattern) {
+			return rule.include
+		}
+	}
+	return len(g.files) == 0 || !g.files[0].include
+}

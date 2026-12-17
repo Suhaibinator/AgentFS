@@ -52,6 +52,9 @@ func (w searchWalker) walk(ctx context.Context, root string) error {
 				return w.unreadable(display, o.singleThread, err)
 			}
 		}
+		if !w.ripgrep && !o.grepFilters.visible(display, entry.Mode.IsDir(), depth == 0) {
+			return nil
+		}
 		if !entry.Mode.IsDir() {
 			if depth > 0 && !entry.Mode.IsRegular() {
 				return nil

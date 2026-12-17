@@ -91,6 +91,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -m, --max-count N        Stop after N matching lines per file
   -c, --count              Count matching lines
   -l, --files-with-matches Show matching file names
+      --files-without-match Show file names without matches
   -q, --quiet              Report matches through exit status
   -H, --with-filename      Prefix matches with the file name
   -I, --no-filename        Suppress file name prefixes
@@ -138,8 +139,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if flags['0'] {
 		nameEnd = "\x00"
 	}
+	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
-	needPositions := (flags['o'] && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l']
+	needPositions := (flags['o'] && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
 	var expressions []string
 	utf8Locale := true
 	if options.files {
@@ -224,7 +226,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	// from its bytes. U+FFFD can match malformed UTF-8. An inverted
 	// search or --include-zero still needs to process a nonmatch.
 	var literal []byte
-	if ripgrep && !options.files && !flags['v'] && !options.includeZero {
+	if ripgrep && !options.files && !flags['v'] && !options.includeZero && !without {
 		prefix, _ := patterns[0].re.LiteralPrefix()
 		if !strings.ContainsRune(prefix, utf8.RuneError) {
 			literal = []byte(prefix)
@@ -286,6 +288,14 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 		count, selected := 0, 0
 		found := func() (bool, error) {
+			// GNU grep -L reports the ordinary match status. Ripgrep
+			// --files-without-match succeeds when a name was emitted.
+			if without {
+				if !ripgrep {
+					matched = true
+				}
+				return true, nil
+			}
 			matched = true
 			selected++
 			count++
@@ -298,12 +308,21 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			return false, nil
 		}
 		finish := func() error {
+			if without {
+				if ripgrep {
+					matched = true
+				}
+				return output(name + nameEnd)
+			}
 			if flags['c'] && !flags['q'] && !flags['l'] && (count != 0 || !ripgrep || options.includeZero) {
 				return output(header + strconv.Itoa(count) + "\n")
 			}
 			return nil
 		}
 		if mode == binaryGrep {
+			if flags['I'] {
+				return finish()
+			}
 			for _, line := range splitSearchLines(data, "\n\x00") {
 				if selected == options.maxCount {
 					break
@@ -567,10 +586,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				searchErr = search(name, data, len(paths) > 1, inputMode(true), true)
 			}
 		case !recursive:
-			resolved, _, err := resolveTextPath(ctx, c.FS, target)
+			resolved, entry, err := resolveTextPath(ctx, c.FS, target)
 			if err != nil {
 				searchErr = err
-			} else {
+			} else if options.grepFilters.visible(target, entry.Mode.IsDir(), true) {
 				searchErr = readFile(resolved, target, len(paths) > 1, true)
 			}
 		default:

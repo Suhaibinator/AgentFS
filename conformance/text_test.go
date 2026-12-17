@@ -275,7 +275,7 @@ func TestUnixGrepConflictingMatchers(t *testing.T) {
 	for _, options := range []string{"-E -F", "-F -E", "-EF", "-FE"} {
 		t.Run(options, func(t *testing.T) {
 			script := "grep " + options + " 'alpha.' a.txt"
-			requireShellRejection(t, script, 2, "conflicting matcher options", "grep -F for fixed strings or grep -E")
+			requireShellRejection(t, script, 2, "conflicting matchers specified", "")
 			if runtime.GOOS == "linux" {
 				compare(t, script+"; echo $?")
 			}
