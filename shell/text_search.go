@@ -7,7 +7,6 @@ import (
 	"io"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/internal/searchscope"
 )
@@ -180,14 +179,12 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		options.replacement = patterns[0].replacement(*options.template)
 	}
 	// Skip a file only if every match requires a literal prefix absent
-	// from its bytes. U+FFFD can match malformed UTF-8. An inverted
-	// search or --include-zero still needs to process a nonmatch.
+	// from its decoded bytes. An inverted search or --include-zero
+	// still needs to process a nonmatch.
 	var literal []byte
 	if ripgrep && !options.files && !options.stats && !flags['v'] && !options.includeZero && !options.passthru && !without {
 		prefix, _ := patterns[0].re.LiteralPrefix()
-		if !strings.ContainsRune(prefix, utf8.RuneError) {
-			literal = []byte(prefix)
-		}
+		literal = []byte(prefix)
 	}
 	multiline := flags['U'] && !options.files && patterns[0].needsWholeInput(rune(options.recordEnd[0]))
 	paths := options.paths

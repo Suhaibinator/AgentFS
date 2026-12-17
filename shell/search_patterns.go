@@ -179,7 +179,14 @@ func (options *textSearch) compilePatterns(c *Call, rawPatterns []string, ripgre
 					pattern = "(?s)" + pattern
 				}
 			}
-			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, false, needPositions || flags['U'] || options.crlf)
+			// Go decodes an invalid byte as U+FFFD. Rust's Unicode matcher
+			// skips those bytes, but can still select the rest of the line.
+			// A plain fixed string without U+FFFD cannot consume a bad byte.
+			rejectInvalid := !flags['F'] || flags['w'] || strings.ContainsRune(pattern, utf8.RuneError)
+			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, rejectInvalid, needPositions || flags['U'] || options.crlf)
+			if err == nil {
+				compiled.strictNonWord = true
+			}
 			if err == nil && options.crlf {
 				compiled.crlf = true
 				compiled.allowCR = flags['U']

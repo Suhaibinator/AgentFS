@@ -480,3 +480,27 @@ func TestLinuxCacheColors(t *testing.T) {
 		})
 	}
 }
+
+// A malformed byte is distinct from the UTF-8 encoding of U+FFFD. The
+// selected line still contains its original bytes, even if only part of it
+// matched. Explicit UTF-8 decoding replaces errors before searching.
+func TestLinuxCacheInvalidUTF8(t *testing.T) {
+	for _, script := range []string{
+		"rg -n . bad", "rg -no . bad", "rg -nov . bad", "rg -nob --column . bad",
+		"rg -n 'a.b' bad", "rg -no '[^a]' bad", "rg -no '^.$' bad", "rg -nv '^.*$' bad",
+		"rg -no '�' bad", "rg -Fno '�' bad", "rg --count-matches . bad",
+		"rg -nw a bad", "rg -nwo a bad", "rg -n -o '\\ba\\b' bad", "rg -nbo '\\B' bad",
+		"rg -n -o '\\b{start-half}a' bad", "rg -n -o 'a\\b{end-half}' bad",
+		"rg -n -o '\\b{start}a\\b{end}' bad", "rg -no '\\W' bad",
+		"rg -n -r '<$1>' '(.)' bad", "rg -noU 'a.\\nb' bad", "rg -noU 'a\\nb' bad",
+		"rg -no -Eutf-8 . bad", "rg -no -Eutf-8 '�' bad", "rg -no --encoding=none . bad",
+		"rg -no . <bad", "rg -n 'a.b' bad | cat", "rg -n . onlybad", "rg -q . onlybad",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script, files: []extraFile{
+				{name: "bad", data: "\xffa\xe2A\x83b\n�\n\xff\né\na\xffb\na\xff\nb\na\nb\na b\n\xffa\na�b\n"},
+				{name: "onlybad", data: "\xff\n\x83\n\xe2"},
+			}})
+		})
+	}
+}

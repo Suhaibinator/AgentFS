@@ -284,12 +284,16 @@ func ripgrepEscapes(pattern string, limit int, fold bool) (string, error) {
 				kind = wordStartAssertion
 			case escape == '>' || strings.HasPrefix(pattern[i:], "b{end}"):
 				kind = wordEndAssertion
+			case strings.HasPrefix(pattern[i:], "b{start-half}"):
+				kind = previousNonWordAssertion
+			case strings.HasPrefix(pattern[i:], "b{end-half}"):
+				kind = nextNonWordAssertion
 			case escape == 'b':
 				kind = wordBoundaryAssertion
 			case escape == 'B':
 				kind = notWordBoundaryAssertion
 			}
-			if escape == 'b' && (kind == wordStartAssertion || kind == wordEndAssertion) {
+			if escape == 'b' && kind != wordBoundaryAssertion {
 				end = i + strings.IndexByte(pattern[i:], '}') + 1
 			}
 			if kind != noAssertion {

@@ -28,6 +28,7 @@ type lineRegexp struct {
 	numGroup      int
 	byteMode      bool
 	rejectInvalid bool
+	strictNonWord bool // ripgrep requires a valid rune on the non-word side of -w and \B
 	hasAssertions bool
 	crlf, allowCR bool
 }
@@ -346,16 +347,18 @@ func (q *vmQueue) reset() {
 }
 
 type vmPosition struct {
-	pos        int
-	prev, next rune
-	flag       syntax.EmptyOp
-	invalid    bool
+	pos                  int
+	prev, next           rune
+	flag                 syntax.EmptyOp
+	invalid, invalidPrev bool
 }
 
 func (m *lineRegexp) runeContext(input string, pos int) vmPosition {
 	at := vmPosition{pos: pos, prev: -1, next: -1}
 	if pos > 0 {
-		at.prev, _ = utf8.DecodeLastRuneInString(input[:pos])
+		var width int
+		at.prev, width = utf8.DecodeLastRuneInString(input[:pos])
+		at.invalidPrev = at.prev == utf8.RuneError && width == 1
 	}
 	if pos < len(input) {
 		var width int
@@ -374,6 +377,20 @@ func (m *lineRegexp) runeContext(input string, pos int) vmPosition {
 			}
 			if at.next == '\r' {
 				at.flag |= syntax.EmptyEndLine
+			}
+		}
+	}
+	if m.strictNonWord && at.invalidPrev && !utf8.RuneStart(input[pos-1]) {
+		// Rust regex decodes the left side of a word assertion from
+		// the last leading byte in its four-byte window, even when a
+		// valid character is followed by stray continuation bytes.
+		for i := pos - 2; i >= max(0, pos-utf8.UTFMax); i-- {
+			if utf8.RuneStart(input[i]) {
+				r, width := utf8.DecodeRuneInString(input[i:pos])
+				if r != utf8.RuneError || width > 1 {
+					at.prev, at.invalidPrev = r, false
+				}
+				break
 			}
 		}
 	}
@@ -415,15 +432,15 @@ func (m *lineRegexp) add(q *vmQueue, pc uint32, at vmPosition, caps []int) {
 					return
 				}
 			case notWordBoundaryAssertion:
-				if before != after {
+				if before != after || m.strictNonWord && (at.invalidPrev || at.invalid) {
 					return
 				}
 			case previousNonWordAssertion:
-				if before {
+				if before || m.strictNonWord && at.invalidPrev {
 					return
 				}
 			case nextNonWordAssertion:
-				if after {
+				if after || m.strictNonWord && at.invalid {
 					return
 				}
 			}
