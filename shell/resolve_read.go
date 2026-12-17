@@ -16,8 +16,24 @@ import (
 // against the effective virtual tree. Never give an SCM adapter an unresolved
 // link, hand a path to the OS or follow a link into a different mount.
 func resolveTextPath(ctx context.Context, filesystem *vfs.FS, name string) (string, scm.Entry, error) {
+	return resolveReadPath(ctx, filesystem, name, true)
+}
+
+// Listings can inspect the link itself at the last component, including a
+// dangling link. A trailing slash makes the link a parent directory instead.
+func listingPath(ctx context.Context, filesystem *vfs.FS, name string, followDir bool) (string, scm.Entry, error) {
+	resolved, entry, err := resolveReadPath(ctx, filesystem, name, false)
+	if err == nil && followDir && entry.Mode.Type() == fs.ModeSymlink {
+		if target, dest, err := resolveTextPath(ctx, filesystem, name); err == nil && dest.Mode.IsDir() {
+			return target, dest, nil
+		}
+	}
+	return resolved, entry, err
+}
+
+func resolveReadPath(ctx context.Context, filesystem *vfs.FS, name string, followLast bool) (string, scm.Entry, error) {
 	entry, err := filesystem.Stat(ctx, name)
-	if err == nil && entry.Mode.Type() != fs.ModeSymlink {
+	if err == nil && (!followLast || entry.Mode.Type() != fs.ModeSymlink) {
 		return name, entry, nil
 	}
 	// Stat refuses to traverse a link in a parent component.
@@ -41,7 +57,7 @@ func resolveTextPath(ctx context.Context, filesystem *vfs.FS, name string) (stri
 		if err != nil {
 			return "", scm.Entry{}, err
 		}
-		if entry.Mode.Type() == fs.ModeSymlink {
+		if entry.Mode.Type() == fs.ModeSymlink && (more || followLast) {
 			hops++
 			if hops > 40 {
 				return "", scm.Entry{}, syscall.ELOOP
@@ -74,6 +90,17 @@ func resolveTextPath(ctx context.Context, filesystem *vfs.FS, name string) (stri
 			continue
 		}
 		if !more {
+			// A recursive reader receives only the resolved directory. Do
+			// not let a scratch link hand it a subtree spanning mounts.
+			// An explicit file in the same scratch subtree is still fine.
+			if hops > 0 && boundary == "" && entry.Mode.IsDir() {
+				prefix := strings.TrimSuffix(next, "/") + "/"
+				for mount := range filesystem.State.Mounts {
+					if strings.HasPrefix(mount, prefix) {
+						return "", scm.Entry{}, fs.ErrPermission
+					}
+				}
+			}
 			return next, entry, nil
 		}
 		if !entry.Mode.IsDir() {

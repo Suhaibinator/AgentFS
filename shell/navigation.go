@@ -152,14 +152,14 @@ func ls(ctx context.Context, call *Call) error {
 	long := options.flags['l']
 	slices.Sort(targets)
 	type operand struct {
-		name  string
-		entry scm.Entry
+		name, resolved string
+		entry          scm.Entry
 	}
 	var dirs []operand
 	var operandErrors []error
 	printed := false
 	for _, target := range targets {
-		entry, err := call.FS.Stat(ctx, target)
+		resolved, entry, err := listingPath(ctx, call.FS, target, !long && !options.flags['d'])
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -168,16 +168,16 @@ func ls(ctx context.Context, call *Call) error {
 			continue
 		}
 		if entry.Mode.IsDir() && !options.flags['d'] {
-			dirs = append(dirs, operand{name: target, entry: entry})
+			dirs = append(dirs, operand{name: target, resolved: resolved, entry: entry})
 			continue
 		}
-		if err := printListEntry(ctx, call, target, target, entry, long); err != nil {
+		if err := printListEntry(ctx, call, resolved, target, entry, long); err != nil {
 			return err
 		}
 		printed = true
 	}
 	for _, dir := range dirs {
-		entries, err := visibleEntries(ctx, call.FS, dir.name, options.flags['a'] || options.flags['A'])
+		entries, err := visibleEntries(ctx, call.FS, dir.resolved, options.flags['a'] || options.flags['A'])
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -199,7 +199,7 @@ func ls(ctx context.Context, call *Call) error {
 		if options.flags['a'] {
 			// The C locale sorts . and .. bytewise with the other names, so
 			// names such as +page.svelte precede them.
-			parent, err := call.FS.Stat(ctx, path.Join(dir.name, ".."))
+			parent, err := call.FS.Stat(ctx, path.Join(dir.resolved, ".."))
 			if err != nil {
 				return err
 			}
@@ -214,7 +214,7 @@ func ls(ctx context.Context, call *Call) error {
 			}
 		}
 		for _, child := range entries {
-			if err := printListEntry(ctx, call, path.Join(dir.name, child.Name), child.Name, child, long); err != nil {
+			if err := printListEntry(ctx, call, path.Join(dir.resolved, child.Name), child.Name, child, long); err != nil {
 				return err
 			}
 		}
@@ -314,7 +314,7 @@ func tree(ctx context.Context, call *Call) error {
 	}
 	var status error
 	for _, target := range targets {
-		entry, err := call.FS.Stat(ctx, target)
+		resolved, entry, err := listingPath(ctx, call.FS, target, true)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -332,7 +332,7 @@ func tree(ctx context.Context, call *Call) error {
 		if _, err := fmt.Fprintln(call.Stdout, options.treeName(target)); err != nil {
 			return err
 		}
-		if err := counts.printTree(ctx, call, target, "", options, 1); err != nil {
+		if err := counts.printTree(ctx, call, resolved, "", options, 1); err != nil {
 			return err
 		}
 	}
