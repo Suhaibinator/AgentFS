@@ -344,10 +344,13 @@ func TestDiskPrivateWorkspaces(t *testing.T) {
 		"original": {data: "public\n"}, "gone": {data: "public\n"}, "dir/shared": {data: "public\n"},
 	}
 	cacheRoot := t.TempDir()
-	makeProvider := func(dir string) *world {
-		return newWorld(t, files, files, worldOptions{limits: diskConfig(t, openDisk(t, dir, 1<<20), "team", "github")})
+	makeProvider := func(cache *snapshot.DiskCache) *world {
+		return newWorld(t, files, files, worldOptions{limits: diskConfig(t, cache, "team", "github")})
 	}
-	w := makeProvider(cacheRoot)
+	// Share the disk cache only. The two callers have distinct SCM clients,
+	// grants, in-memory caches and private attachments.
+	cache := openDisk(t, cacheRoot, 1<<20)
+	w, peer := makeProvider(cache), makeProvider(cache)
 	open := func(w *world, s *vfs.State) *vfs.FS {
 		if s == nil {
 			s = vfs.NewState()
@@ -360,7 +363,7 @@ func TestDiskPrivateWorkspaces(t *testing.T) {
 		}
 		return f
 	}
-	a, b := open(w, nil), open(w, nil)
+	a, b := open(w, nil), open(peer, nil)
 	run := func(f *vfs.FS, script, want string) {
 		t.Helper()
 		var out, diag bytes.Buffer
@@ -383,12 +386,14 @@ func TestDiskPrivateWorkspaces(t *testing.T) {
 	checkPrivate := func(f *vfs.FS) {
 		run(f, "rg -n confidential | sort; cat < new; ls -1", "original:1:confidential\nscratch:1:confidential\nconfidential\ndir\nnew\noriginal\nscratch\n")
 		run(f, "grep -rn confidential | sort", "new:1:confidential\noriginal:1:confidential\nscratch:1:confidential\n")
+		run(f, "git status --short", "A  new\n?? .ignore\n?? scratch\n")
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() { checkPrivate(a) })
 	wg.Go(func() {
 		run(b, "rg -n public | sort; cat original; ls -1", "dir/shared:1:public\ngone:1:public\noriginal:1:public\npublic\ndir\nescape\ngone\noriginal\n")
-		run(b, "rg -q confidential .; echo $?; echo other > new", "1\n")
+		run(b, "rg -q confidential .; echo $?; echo other > new; cat new", "1\nother\n")
+		run(b, "git status --short", "?? escape\n?? new\n")
 	})
 	wg.Wait()
 	a.State.Prune()
@@ -396,7 +401,11 @@ func TestDiskPrivateWorkspaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, file := range diskPacks(t, cacheRoot) {
+	packs := diskPacks(t, cacheRoot)
+	if len(packs) != 1 || peer.fetches.Load() != 0 || peer.base.reads != 0 {
+		t.Fatalf("expected one shared pack, got %d packs, %d peer downloads and %d provider reads", len(packs), peer.fetches.Load(), peer.base.reads)
+	}
+	for _, file := range packs {
 		data, err := os.ReadFile(file)
 		if err != nil || bytes.Contains(data, []byte("confidential")) || bytes.Contains(data, []byte("private")) {
 			t.Fatalf("private data in %s: %v", file, err)
@@ -406,7 +415,10 @@ func TestDiskPrivateWorkspaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fresh := makeProvider(t.TempDir())
+	if err := cache.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fresh := makeProvider(openDisk(t, t.TempDir(), 1<<20))
 	checkPrivate(open(fresh, restored))
 	if w.fetches.Load() != 1 || fresh.fetches.Load() != 1 {
 		t.Fatalf("downloads %d, restored %d", w.fetches.Load(), fresh.fetches.Load())
@@ -470,5 +482,58 @@ func TestDiskRevocationDuringFill(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestDiskPrivateDirectory(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "agentfs-snapshots-v1")
+	if err := os.Symlink(t.TempDir(), sub); err != nil {
+		t.Fatal(err)
+	}
+	if cache, err := snapshot.NewDiskCache(dir, 1<<20); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("symlinked cache directory: %v, %v", cache, err)
+	}
+	dir = t.TempDir()
+	sub = filepath.Join(dir, "agentfs-snapshots-v1")
+	if err := os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if cache, err := snapshot.NewDiskCache(dir, 1<<20); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("world-readable cache directory: %v, %v", cache, err)
+	}
+}
+
+func TestDiskPackBoundToScope(t *testing.T) {
+	dir := t.TempDir()
+	d := openDisk(t, dir, 1<<20)
+	files := map[string]gitFile{"file": {data: "source"}}
+	cfg := diskConfig(t, d, "one", "github")
+	newWorld(t, files, files, worldOptions{limits: cfg}).prepare(t)
+	source := diskPacks(t, dir)[0]
+	cfg = diskConfig(t, d, "two", "github")
+	newWorld(t, files, files, worldOptions{limits: cfg}).prepare(t)
+	// Substitute a fully valid pack from the other domain. Even though the
+	// repository, commit and bytes are identical, this must force a rebuild.
+	data, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range diskPacks(t, dir) {
+		if file != source {
+			if err := os.WriteFile(file, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var reports int
+	cfg.DiskError = func(error) { reports++ }
+	w := newWorld(t, files, files, worldOptions{limits: cfg})
+	w.prepare(t)
+	if reports != 1 || w.fetches.Load() != 1 || w.readFile(t, "file") != "source" {
+		t.Fatalf("swapped pack: %d reports, %d downloads", reports, w.fetches.Load())
 	}
 }
