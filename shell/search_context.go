@@ -1,0 +1,63 @@
+package shell
+
+import (
+	"bytes"
+	"context"
+	"strconv"
+	"strings"
+)
+
+// contextLines walks back only through the unprinted part of this input.
+// A huge -B value never causes a proportional allocation. The group marker
+// spans inputs, but the cursor and pending after-context belong to one file.
+type contextLines struct {
+	data              []byte
+	last, after       int
+	printed           *bool
+	header, separator string
+	numbers           bool
+	output            func(string) error
+}
+
+func (c *contextLines) line(i int, b []byte) error {
+	prefix := c.header
+	if c.numbers {
+		prefix += strconv.Itoa(i+1) + "-"
+	}
+	c.last = i
+	return c.output(prefix + string(b) + "\n")
+}
+
+func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
+	start, first := offset, i
+	for first > c.last+1 && i-first < n {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		start = bytes.LastIndexByte(c.data[:start-1], '\n') + 1
+		first--
+	}
+	if *c.printed && (c.last < 0 || first > c.last+1) && c.separator != "" {
+		if err := c.output(c.separator); err != nil {
+			return err
+		}
+	}
+	*c.printed = true
+	for j, b := range splitSearchLines(c.data[start:offset], "\n") {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.line(first+j, b); err != nil {
+			return err
+		}
+	}
+	c.last = i
+	return nil
+}
+
+func (o textSearch) contextLines(data []byte, printed *bool, header string, output func(string) error) contextLines {
+	if header != "" {
+		header = strings.TrimSuffix(header, ":") + "-"
+	}
+	return contextLines{data: data, last: -1, printed: printed, header: header, separator: o.groupSeparator, numbers: o.flags['n'], output: output}
+}

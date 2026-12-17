@@ -83,6 +83,10 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -n, --line-number        Show line numbers
   -N, --no-line-number     Suppress line numbers
       --count-matches      Count occurrences
+  -A, --after-context N    Show N following lines
+  -B, --before-context N   Show N preceding lines
+  -C, --context N          Show N lines on either side
+  -m, --max-count N        Stop after N matching lines per file
   -c, --count              Count matching lines
   -l, --files-with-matches Show matching file names
   -q, --quiet              Report matches through exit status
@@ -223,6 +227,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
+	if options.maxCount == 0 {
+		return Exit(1)
+	}
+	printedGroup := false
 	matched := false
 	searched := false
 	var outputErr error
@@ -262,9 +270,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if nul < 0 {
 			mode = binaryAsText
 		}
-		count := 0
+		count, selected := 0, 0
 		found := func() (bool, error) {
 			matched = true
+			selected++
 			count++
 			if flags['q'] {
 				return true, stopTextSearch
@@ -282,6 +291,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 		if mode == binaryGrep {
 			for _, line := range splitSearchLines(data, "\n\x00") {
+				if selected == options.maxCount {
+					break
+				}
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -299,15 +311,45 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 		// searchLines searches text lines and reports whether it printed one.
 		searchLines := func(text []byte) (printed, stop bool, err error) {
+			showContext := options.showContext && !flags['l'] && !flags['q'] && !flags['c']
+			var around contextLines
+			if showContext {
+				around = options.contextLines(text, &printedGroup, header, output)
+			}
+			offset := 0
 			for i, line := range splitSearchLines(text, "\n") {
 				if err := ctx.Err(); err != nil {
 					return printed, true, err
 				}
-				if !selects(line) {
+				start := offset
+				offset += len(line) + 1
+				limited := selected == options.maxCount
+				if limited && around.after == 0 {
+					break
+				}
+				if limited && !ripgrep || !selects(line) {
+					if around.after > 0 {
+						around.after--
+						if err := around.line(i, line); err != nil {
+							return printed, true, err
+						}
+					}
 					continue
 				}
-				if stop, err := found(); stop || err != nil {
-					return printed, true, err
+				if limited {
+					// Within trailing context rg retains the match separator.
+					around.after--
+					around.last = i
+				} else {
+					if stop, err := found(); stop || err != nil {
+						return printed, true, err
+					}
+					if showContext {
+						if err := around.before(ctx, i, start, options.before); err != nil {
+							return printed, true, err
+						}
+						around.after = options.after
+					}
 				}
 				if countMatches {
 					count-- // count occurrences instead of the selected line
@@ -387,6 +429,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		// A named input is searched with NUL as a line terminator, and the
 		// first match is reported in place of the line.
 		for _, line := range splitSearchLines(data[early:], "\n\x00") {
+			if selected == options.maxCount {
+				break
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}

@@ -21,6 +21,17 @@ func TestLinuxCacheMatrix(t *testing.T) {
 		"grep -En '^a.+a$' < a.txt > hits; cat hits",
 		"echo '*.txt' > .ignore; echo '!a.txt' > .rgignore; set -o pipefail; rg -l alpha . | sort",
 		"mkdir .git; echo 'dir' > .gitignore; rg -l delta .",
+		"rg -n -C1 beta a.txt b.txt",
+		"grep -n -B1 -A1 beta a.txt b.txt",
+		"rg -nHC1 hit context",
+		"rg --after-context=1 -B1 --context-separator=gap -n hit context",
+		"grep -n -C0 hit context",
+		"rg -A1 -C2 -m1 hit context",
+		"rg -n -A3 -m1 alpha a.txt",
+		"grep -n -A3 -m1 alpha a.txt",
+		"rg --max-count 1 -oc a a.txt",
+		"rg -m0 alpha a.txt",
+		"rg -C3 -o et a.txt",
 		"rg -o 'al|alpha' a.txt",
 		"rg -n '\\balpha\\b' a.txt",
 		"rg -S 'école' utf8",
@@ -50,6 +61,7 @@ func TestLinuxCacheMatrix(t *testing.T) {
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script, links: true, files: []extraFile{
+				{name: "context", data: "x\n1\n2\nhit\n4\n5\n6\n7\nhit\n9\n10\n"},
 				{name: "utf8", data: "École\n"}, {name: "bom", data: "\ufeffalpha\n"}, {name: "binary", data: "alpha\x00beta\n"},
 			}})
 		})

@@ -3,29 +3,61 @@ package shell
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 )
 
 type textSearch struct {
-	flags        map[byte]bool
-	patterns     []string
-	paths        []string
-	hidden       bool
-	noIgnore     bool
-	help         bool
-	countMatches bool
-	includeZero  bool
+	flags                   map[byte]bool
+	patterns                []string
+	paths                   []string
+	hidden                  bool
+	noIgnore                bool
+	help                    bool
+	countMatches            bool
+	includeZero             bool
+	before, after, maxCount int
+	showContext             bool
+	groupSeparator          string
 }
 
 func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
-	options := textSearch{flags: make(map[byte]bool)}
+	options := textSearch{flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, groupSeparator: "--\n"}
+	contextLines := -1
 	var operands []string
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			operands = append(operands, arg)
+			continue
+		}
+		long, value, attached := strings.Cut(arg, "=")
+		if flag := searchValueFlags[long]; flag != 0 {
+			if !attached {
+				if len(args) == 0 {
+					return options, missingSearchValue(long, ripgrep)
+				}
+				value, args = args[0], args[1:]
+			}
+			if err := options.setValue(flag, long, value, ripgrep, &contextLines); err != nil {
+				return options, err
+			}
+			continue
+		}
+		if ripgrep && long == "--context-separator" || !ripgrep && long == "--group-separator" {
+			if !attached {
+				if len(args) == 0 {
+					return options, missingSearchValue(long, ripgrep)
+				}
+				value, args = args[0], args[1:]
+			}
+			options.groupSeparator = value + "\n"
+			continue
+		}
+		if ripgrep && arg == "--no-context-separator" || !ripgrep && arg == "--no-group-separator" {
+			options.groupSeparator = ""
 			continue
 		}
 		if ripgrep {
@@ -107,8 +139,6 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			if ripgrep {
 				arg = "-s"
 			}
-		case "--regexp":
-			arg = "-e"
 		case "--fixed-strings":
 			arg = "-F"
 		case "--text":
@@ -136,25 +166,20 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		case "--line-regexp":
 			arg = "-x"
 		}
-		if pattern, ok := strings.CutPrefix(arg, "--regexp="); ok {
-			options.patterns = append(options.patterns, pattern)
-			continue
-		}
 		for i := 1; i < len(arg); i++ {
 			flag := arg[i]
-			if flag == 'e' {
-				pattern := arg[i+1:]
-				if i+1 == len(arg) {
+			if strings.IndexByte("eABCm", flag) >= 0 {
+				name := "-" + string(flag)
+				value := arg[i+1:]
+				if value == "" {
 					if len(args) == 0 {
-						if ripgrep {
-							return options, errors.New("missing value for flag -e: missing argument for option '-e'")
-						}
-						return options, fmt.Errorf("option requires an argument -- 'e'\n%s", grepUsage)
+						return options, missingSearchValue(name, ripgrep)
 					}
-					pattern = args[0]
-					args = args[1:]
+					value, args = args[0], args[1:]
 				}
-				options.patterns = append(options.patterns, pattern)
+				if err := options.setValue(flag, name, value, ripgrep, &contextLines); err != nil {
+					return options, err
+				}
 				break
 			}
 			allowed := "aniFvclqHhxw"
@@ -223,6 +248,19 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 	}
 parsed:
+	// Per-side options override -C regardless of flag order.
+	if options.before < 0 {
+		options.before = contextLines
+	}
+	if options.after < 0 {
+		options.after = contextLines
+	}
+	options.showContext = options.before > 0 || options.after > 0 || !ripgrep && (options.before == 0 || options.after == 0)
+	if !ripgrep && options.flags['o'] {
+		options.showContext = false
+	}
+	options.before = max(0, options.before)
+	options.after = max(0, options.after)
 	if !ripgrep && options.flags['F'] && options.flags['E'] {
 		return options, errors.New("conflicting matcher options -F and -E. Use grep -F for fixed strings or grep -E for extended regular expressions")
 	}
@@ -273,4 +311,44 @@ func smartIgnoreCase(patterns []string, fixed bool) bool {
 		}
 	}
 	return literal
+}
+
+var searchValueFlags = map[string]byte{"--regexp": 'e', "--before-context": 'B', "--after-context": 'A', "--context": 'C', "--max-count": 'm'}
+
+func missingSearchValue(name string, rg bool) error {
+	if rg {
+		return fmt.Errorf("missing value for flag %s: missing argument for option '%s'", name, name)
+	}
+	if strings.HasPrefix(name, "--") {
+		return fmt.Errorf("option '%s' requires an argument\n%s", name, grepUsage)
+	}
+	return fmt.Errorf("option requires an argument -- '%s'\n%s", name[1:], grepUsage)
+}
+
+func (options *textSearch) setValue(flag byte, name, value string, rg bool, contextLines *int) error {
+	if flag == 'e' {
+		options.patterns = append(options.patterns, value)
+		return nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 && (rg || flag != 'm') {
+		if rg {
+			return fmt.Errorf("error parsing flag %s: value is not a valid number: invalid digit found in string", name)
+		}
+		if flag == 'm' {
+			return fmt.Errorf("invalid max count")
+		}
+		return fmt.Errorf("%s: invalid context length argument", value)
+	}
+	switch flag {
+	case 'B':
+		options.before = n
+	case 'A':
+		options.after = n
+	case 'C':
+		*contextLines = n
+	case 'm':
+		options.maxCount = n
+	}
+	return nil
 }
