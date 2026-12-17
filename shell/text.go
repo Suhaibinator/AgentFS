@@ -57,7 +57,7 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 			}
 			continue
 		}
-		data, err := c.FS.ReadFile(ctx, name)
+		data, err := readTextFile(ctx, c.FS, name)
 		if err != nil {
 			if command == "" || ctx.Err() != nil {
 				return err

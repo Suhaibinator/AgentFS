@@ -19,6 +19,8 @@ func linuxError(err error) (string, int) {
 		return "Not a directory", 20
 	case errors.Is(err, syscall.EISDIR):
 		return "Is a directory", 21
+	case errors.Is(err, syscall.ENAMETOOLONG):
+		return "File name too long", 36
 	case errors.Is(err, syscall.ELOOP):
 		return "Too many levels of symbolic links", 40
 	case errors.Is(err, fs.ErrInvalid):

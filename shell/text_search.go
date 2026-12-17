@@ -533,19 +533,30 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				searchErr = search(name, data, len(paths) > 1, inputMode(true), true)
 			}
 		case !recursive:
-			searchErr = readFile(target, target, len(paths) > 1, true)
+			resolved, _, err := resolveTextPath(ctx, c.FS, target)
+			if err != nil {
+				searchErr = err
+			} else {
+				searchErr = readFile(resolved, target, len(paths) > 1, true)
+			}
 		default:
+			resolved, _, err := resolveTextPath(ctx, c.FS, target)
+			if err != nil {
+				searchErr = err
+				break
+			}
 			readDir := c.FS.ReadDir
 			if ripgrep {
-				readDir = ripgrepIgnoreReadDir(c.FS, target, &options)
+				readDir = ripgrepIgnoreReadDir(c.FS, resolved, &options)
 			}
 			// ripgrep extends the operand as spelled. GNU grep walks with
 			// fts, which drops trailing slashes from "dir//" first.
 			root := target
 			if trimmed := strings.TrimRight(target, "/"); !ripgrep && trimmed != "" {
 				root = trimmed
+				resolved = strings.TrimRight(resolved, "/")
 			}
-			searchErr = walkPathWithReadDir(ctx, c.FS, root, func(name string, entry scm.Entry, depth int) error {
+			searchErr = walkPathWithReadDir(ctx, c.FS, resolved, func(name string, entry scm.Entry, depth int) error {
 				if entry.Mode.IsDir() {
 					if depth == options.maxDepth {
 						return fs.SkipDir
@@ -557,9 +568,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				}
 				// Without an operand, ripgrep and GNU grep search "." but
 				// name files relative to it.
-				displayName := name
+				displayName := root + strings.TrimPrefix(name, resolved)
 				if len(options.paths) == 0 {
-					displayName = strings.TrimPrefix(name, "./")
+					displayName = strings.TrimPrefix(displayName, "./")
 				}
 				if options.files {
 					matched = true

@@ -345,12 +345,16 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			return report(call.Stderr, "", fmt.Errorf("empty redirect path"))
 		}
 		if redirect.operator == "<" {
-			contents, err := fsys.ReadFile(ctx, target)
+			resolved, _, err := resolveTextPath(ctx, fsys, target)
+			if err != nil {
+				return redirectError(call, target, err)
+			}
+			contents, err := fsys.ReadFile(ctx, resolved)
 			if err != nil {
 				return redirectError(call, target, err)
 			}
 			call.Stdin, call.HasStdin = &fileInput{bytes.NewReader(contents)}, true
-			inputPath = fsys.Abs(target)
+			inputPath = fsys.Abs(resolved)
 			continue
 		}
 		var writer io.Writer = io.Discard
