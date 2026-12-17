@@ -123,6 +123,9 @@ type runner struct {
 	errexit     bool
 	nounset     bool
 	pipefail    bool
+
+	// The active temporary bindings supplied by function callers.
+	functionAssignments map[string]savedVariable
 }
 
 type streams struct {
@@ -258,7 +261,13 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		return 0, nil
 	}
 	expansion := r.expansion(call)
-	assignments := make(map[string]string)
+	// Bash expands command words before evaluating prefix assignments.
+	// Argument expansions such as ${x:=value} can affect those assignments.
+	type binding struct {
+		name  string
+		value word
+	}
+	var prefix []binding
 	commandWord := false
 	for index, w := range command.words {
 		if command.declarations[index] {
@@ -273,13 +282,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		}
 		if !commandWord {
 			if name, value, ok := assignment(w); ok {
-				expansion.assigned = assignments
-				fields, err := expansion.fields(ctx, value, false)
-				expansion.assigned = nil
-				if err != nil {
-					return expansionFailure(call, err)
-				}
-				assignments[name] = fields[0].value
+				prefix = append(prefix, binding{name, value})
 				continue
 			}
 		}
@@ -289,6 +292,30 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			return expansionFailure(call, err)
 		}
 		call.Args = append(call.Args, args...)
+	}
+
+	var assignments map[string]string
+	if len(prefix) != 0 {
+		if fsys.State.Env == nil {
+			fsys.State.Env = make(map[string]string)
+		}
+		// With no command, assignments are visible to redirections and
+		// remain in effect even if opening a file fails. Otherwise only
+		// later assignments see them until the command is invoked.
+		target := fsys.State.Env
+		if len(call.Args) != 0 {
+			assignments = make(map[string]string, len(prefix))
+			target = assignments
+			expansion.assigned = assignments
+		}
+		for _, b := range prefix {
+			fields, err := expansion.fields(ctx, b.value, false)
+			if err != nil {
+				return expansionFailure(call, err)
+			}
+			target[b.name] = fields[0].value
+		}
+		expansion.assigned = nil
 	}
 
 	var redirections []*redirectFile
@@ -391,13 +418,9 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		return r.compound(ctx, command, call, &expansion, ignoreErrexit)
 	}
 	if len(assignments) > 0 {
-		if fsys.State.Env == nil {
-			fsys.State.Env = make(map[string]string)
-		}
-		// Assignments before a special builtin, or without a command,
-		// persist in the shell. Before any other command they last only
-		// for that command, which may still change other variables.
-		if len(call.Args) > 0 && !specialBuiltins[call.Args[0]] {
+		// Assignments before a special builtin persist in the shell. Before
+		// any other command they last only for the duration of that command.
+		if !specialBuiltins[call.Args[0]] {
 			call.temporaryAssignments = make(map[string]savedVariable, len(assignments))
 			for name := range assignments {
 				value, present := fsys.State.Env[name]
