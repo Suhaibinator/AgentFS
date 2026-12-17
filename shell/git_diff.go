@@ -45,6 +45,31 @@ func (r gitRepo) diff(ctx context.Context, cached bool) error {
 	return nil
 }
 
+// Unlike checkout, show prefers a tag when a branch has the same name.
+// Explicit branch refs and ordinary object IDs need no tag lookup.
+func (r gitRepo) showTag(ctx context.Context, ref string) (string, error) {
+	if ref == "HEAD" || strings.HasPrefix(ref, "refs/heads/") || strings.HasPrefix(ref, "heads/") ||
+		(ref != r.mount.Branch && len(ref) >= 4 && gitHex(ref)) {
+		return "", nil
+	}
+	tag, found, err := r.tagTarget(ctx, ref)
+	if err != nil || !found {
+		return "", err
+	}
+	ambiguous := tag.ambiguous || ref == r.mount.Branch
+	if !ambiguous && tag.name == ref {
+		// A failed check affects only the optional warning.
+		_, err := r.provider.Resolve(ctx, r.mount.Repository, "refs/heads/"+ref)
+		ambiguous = err == nil
+	}
+	if ambiguous {
+		if err := r.warnAmbiguous(ref); err != nil {
+			return "", err
+		}
+	}
+	return tag.commit, ctx.Err()
+}
+
 func (r gitRepo) show(ctx context.Context, args []string) error {
 	if len(args) > 1 || (len(args) == 1 && strings.HasPrefix(args[0], "-")) {
 		return gitArgumentError("show", args, "git show HEAD or git show HEAD:<file>")
@@ -62,10 +87,6 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 	}
 	if ref == "@" || strings.ContainsAny(ref, "~^") || strings.Contains(ref, "@{") || strings.Contains(ref, "..") {
 		return fmt.Errorf("unsupported git show revision %q. Use git log -n 5 to find a commit ID, then git show <commit>", ref)
-	}
-	// The checked-out branch names HEAD, including unpublished local commits.
-	if branch := r.mount.Branch; branch != "" && (ref == branch || ref == "heads/"+branch || ref == "refs/heads/"+branch) {
-		ref = "HEAD"
 	}
 	// A trailing slash requires the object to be a tree.
 	wantTree := false
@@ -86,11 +107,21 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 			return fmt.Errorf("invalid Git object path %q. Use git show HEAD:<file>", file)
 		}
 	}
+	tagID, err := r.showTag(ctx, ref)
+	if err != nil {
+		return err
+	}
+	// The checked-out branch names HEAD, including unpublished local commits.
+	if branch := r.mount.Branch; tagID == "" && branch != "" && (ref == branch || ref == "heads/"+branch || ref == "refs/heads/"+branch) {
+		ref = "HEAD"
+	} else if strings.HasPrefix(ref, "heads/") {
+		ref = "refs/" + ref
+	}
 	state := r.call.FS.State
 	pending := state.Pending[r.root]
 	localIndex := -1
 	for i, p := range slices.Backward(pending) {
-		if (ref == "HEAD" && i == len(pending)-1) || (ref != "HEAD" && strings.HasPrefix(p.ID, ref)) {
+		if (ref == "HEAD" && i == len(pending)-1) || (tagID == "" && ref != "HEAD" && strings.HasPrefix(p.ID, ref)) {
 			if localIndex >= 0 {
 				return fmt.Errorf("ambiguous commit %q", ref)
 			}
@@ -141,8 +172,9 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 		return r.showPatches(ctx, deltas)
 	}
 	id := r.mount.Commit
-	if ref != "HEAD" {
-		var err error
+	if tagID != "" {
+		id = tagID
+	} else if ref != "HEAD" {
 		id, err = r.provider.Resolve(ctx, r.mount.Repository, ref)
 		if err != nil {
 			return err

@@ -109,7 +109,7 @@ type gitTarget struct {
 	kind      string // head, branch, qualified (refs/heads/B), tag or commit
 	commit    string
 	name      string // the branch or tag name
-	ambiguous bool   // a branch that shares its name with a tag
+	ambiguous bool   // multiple refs have this spelling
 }
 
 func gitHex(s string) bool {
@@ -119,6 +119,45 @@ func gitHex(s string) bool {
 // gitRevisionSyntax reports refs that need revision parsing beyond a name.
 func gitRevisionSyntax(ref string) bool {
 	return ref == "@" || ref == "-" || strings.ContainsAny(ref, "~^:") || strings.Contains(ref, "@{") || strings.Contains(ref, "..")
+}
+
+func (r gitRepo) tagCommit(ctx context.Context, tag string) (string, bool, error) {
+	if !scm.ValidTagName(tag) {
+		return "", false, nil
+	}
+	id, err := r.provider.Resolve(ctx, r.mount.Repository, "refs/tags/"+tag)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	return id, err == nil, err
+}
+
+// Git tries a qualified spelling before interpreting the same string
+// literally. For example, tags/release can also name refs/tags/tags/release.
+func (r gitRepo) tagTarget(ctx context.Context, ref string) (gitTarget, bool, error) {
+	tag, qualified := strings.CutPrefix(ref, "refs/tags/")
+	if !qualified {
+		tag, qualified = strings.CutPrefix(ref, "tags/")
+	}
+	id, ok, err := r.tagCommit(ctx, tag)
+	if err != nil {
+		return gitTarget{}, false, err
+	}
+	if ok {
+		target := gitTarget{kind: "tag", name: tag, commit: id}
+		if qualified {
+			_, target.ambiguous, _ = r.tagCommit(ctx, ref)
+		}
+		return target, true, nil
+	}
+	if qualified {
+		id, ok, err = r.tagCommit(ctx, ref)
+	}
+	return gitTarget{kind: "tag", name: ref, commit: id}, ok, err
+}
+
+func (r gitRepo) warnAmbiguous(ref string) error {
+	return writeText(r.call.Stderr, fmt.Sprintf("warning: refname '%s' is ambiguous.\n", ref))
 }
 
 // resolveTarget finds what ref names, in git's order of preference: HEAD, a
@@ -171,16 +210,6 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 		id, err := r.provider.Resolve(ctx, repo, "refs/heads/"+name)
 		return id, err == nil, err
 	}
-	tagCommit := func(tag string) (string, bool, error) {
-		if !scm.ValidTagName(tag) {
-			return "", false, nil
-		}
-		id, err := r.provider.Resolve(ctx, repo, "refs/tags/"+tag)
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", false, nil
-		}
-		return id, err == nil, err
-	}
 	if id, ok, err := branchCommit(ref); ok || err != nil {
 		if err != nil {
 			return target, false, err
@@ -188,7 +217,7 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 		// Git warns when the name is also a tag. The lookup only affects
 		// the warning and a detached label, so a provider error here must
 		// not block switching to a branch that already resolved.
-		_, ambiguous, _ := tagCommit(ref)
+		_, ambiguous, _ := r.tagCommit(ctx, ref)
 		return gitTarget{kind: "branch", commit: id, name: ref, ambiguous: ambiguous}, true, nil
 	}
 	for _, prefix := range []string{"refs/heads/", "heads/"} {
@@ -199,12 +228,8 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 		}
 	}
 	// As in git, refs/tags/X wins over a remote-tracking spelling of X.
-	tag := strings.TrimPrefix(ref, "refs/tags/")
-	if tag == ref {
-		tag = strings.TrimPrefix(ref, "tags/")
-	}
-	if id, ok, err := tagCommit(tag); ok || err != nil {
-		return gitTarget{kind: "tag", commit: id, name: tag}, ok, err
+	if tag, ok, err := r.tagTarget(ctx, ref); ok || err != nil {
+		return tag, ok, err
 	}
 	for _, prefix := range []string{"refs/remotes/", "remotes/", "origin/"} {
 		if rest, ok := strings.CutPrefix(ref, prefix); ok {
@@ -318,7 +343,7 @@ func (r gitRepo) checkout(ctx context.Context, command string, args []string) er
 	}
 	if target.ambiguous {
 		// Git warns even with --quiet.
-		if err := writeText(r.call.Stderr, fmt.Sprintf("warning: refname '%s' is ambiguous.\n", ref)); err != nil {
+		if err := r.warnAmbiguous(ref); err != nil {
 			return err
 		}
 	}

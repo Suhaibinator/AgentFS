@@ -48,3 +48,40 @@ func TestLinuxCacheGitBinaryWindow(t *testing.T) {
 		})
 	}
 }
+
+// Name resolution differs between git show and checkout. Compare warnings
+// as well as the selected blobs, including with an unpublished local commit.
+func TestLinuxGitRevisionPrecedence(t *testing.T) {
+	g := newGitOracle(t)
+	first, base := g.head()
+	g.publish("second", map[string]string{"anchor": "second\n"})
+	second, tip := g.head()
+	g.branchAt("other", second, tip)
+	for _, name := range []string{"main", "other", "tags/release", "refs/tags/nested", "tags/alias"} {
+		g.tagAt(name, first, base, false)
+	}
+	g.tagAt("alias", second, tip, false)
+	show := func(ref string) {
+		t.Helper()
+		spec := ref + ":anchor"
+		want, got := g.local(g.repository, "show", spec), g.command("show", spec)
+		if !want.ok || got != want {
+			t.Errorf("git show %s: got %+v, want %+v", spec, got, want)
+		}
+	}
+	for _, ref := range []string{"main", "other", "refs/heads/main", "heads/other", "tags/main", "refs/tags/other", "tags/release", "refs/tags/nested", "tags/alias", "refs/tags/tags/alias"} {
+		show(ref)
+	}
+	for _, ref := range []string{"tags/release", "tags/alias", "refs/tags/nested"} {
+		args := []string{"checkout", "-q", ref}
+		g.compareSwitch(ref, args, args)
+		g.compareHead(ref)
+	}
+	g.compareExit("return", "checkout", "-q", "main")
+	g.write("anchor", "pending\n", 0644)
+	g.compareExit("stage", "add", "anchor")
+	g.compareExit("commit", "commit", "-m", "pending")
+	for _, ref := range []string{"HEAD", "main", "refs/heads/main", "heads/main", "tags/main"} {
+		show(ref)
+	}
+}
