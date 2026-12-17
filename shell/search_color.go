@@ -180,6 +180,9 @@ func (o *textSearch) styleHeader(header, separator string) string {
 	if strings.HasSuffix(header, "\x00") {
 		separator = "\x00"
 	}
+	if !o.color && separator == header[len(header)-1:] {
+		return header
+	}
 	return o.style(pathStyle, header[:len(header)-1]) + separator
 }
 
@@ -190,21 +193,31 @@ type highlightedLine struct {
 	text               string
 	out                strings.Builder
 	start, end, hidden int
+	indent             int
 	truncated          bool
 }
 
 func (o *textSearch) highlight(text string, terminated bool) highlightedLine {
-	return o.highlightLine(text, o.tooLong(text, terminated))
+	return o.highlightLine(text, o.overWidth(text, terminated))
 }
 
 func (o *textSearch) highlightLine(text string, short bool) highlightedLine {
+	original := len(text)
+	text = o.trimmed(text)
+	indent := original - len(text)
 	if short {
 		text = o.linePreview(text)
+		if !o.colorMatches() {
+			// An uncolored preview counts hidden matches by comparing
+			// original match positions to the trimmed preview length.
+			indent = 0
+		}
 	}
-	return highlightedLine{options: o, text: text, truncated: short}
+	return highlightedLine{options: o, text: text, truncated: short, indent: indent}
 }
 
 func (h *highlightedLine) add(start, end int) error {
+	start, end = max(0, start-h.indent), max(0, end-h.indent)
 	if start >= len(h.text) {
 		h.hidden++
 		return nil

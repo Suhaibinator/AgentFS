@@ -21,7 +21,7 @@ type textSearch struct {
 	stats                                bool
 	mmap                                 *bool
 	recordEnd                            string
-	crlf, crlfTextEnd                    bool
+	crlf, crlfTextEnd, trim              bool
 	template                             *string
 	replacement                          []replacementPart
 	maxColumns                           int
@@ -276,6 +276,8 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		return true
 	}
 	switch arg {
+	case "--trim", "--no-trim":
+		o.trim = arg == "--trim"
 	case "--crlf":
 		o.crlf, o.recordEnd = true, "\n"
 	case "--no-crlf":

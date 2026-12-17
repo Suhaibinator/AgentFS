@@ -36,6 +36,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
       --type-add SPEC      Add a file type definition
       --type-clear TYPE    Clear a file type definition
       --crlf               Treat CRLF as a line terminator
+      --trim               Remove initial ASCII whitespace in output
       --sort KEY           Sort by path or modified time
       --sortr KEY          Sort in reverse order
   -M, --max-columns N      Omit long lines

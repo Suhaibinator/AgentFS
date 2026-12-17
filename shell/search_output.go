@@ -72,11 +72,12 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 			}
 		}
 	}
-	whole := text
-	truncated := o.tooLong(original, terminated)
+	whole := o.trimmed(text)
+	widthText := original
 	if o.template != nil {
-		truncated = o.tooLong(text, false)
+		widthText, terminated = text, false
 	}
+	truncated := o.overWidth(widthText, terminated)
 	ending := o.lineEnd(terminated, crlf || o.flags['o'] || o.colorMatches() || o.template != nil || truncated)
 	// A colored --vimgrep preview has one highlight (and its own count
 	// of omitted matches) per result. A plain preview repeats all matches.
@@ -117,14 +118,12 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 		if o.flags['o'] {
 			body = o.matchBody(text[start:end], false)
 			pos += start
-		} else if perMatchPreview {
+		} else if perMatchPreview || o.colorMatches() && o.vimgrep && !truncated {
 			h := o.highlightLine(text, truncated)
 			if err := h.add(start, end); err != nil {
-				return printed, err
+				return false, err
 			}
 			body = h.body()
-		} else if o.colorMatches() && o.vimgrep && !truncated {
-			body = text[:start] + o.style(matchStyle, text[start:end]) + text[end:]
 		} else {
 			o.styleBytes += repeatedStyle
 		}
@@ -169,6 +168,32 @@ func (o *textSearch) headingOutput(write func(string) error, name string, previo
 	}
 }
 
+// Trim only printed bytes. The matcher, columns and offsets continue to
+// address the original text. A configured line delimiter stops trimming.
+func (o *textSearch) trimmed(text string) string {
+	if !o.trim {
+		return text
+	}
+	if o.crlf {
+		return strings.TrimLeft(text, " \t\v\f")
+	}
+	if o.recordEnd == "\x00" {
+		return strings.TrimLeft(text, " \t\v\f\r\n")
+	}
+	return strings.TrimLeft(text, " \t\v\f\r")
+}
+
+// The color printer checks the byte limit before removing indentation.
+func (o *textSearch) overWidth(text string, terminated bool) bool {
+	if o.maxColumns == 0 {
+		return false
+	}
+	if !o.colorMatches() {
+		text = o.trimmed(text)
+	}
+	return o.tooLong(text, terminated)
+}
+
 // Ripgrep tests the byte length of the original record (including its
 // terminator) but prints a preview in extended grapheme clusters. -o
 // formats just the matched bytes, without the input terminator.
@@ -208,17 +233,19 @@ func (o *textSearch) omission(preview string, contextLine bool, count int) strin
 	return "[Omitted long matching line]"
 }
 
-func (o *textSearch) lineBody(text string, terminated, contextLine bool) string {
+func (o *textSearch) lineBody(text string, terminated, contextLine bool) (body, ending string) {
+	text = o.trimmed(text)
 	if !o.tooLong(text, terminated) {
-		return text
+		return text, o.lineEnd(terminated, false)
 	}
 	if o.crlf && terminated {
 		text = strings.TrimSuffix(text, "\r")
 	}
-	return o.omission(o.linePreview(text), contextLine, -1)
+	return o.omission(o.linePreview(text), contextLine, -1), o.outputEnd()
 }
 
 func (o *textSearch) matchBody(text string, multiline bool) string {
+	text = o.trimmed(text)
 	if o.preview && o.tooLong(text, false) {
 		return o.omission(o.style(matchStyle, o.linePreview(text)), false, 0)
 	}

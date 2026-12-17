@@ -373,9 +373,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			}
 			printed = true
 			terminated := offset <= len(text)
-			raw := string(line)
-			body := options.lineBody(raw, terminated, false)
-			end := options.lineEnd(terminated, options.tooLong(raw, terminated))
+			body, end := options.lineBody(string(line), terminated, false)
 			if err := output(options.matchPrefix(header, i, -1, start) + body + end); err != nil {
 				return printed, true, err
 			}

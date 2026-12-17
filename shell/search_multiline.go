@@ -100,12 +100,12 @@ func multilineCounts(matches iter.Seq2[int, int], data []byte, separator byte) i
 // long, rg prints the omission and continues to the next fragment.
 // The limit in this mode excludes the line terminator.
 func (o *textSearch) multilineLocation(line string, start, end, count int) (string, bool, error) {
-	long := o.tooLong(line, false)
+	long := o.overWidth(line, false)
 	if long && !o.preview {
 		return o.omission("", false, count), false, nil
 	}
 	if !long && !o.color {
-		return line, true, nil
+		return o.trimmed(line), true, nil
 	}
 	h := o.highlight(line, false)
 	if err := h.add(start, end); err != nil {
@@ -219,7 +219,7 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 		content := o.subject(line, terminated)
 		lineText := raw[:len(content)]
 		var colored highlightedLine
-		long := s.needPositions && o.tooLong(raw, terminated)
+		long := s.needPositions && o.overWidth(raw, terminated)
 		// If the multiline printer has positions it styles every fragment,
 		// including reset-only highlights when the user cleared match colors.
 		style := o.color && (s.needPositions || stats != nil)
@@ -290,10 +290,9 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 			}
 			groupEnd = offset
 		} else if selected && !summary && !vim && (!flags['o'] || flags['v']) {
-			body := o.lineBody(raw, terminated, false)
-			ending := o.lineEnd(terminated, o.tooLong(raw, terminated))
+			body, ending := o.lineBody(raw, terminated, false)
 			if (s.needPositions || stats != nil) && !flags['v'] {
-				body, ending = lineText, o.outputEnd()
+				body, ending = o.trimmed(lineText), o.outputEnd()
 			}
 			if long && !o.preview {
 				body = o.omission("", false, groupMatches)

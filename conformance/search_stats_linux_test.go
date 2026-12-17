@@ -10,6 +10,7 @@ import (
 func TestLinuxCacheStatistics(t *testing.T) {
 	duration := regexp.MustCompile("(?m)^[0-9]+[.][0-9]{6} seconds")
 	for _, script := range []string{
+		"printf '   first\\n  second\\n' | rg --stats --trim --column -C1 first",
 		"rg --stats --path-separator '|' --field-match-separator ' = ' --field-context-separator '!' -nHB1 alpha dir/a.txt",
 		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --stats 'alpha$'",
 		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --stats -o 'alpha$'",
@@ -68,6 +69,7 @@ func TestLinuxCacheJSON(t *testing.T) {
 		return number.ReplaceAllString(s, "${1}0")
 	}
 	for _, script := range []string{
+		"printf '   first\\n  second\\n' | rg --json --trim --column -C1 first",
 		"rg --json --path-separator '|' --field-match-separator ' = ' --field-context-separator '!' -nHB1 alpha dir/a.txt",
 		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --json 'alpha$'",
 		"printf 'alpha\\r\\nbeta\\nalpha\\n' | rg --crlf --json -o 'alpha$'",
