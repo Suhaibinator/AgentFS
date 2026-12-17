@@ -537,3 +537,44 @@ func TestDiskPackBoundToScope(t *testing.T) {
 		t.Fatalf("swapped pack: %d reports, %d downloads", reports, w.fetches.Load())
 	}
 }
+
+func TestDiskSmallerWrapper(t *testing.T) {
+	dir := t.TempDir()
+	d := openDisk(t, dir, 1<<20)
+	files := map[string]gitFile{"one": {data: "first"}, "two": {data: "second"}}
+	cfg := diskConfig(t, d, "team", "github")
+	newWorld(t, files, files, worldOptions{limits: cfg}).prepare(t)
+	for _, limit := range []string{"entry", "count", "memory"} {
+		t.Run(limit, func(t *testing.T) {
+			small := cfg
+			switch limit {
+			case "entry":
+				small.MaxEntryBytes = 1
+			case "count":
+				small.MaxEntries = 1
+			case "memory":
+				small.MaxCacheBytes = 64
+			}
+			var reports int
+			small.DiskError = func(error) { reports++ }
+			w := newWorld(t, files, files, worldOptions{limits: small})
+			w.prepare(t)
+			for range 5 {
+				for name, file := range files {
+					if w.readFile(t, name) != file.data {
+						t.Fatalf("incorrect fallback for %s", name)
+					}
+				}
+			}
+			if reports != 1 || w.base.reads == 0 {
+				t.Errorf("limit reported %d times, %d fallback reads", reports, w.base.reads)
+			}
+		})
+	}
+	// The pack still fits a different wrapper and should remain reusable.
+	large := newWorld(t, files, files, worldOptions{limits: cfg})
+	large.prepare(t)
+	if large.readFile(t, "one") != "first" || large.fetches.Load() != 0 || large.base.reads != 0 {
+		t.Fatal("a smaller wrapper evicted the shared pack")
+	}
+}

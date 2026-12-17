@@ -202,6 +202,8 @@ type provider struct {
 	flights        map[key]*flight
 	rejections     list.List
 	rejected       map[key]*list.Element
+	// Packs exceeding this wrapper's limits remain usable by other wrappers.
+	overLimit map[*diskItem]bool
 }
 
 // New wraps a provider for lazy archive loading by recursive searches. Both

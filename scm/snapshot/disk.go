@@ -362,6 +362,12 @@ func (p *provider) restoreTree(ctx context.Context, k key) *tree {
 	if item == nil || item.removed.Load() {
 		return nil
 	}
+	p.mu.Lock()
+	skip := p.overLimit[item]
+	p.mu.Unlock()
+	if skip {
+		return nil
+	}
 	t, err := item.load(ctx, k, p.config)
 	if err != nil {
 		p.diskFailure(ctx, item, err)
@@ -375,7 +381,21 @@ func (p *provider) diskFailure(ctx context.Context, item *diskItem, err error) {
 	if ctx.Err() != nil || item.removed.Load() {
 		return
 	}
-	if !errors.Is(err, errPackLimit) {
+	if errors.Is(err, errPackLimit) {
+		// A fallback walk can perform thousands of lookups. Avoid parsing
+		// the same manifest on each one. Key by the pack instance so that
+		// a replacement is always checked, and bound stale references.
+		p.mu.Lock()
+		if p.overLimit[item] {
+			p.mu.Unlock()
+			return
+		}
+		if p.overLimit == nil || len(p.overLimit) >= maxRejections {
+			p.overLimit = make(map[*diskItem]bool)
+		}
+		p.overLimit[item] = true
+		p.mu.Unlock()
+	} else {
 		d := item.cache
 		d.mu.Lock()
 		err = errors.Join(err, d.remove(item))
