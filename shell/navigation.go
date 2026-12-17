@@ -393,10 +393,6 @@ func visibleEntries(ctx context.Context, filesystem *vfs.FS, target string, incl
 // Returning fs.SkipDir prunes the current subtree. Descendant names extend the
 // root as spelled, so "dir//" yields "dir//a", as find and ripgrep print.
 func walkPath(ctx context.Context, filesystem *vfs.FS, root string, visit func(string, scm.Entry, int) error) error {
-	return walkPathWithReadDir(ctx, filesystem, root, visit, filesystem.ReadDir)
-}
-
-func walkPathWithReadDir(ctx context.Context, filesystem *vfs.FS, root string, visit func(string, scm.Entry, int) error, readDir func(context.Context, string) ([]scm.Entry, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -419,7 +415,7 @@ func walkPathWithReadDir(ctx context.Context, filesystem *vfs.FS, root string, v
 		if err != nil || !entry.Mode.IsDir() {
 			return err
 		}
-		children, err := readDir(ctx, target)
+		children, err := filesystem.ReadDir(ctx, target)
 		if err != nil {
 			return err
 		}

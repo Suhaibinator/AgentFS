@@ -298,7 +298,6 @@ func TestGrepSearchUsageErrors(t *testing.T) {
 		args []string
 		hint string
 	}{
-		{[]string{"-R", "a"}, "grep -r PATTERN PATH"},
 		{[]string{"-e", `\141`}, "grep -F"},
 		{[]string{"-Ee", `a\1`}, "grep -F"},
 	} {

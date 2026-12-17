@@ -56,3 +56,34 @@ func TestTextLinkBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestRecursiveLinkWalk(t *testing.T) {
+	ctx := t.Context()
+	ws := navigationFixture(t)
+	if err := ws.Chdir(ctx, "/project"); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"alias": "pkg", "pkg/back": ".."} {
+		if err := ws.WriteLink(ctx, link, []byte(target), fs.ModeSymlink|0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		script    string
+		status    int
+		out, diag string
+	}{
+		{"rg -l a.go alias", 0, "alias/a.go\n", ""},
+		{"grep -rl a.go alias", 0, "alias/a.go\n", ""},
+		{"rg -L -l a.go .", 2, "./alias/a.go\n./pkg/a.go\n", "rg: File system loop found: ./alias/back points to an ancestor .\nrg: File system loop found: ./pkg/back points to an ancestor .\n"},
+		{"grep -Rl a.go .", 0, "./alias/a.go\n./pkg/a.go\n", "grep: ./alias/back: warning: recursive directory loop\ngrep: ./pkg/back: warning: recursive directory loop\n"},
+		{"rg --no-messages -L -l a.go .", 2, "./alias/a.go\n./pkg/a.go\n", ""},
+		{"grep -sRl a.go .", 0, "./alias/a.go\n./pkg/a.go\n", ""},
+	} {
+		var out, diag bytes.Buffer
+		status, err := New().Run(ctx, ws, tc.script, &out, &diag)
+		if err != nil || status != tc.status || out.String() != tc.out || diag.String() != tc.diag {
+			t.Errorf("%s: status=%d err=%v stdout=%q stderr=%q", tc.script, status, err, &out, &diag)
+		}
+	}
+}

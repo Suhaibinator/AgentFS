@@ -14,13 +14,6 @@ import (
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
-type ripgrepIgnoreError struct {
-	err error
-}
-
-func (e *ripgrepIgnoreError) Error() string { return e.err.Error() }
-func (e *ripgrepIgnoreError) Unwrap() error { return e.err }
-
 // ignoreRule is one gitignore-style pattern from an ignore file in dir.
 type ignoreRule struct {
 	dir     string
@@ -58,17 +51,17 @@ func (s ignoreRules) excludes(name string, isDir bool) bool {
 	return ignoredPath(s[path.Dir(name)], name, isDir)
 }
 
-// readIgnoreFile parses the ignore file described by entry in dir. Only
-// regular files are read; a symlinked ignore file is reported as unsupported.
+// readIgnoreFile parses an ignore file relative to its logical directory.
+// Git refuses a symlinked ignore file. Ripgrep follows it within the mount.
 // A leading UTF-8 byte order mark, which some Windows tools write, is not part
 // of the first pattern: Git skips one, and ripgrep 15, when ripgrep is set,
 // skips any number of them.
-func readIgnoreFile(ctx context.Context, filesystem *vfs.FS, dir string, entry scm.Entry, ripgrep bool) ([]ignoreRule, error) {
-	filename := path.Join(dir, entry.Name)
-	if entry.Mode.Type() == fs.ModeSymlink {
+func readIgnoreFile(ctx context.Context, filesystem *vfs.FS, dir, resolved string, entry scm.Entry, ripgrep bool) ([]ignoreRule, error) {
+	filename := path.Join(resolved, entry.Name)
+	if !ripgrep && entry.Mode.Type() == fs.ModeSymlink {
 		return nil, fmt.Errorf("symlinked ignore file %q is unsupported", filename)
 	}
-	data, err := filesystem.ReadFile(ctx, filename)
+	data, err := readTextFile(ctx, filesystem, filename)
 	if err != nil {
 		return nil, fmt.Errorf("cannot check ignore file %q: %w", filename, err)
 	}
@@ -84,7 +77,7 @@ func readIgnoreFile(ctx context.Context, filesystem *vfs.FS, dir string, entry s
 }
 
 // isIgnoreFile reports whether entry is an ignore file to read: a regular
-// file or a symlink, which readIgnoreFile rejects.
+// file or a symlink.
 func isIgnoreFile(entry scm.Entry) bool {
 	return entry.Mode.IsRegular() || entry.Mode.Type() == fs.ModeSymlink
 }
@@ -92,11 +85,11 @@ func isIgnoreFile(entry scm.Entry) bool {
 // ripgrepIgnoreReadDir lists directories for a ripgrep traversal of target
 // and leaves out entries that ignore files in the directory or its parents
 // exclude. An explicit file argument never calls this reader.
-func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch) func(context.Context, string) ([]scm.Entry, error) {
+func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch) func(context.Context, string, string) ([]scm.Entry, error) {
 	gitDirs := make(map[string]bool)
 	type families [len(ignoreFileNames)][]ignoreRule
 	rules := make(map[string]families)
-	load := func(ctx context.Context, dir string, entries []scm.Entry) error {
+	load := func(ctx context.Context, dir, resolved string, entries []scm.Entry) error {
 		if options.noIgnore {
 			return nil
 		}
@@ -132,9 +125,9 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 					continue
 				}
 			}
-			parsed, err := readIgnoreFile(ctx, filesystem, dir, entry, true)
+			parsed, err := readIgnoreFile(ctx, filesystem, dir, resolved, entry, true)
 			if err != nil {
-				return &ripgrepIgnoreError{fmt.Errorf("%w. Use rg --no-ignore to search without ignore rules", err)}
+				return err
 			}
 			if len(parsed) > 0 {
 				inherited[index] = slices.Concat(inherited[index], parsed)
@@ -144,8 +137,8 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 		return nil
 	}
 	root := filesystem.Abs(target)
-	return func(ctx context.Context, dir string) ([]scm.Entry, error) {
-		entries, err := filesystem.ReadDir(ctx, dir)
+	return func(ctx context.Context, dir, resolved string) ([]scm.Entry, error) {
+		entries, err := filesystem.ReadDir(ctx, resolved)
 		if err != nil {
 			return nil, err
 		}
@@ -160,14 +153,14 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 			for _, parent := range slices.Backward(ancestors) {
 				parentEntries, err := filesystem.ReadDir(ctx, parent)
 				if err != nil {
-					return nil, &ripgrepIgnoreError{fmt.Errorf("cannot check ignore files in %q: %w. Use rg --no-ignore to search without ignore rules", parent, err)}
+					return nil, err
 				}
-				if err := load(ctx, parent, parentEntries); err != nil {
+				if err := load(ctx, parent, parent, parentEntries); err != nil {
 					return nil, err
 				}
 			}
 		}
-		if err := load(ctx, abs, entries); err != nil {
+		if err := load(ctx, abs, filesystem.Abs(resolved), entries); err != nil {
 			return nil, err
 		}
 		effective := rules[abs]

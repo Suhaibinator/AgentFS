@@ -6,14 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"iter"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/internal/searchscope"
-	"github.com/Suhaibinator/AgentFS/scm"
 )
 
 func grepCommand(ctx context.Context, c *Call) error {
@@ -72,6 +70,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
       --files              List paths without searching their contents
   -g, --glob GLOB          Include or exclude paths
   -t, --type TYPE          Include a file type (-T to exclude)
+  -L, --follow             Follow symbolic links
   -d, --max-depth N        Limit directory descent
   -e, --regexp PATTERN     Add a search pattern
   -F, --fixed-strings      Match literal strings
@@ -509,6 +508,41 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 		return prepareSearch(ctx, name)
 	}
+	walker := searchWalker{
+		filesystem: c.FS, options: &options, ripgrep: ripgrep,
+		prepare: prepareDir, unreadable: unreadable,
+		loop: func(name, ancestor string) error {
+			if ripgrep {
+				searchFailure = Exit(2)
+			}
+			if flags['s'] {
+				return nil
+			}
+			if ripgrep {
+				if len(options.paths) == 0 && ancestor == "." {
+					ancestor = "./"
+				}
+				return writeText(c.Stderr, fmt.Sprintf("rg: File system loop found: %s points to an ancestor %s\n", name, ancestor))
+			}
+			if len(options.paths) == 0 {
+				name = strings.TrimPrefix(name, "./")
+			}
+			return writeText(c.Stderr, fmt.Sprintf("grep: %s: warning: recursive directory loop\n", name))
+		},
+		file: func(name, displayName string, depth int) error {
+			if len(options.paths) == 0 {
+				displayName = strings.TrimPrefix(displayName, "./")
+			}
+			if options.files {
+				matched = true
+				if flags['q'] {
+					return stopTextSearch
+				}
+				return output(displayName + nameEnd)
+			}
+			return readFile(name, displayName, len(paths) > 1 || depth > 0, depth == 0)
+		},
+	}
 	for _, target := range paths {
 		var searchErr error
 		switch {
@@ -540,47 +574,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				searchErr = readFile(resolved, target, len(paths) > 1, true)
 			}
 		default:
-			resolved, _, err := resolveTextPath(ctx, c.FS, target)
-			if err != nil {
-				searchErr = err
-				break
-			}
-			readDir := c.FS.ReadDir
-			if ripgrep {
-				readDir = ripgrepIgnoreReadDir(c.FS, resolved, &options)
-			}
-			// ripgrep extends the operand as spelled. GNU grep walks with
-			// fts, which drops trailing slashes from "dir//" first.
-			root := target
-			if trimmed := strings.TrimRight(target, "/"); !ripgrep && trimmed != "" {
-				root = trimmed
-				resolved = strings.TrimRight(resolved, "/")
-			}
-			searchErr = walkPathWithReadDir(ctx, c.FS, resolved, func(name string, entry scm.Entry, depth int) error {
-				if entry.Mode.IsDir() {
-					if depth == options.maxDepth {
-						return fs.SkipDir
-					}
-					return prepareDir(name)
-				}
-				if depth > 0 && !entry.Mode.IsRegular() {
-					return nil
-				}
-				// Without an operand, ripgrep and GNU grep search "." but
-				// name files relative to it.
-				displayName := root + strings.TrimPrefix(name, resolved)
-				if len(options.paths) == 0 {
-					displayName = strings.TrimPrefix(displayName, "./")
-				}
-				if options.files {
-					matched = true
-					if flags['q'] {
-						return stopTextSearch
-					}
-					return output(displayName + nameEnd)
-				}
-				return readFile(name, displayName, len(paths) > 1 || depth > 0, depth == 0)
-			}, readDir)
+			searchErr = walker.walk(ctx, target)
 		}
 		if searchErr == stopTextSearch {
 			return nil
@@ -589,9 +583,6 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			return outputErr
 		}
 		if searchErr != nil {
-			if ignoreErr, ok := errors.AsType[*ripgrepIgnoreError](searchErr); ok {
-				return failure(ignoreErr)
-			}
 			if target == "-" {
 				return failure(searchErr)
 			}

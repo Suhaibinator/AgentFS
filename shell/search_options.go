@@ -10,6 +10,7 @@ import (
 
 type textSearch struct {
 	files, typeList, reverse, binary     bool
+	follow, singleThread                 bool
 	noDot, noVCS, noParent, noRequireGit bool
 	unrestricted, maxDepth               int
 	globs                                fileRules
@@ -71,6 +72,12 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 		if ripgrep {
 			switch arg {
+			case "--follow":
+				options.follow = true
+				continue
+			case "--no-follow":
+				options.follow = false
+				continue
 			case "--files":
 				options.files = true
 				continue
@@ -168,6 +175,14 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			if ripgrep {
 				return options, errors.New("multiline search is unsupported. Use multiple -e PATTERN options to search for alternatives on individual lines")
 			}
+		case "--recursive":
+			if !ripgrep {
+				arg = "-r"
+			}
+		case "--dereference-recursive":
+			if !ripgrep {
+				arg = "-R"
+			}
 		case "--line-number":
 			arg = "-n"
 		case "--ignore-case":
@@ -221,7 +236,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			}
 			allowed := "aniFvclqHhxw"
 			if ripgrep {
-				allowed += "IsUSoN0u."
+				allowed += "IsUSoN0u.L"
 			} else {
 				allowed += "rREos"
 			}
@@ -237,11 +252,16 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 				}
 				return options, fmt.Errorf("invalid option -- '%c'\n%s", flag, grepUsage)
 			}
-			if !ripgrep && flag == 'R' {
-				return options, errors.New("following symbolic links during recursion is unsupported. Use grep -r PATTERN PATH or pass explicit file paths")
+			if !ripgrep && (flag == 'r' || flag == 'R') {
+				options.flags['r'] = true
+				options.follow = flag == 'R'
+				continue
 			}
 			if ripgrep {
 				switch flag {
+				case 'L':
+					options.follow = true
+					continue
 				case '.':
 					options.hidden = true
 					continue
@@ -392,6 +412,7 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		if value != "path" && value != "none" {
 			return fmt.Errorf("unsupported sort key: %s", value)
 		}
+		options.singleThread = value != "none"
 		options.reverse = flag == 'P' && value == "path"
 		return nil
 	case 'K':
@@ -423,6 +444,8 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		*contextLines = n
 	case 'm':
 		options.maxCount = n
+	case 'j':
+		options.singleThread = n == 1
 	case 'd':
 		options.maxDepth = n
 	}
