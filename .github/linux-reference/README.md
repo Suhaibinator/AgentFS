@@ -35,3 +35,6 @@ installed shell, so the test checks successful help lookup with its output
 redirected. For the custom `apply_patch` extension there is no Debian
 counterpart. The reference makes the equivalent file edit with `printf`.
 The byte-for-byte final tree and command output are still checked.
+
+See the [open Linux compatibility bugs](../../docs/linux-compatibility.md)
+for scripts that still differ and the expected native behavior.
