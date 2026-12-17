@@ -215,6 +215,15 @@ var grepAliases = map[string]byte{
 	"--no-filename": 'h',
 }
 
+// Ripgrep selects one output mode. The last mode flag also determines
+// whether the first operand is a pattern or a path. Quiet is independent.
+func (o *textSearch) resetMode() {
+	o.json, o.files, o.typeList, o.countMatches = false, false, false, false
+	delete(o.flags, 'c')
+	delete(o.flags, 'l')
+	delete(o.flags, 'L')
+}
+
 func (o *textSearch) setLong(arg string, rg bool) bool {
 	flag := searchAliases[arg]
 	if flag == 0 {
@@ -233,10 +242,10 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		return true
 	}
 	if arg == "--files-without-match" {
-		o.json = false
-		delete(o.flags, 'l')
 		if rg {
-			delete(o.flags, 'c')
+			o.resetMode()
+		} else {
+			delete(o.flags, 'l')
 		}
 		o.flags['L'] = true
 		return true
@@ -254,12 +263,10 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 	}
 	switch arg {
 	case "--json", "--no-json":
-		o.json = arg == "--json"
-		if o.json {
-			delete(o.flags, 'l')
-			delete(o.flags, 'L')
-			delete(o.flags, 'c')
+		if arg == "--json" {
+			o.resetMode()
 		}
+		o.json = arg == "--json"
 	case "--stats", "--no-stats":
 		o.stats = arg == "--stats"
 	case "--no-config":
@@ -285,8 +292,10 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 	case "--no-follow":
 		o.follow = false
 	case "--files":
+		o.resetMode()
 		o.files = true
 	case "--type-list":
+		o.resetMode()
 		o.typeList = true
 	case "--ignore-file-case-insensitive", "--no-ignore-file-case-insensitive":
 		o.foldIgnore = arg == "--ignore-file-case-insensitive"
@@ -404,18 +413,11 @@ func (o *textSearch) setShort(flag byte, ripgrep bool) {
 		delete(o.flags, 'h')
 	case 'h':
 		delete(o.flags, 'H')
-	case 'c':
-		o.json = false
+	case 'c', 'l':
 		if ripgrep {
-			delete(o.flags, 'l')
+			o.resetMode()
+		} else if flag == 'l' {
 			delete(o.flags, 'L')
-			o.countMatches = false
-		}
-	case 'l':
-		o.json = false
-		delete(o.flags, 'L')
-		if ripgrep {
-			delete(o.flags, 'c')
 		}
 	}
 	o.flags[flag] = true

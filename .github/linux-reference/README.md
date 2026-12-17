@@ -17,8 +17,10 @@ umask 022, an empty ripgrep config, a temporary HOME and a restricted PATH.
 It compares the same scripts on scratch space, a plain mount, and cold,
 reopened and evicted disk snapshots. It checks stdout, stderr, exact status,
 working directory, paths, modes, link targets and contents after session
-restore. Only the temporary root becomes `/work`. When traversal order is
-undefined, the script itself sorts results on both sides.
+restore. The temporary root becomes `/work`. For `rg --stats` and `rg --json`,
+the tests normalize elapsed times after checking their format. The comparison
+preserves counters, units and the order of JSON events. When traversal order
+is undefined, the script itself sorts results on both sides.
 
 Treat native differences as compatibility bugs. Keep diagnostics, status
 and side effects in the comparison, including when the disk cache is off.

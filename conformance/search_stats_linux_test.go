@@ -40,6 +40,8 @@ func TestLinuxCacheJSON(t *testing.T) {
 		return number.ReplaceAllString(s, "${1}0")
 	}
 	for _, script := range []string{
+		"rg --json --files a.txt", "rg --files --json alpha a.txt",
+		"rg --type-list --json alpha a.txt", "rg --files --json --no-json alpha a.txt",
 		"rg --json alpha a.txt", "rg --json absent a.txt",
 		"rg --json -n -o a a.txt", "rg --json -N -r ignored alpha a.txt",
 		"rg --json -v alpha a.txt", "rg --json -v -C1 alpha a.txt",
