@@ -89,3 +89,16 @@ func TestLinuxCacheReadDenied(t *testing.T) {
 		})
 	}
 }
+
+// Unlike ripgrep, Git silently skips an invalid range. A valid rule on
+// another line still applies, including to a path containing a newline.
+func TestLinuxCacheGitIgnore(t *testing.T) {
+	for _, script := range []string{
+		"printf '[z-a].txt\\n*.log\\n' >.gitignore; touch new.txt omit.log; git status --short; git add -A; git status --short",
+		"echo 'out/**' >.gitignore; mkdir out; echo alpha >'out/one\ntwo'; git add -A; git status --short",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, linuxGit: true, script: script})
+		})
+	}
+}

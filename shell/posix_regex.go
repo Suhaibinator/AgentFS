@@ -929,6 +929,11 @@ func posixBracketEnd(p string, start int) (int, bool) {
 	return 0, false
 }
 
+// Keep both endpoints for tools such as ripgrep that identify them.
+type reversedRange struct{ low, high rune }
+
+func (reversedRange) Error() string { return "invalid range end" }
+
 // posixBracket translates a POSIX bracket expression. Backslash is an
 // ordinary member, except for GNU sed's character escapes.
 func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
@@ -1018,7 +1023,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				return "", 0, err
 			}
 			if high < low {
-				return "", 0, errors.New("invalid range end")
+				return "", 0, reversedRange{low, high}
 			}
 			fmt.Fprintf(&class, `-\x{%X}`, high)
 		}

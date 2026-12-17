@@ -145,6 +145,18 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		return writeText(c.Stdout, ripgrepTypes)
 	}
 	flags := options.flags
+	var searchFailure error
+	options.ignoreDiagnostic = func(message string, parent bool) error {
+		// A malformed parent is a traversal error. An invalid rule in an
+		// ignore file reached during the walk is only a warning.
+		if parent {
+			searchFailure = Exit(2)
+		}
+		if flags['s'] || !parent && options.noIgnoreMessages {
+			return nil
+		}
+		return writeText(c.Stderr, "rg: "+message+"\n")
+	}
 	if err := options.loadIgnoreFiles(ctx, c); err != nil {
 		return failure(err)
 	}
@@ -552,7 +564,6 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if stdin == nil {
 		stdin = strings.NewReader("")
 	}
-	var searchFailure error
 	// A failed input sets status 2 but does not suppress later files.
 	// Only -q may return success once a match has been found.
 	unreadable := func(name string, single bool, err error) error {

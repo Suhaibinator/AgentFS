@@ -14,6 +14,8 @@ type globArgument struct {
 }
 
 type textSearch struct {
+	ignoreDiagnostic                     func(string, bool) error
+	noIgnoreMessages                     bool
 	ignoreFiles                          []string
 	extraRules                           []ignoreRule
 	globArgs                             []globArgument
@@ -272,6 +274,8 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		delete(o.flags, 'v')
 	case "--no-only-matching":
 		delete(o.flags, 'o')
+	case "--ignore-messages", "--no-ignore-messages":
+		o.noIgnoreMessages = arg == "--no-ignore-messages"
 	case "--no-messages", "--messages":
 		o.flags['s'] = arg == "--no-messages"
 	case "--include-zero", "--no-include-zero":

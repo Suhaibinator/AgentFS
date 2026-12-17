@@ -242,6 +242,14 @@ func TestLinuxCachePatternFiles(t *testing.T) {
 
 func TestLinuxCacheIgnoreFiles(t *testing.T) {
 	for _, script := range []string{
+		"echo '[z-a].txt' > .ignore; rg --sort path -l alpha .",
+		"echo '[z-a].txt' > .ignore; rg --sort path -l delta dir",
+		"echo '[z-a].txt' > dir/.ignore; rg --sort path -l alpha .",
+		"echo '[z-a].txt' > .ignore; rg --no-ignore-messages --sort path -l alpha .",
+		"echo '[z-a].txt' > extra; rg --ignore-file extra --sort path -l alpha .",
+		"rg -g '[z-a].txt' -l alpha .",
+		"echo '*.{txt,md}' > .ignore; rg --sort path -l alpha .",
+		"printf '# test\\n[z-a].txt\\n[missing\\n{bad\\n*.txt\\n' > .ignore; rg --sort path -l alpha .",
 		"rg --sort path --ignore-file extra -l alpha .",
 		"rg --sort path --ignore-file missing -l alpha .",
 		"rg --sort path --ignore-file extra --no-ignore -l alpha .",
