@@ -212,9 +212,6 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 				kept = append(kept, entry)
 			}
 		}
-		if options.reverse {
-			slices.Reverse(kept)
-		}
 		return kept, nil
 	}
 }

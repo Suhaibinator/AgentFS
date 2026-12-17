@@ -33,6 +33,8 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
        rg [OPTIONS] -e PATTERN ... [PATH ...]
 
       --files              List candidate file paths
+      --sort KEY           Sort by path or modified time
+      --sortr KEY          Sort in reverse order
   -M, --max-columns N      Omit long lines
       --max-columns-preview  Show the beginning of omitted lines
       --max-filesize SIZE  Skip larger files during recursive traversal
@@ -195,6 +197,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	// A failed input sets status 2 but does not suppress later files.
 	// Only -q may return success once a match has been found.
 	unreadable := func(name string, single bool, err error) error {
+		if run.outputErr != nil {
+			return run.outputErr
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -267,59 +272,40 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			return writeText(c.Stderr, fmt.Sprintf("grep: %s: warning: recursive directory loop\n", name))
 		},
 		file: func(name, displayName string, depth int) error {
+			if name == "" {
+				if options.files {
+					run.matched = true
+					if flags['q'] {
+						return stopTextSearch
+					}
+					return run.writeResult("<stdin>" + nameEnd)
+				}
+				if !ripgrep {
+					displayName = "(standard input)"
+				}
+				data, err := io.ReadAll(io.LimitReader(textContextReader{ctx, stdin}, defaultIntermediateBytes+1))
+				if err != nil {
+					return err
+				}
+				if len(data) > defaultIntermediateBytes {
+					return fmt.Errorf("standard input exceeds %d bytes. Save it to a file and search the file", defaultIntermediateBytes)
+				}
+				return run.search(ctx, displayName, data, len(paths) > 1, true, true)
+			}
 			if len(options.paths) == 0 {
 				displayName = strings.TrimPrefix(displayName, "./")
 			}
 			return readFile(name, displayName, len(paths) > 1 || depth > 0, depth == 0)
 		},
 	}
-	for _, target := range paths {
-		var searchErr error
-		switch {
-		case target == "-" && options.files:
-			run.matched = true
-			if flags['q'] {
-				return nil
-			}
-			searchErr = run.writeResult("<stdin>" + nameEnd)
-		case target == "-":
-			name := "(standard input)"
-			if ripgrep {
-				name = "<stdin>"
-			}
-			data, err := io.ReadAll(io.LimitReader(textContextReader{ctx, stdin}, defaultIntermediateBytes+1))
-			switch {
-			case err != nil:
-				searchErr = err
-			case len(data) > defaultIntermediateBytes:
-				searchErr = fmt.Errorf("standard input exceeds %d bytes. Save it to a file and search the file", defaultIntermediateBytes)
-			default:
-				searchErr = run.search(ctx, name, data, len(paths) > 1, true, true)
-			}
-		case !recursive:
-			resolved, entry, err := resolveTextPath(ctx, c.FS, target)
-			if err != nil {
-				searchErr = err
-			} else if options.grepFilters.visible(target, entry.Mode.IsDir(), true) {
-				searchErr = readFile(resolved, target, len(paths) > 1, true)
-			}
-		default:
-			searchErr = walker.walk(ctx, target)
-		}
-		if searchErr == stopTextSearch {
+	if err := walker.walkAll(ctx, paths); err != nil {
+		if err == stopTextSearch {
 			return nil
 		}
 		if run.outputErr != nil {
 			return run.outputErr
 		}
-		if searchErr != nil {
-			if target == "-" {
-				return failure(searchErr)
-			}
-			if err := unreadable(target, len(paths) == 1, searchErr); err != nil {
-				return err
-			}
-		}
+		return failure(err)
 	}
 	if run.stats != nil {
 		if err := run.summary(); err != nil {

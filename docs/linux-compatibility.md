@@ -17,7 +17,7 @@ also occur without a disk cache.
 | --- | --- | --- |
 | `rg -P 'a(?=l)' a.txt` and `grep -P 'a(?=l)' a.txt` | Print `alpha` with the PCRE2 engine | Reject `-P` with status 2 |
 | `rg --color=always alpha a.txt` | Include ANSI escape sequences even through a pipe | Reject forced color with status 2 |
-| `rg --sort modified alpha a.txt` | Print `alpha` and order multiple inputs by modification time | Reject this sort key with status 2 |
+| `rg --sort created alpha a.txt` and `rg --sort accessed alpha a.txt` | Print `alpha` and order multiple inputs by creation or access time | Reject these keys with status 2. The VFS records modification times only |
 | `rg --version` | Report ripgrep 14.1.1 and build features | Reject the flag with status 2 |
 | `rg --help` and `help test` | Print the native command documentation | Print shorter help for the implemented options |
 | `ls -l a.txt` | Include link count, ownership, size and modification time | Show only mode and name |

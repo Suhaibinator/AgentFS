@@ -35,7 +35,8 @@ type textSearch struct {
 	column, noColumn, heading, vimgrep   bool
 	dotall                               bool
 	grepFilters                          grepFilters
-	files, typeList, reverse, binary     bool
+	files, typeList, binary              bool
+	modified, reverse                    bool
 	follow, singleThread                 bool
 	noDot, noVCS, noParent, noRequireGit bool
 	unrestricted, maxDepth               int
@@ -269,6 +270,8 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		o.json = arg == "--json"
 	case "--stats", "--no-stats":
 		o.stats = arg == "--stats"
+	case "--sort-files":
+		o.singleThread, o.modified, o.reverse = true, false, false
 	case "--no-config":
 		// The embedded command never loads host configuration.
 	case "--mmap", "--no-mmap":
@@ -514,11 +517,12 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 	case 't', 'T':
 		return options.addType(value, flag == 't')
 	case 'p', 'P':
-		if value != "path" && value != "none" {
-			return fmt.Errorf("unsupported sort key: %s", value)
+		if value != "path" && value != "none" && value != "modified" {
+			return fmt.Errorf("error parsing flag %s: choice '%s' is unrecognized", name, value)
 		}
 		options.singleThread = value != "none"
-		options.reverse = flag == 'P' && value == "path"
+		options.modified = value == "modified"
+		options.reverse = flag == 'P' && value != "none"
 		return nil
 	case 'K':
 		if value != "auto" && value != "never" {

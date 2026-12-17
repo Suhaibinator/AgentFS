@@ -1,8 +1,11 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"io/fs"
+	"math"
+	"slices"
 	"strings"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -21,12 +24,85 @@ type searchWalker struct {
 	loop       func(display, ancestor string) error
 }
 
+// A normal search streams files in the VFS's per-directory path order.
+// Reverse path order and modification time require comparing candidates
+// across all operands. Keep names only, and read each file at dispatch.
+func (w searchWalker) walkAll(ctx context.Context, paths []string) error {
+	type candidate struct {
+		name, display, key string
+		stamp              int64
+		depth              int
+	}
+	var pending []candidate
+	dispatch := w.file
+	o := w.options
+	if o.modified || o.reverse {
+		w.file = func(name, display string, depth int) error {
+			c := candidate{name: name, display: display, depth: depth}
+			if o.modified {
+				// The VFS uses a common baseline for immutable Git entries.
+				// A live pipe is newer than the existing files.
+				if name == "" {
+					c.stamp = math.MaxInt64
+				} else {
+					c.stamp = w.filesystem.State.Modified[w.filesystem.Abs(name)]
+				}
+			} else {
+				// Compare path components, so dir/file sorts before dir.txt.
+				c.key = strings.ReplaceAll(display, "/", "\x00")
+			}
+			pending = append(pending, c)
+			return nil
+		}
+	}
+	for _, target := range paths {
+		if target == "-" {
+			if err := w.file("", "<stdin>", 0); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := w.walk(ctx, target); err != nil {
+			if err == stopTextSearch {
+				return err
+			}
+			if err := w.unreadable(target, len(paths) == 1 || o.singleThread, err); err != nil {
+				return err
+			}
+		}
+	}
+	slices.SortStableFunc(pending, func(a, b candidate) int {
+		if o.reverse {
+			a, b = b, a
+		}
+		if o.modified {
+			return cmp.Compare(a.stamp, b.stamp)
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	for _, c := range pending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := dispatch(c.name, c.display, c.depth); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w searchWalker) walk(ctx context.Context, root string) error {
 	actual, entry, err := resolveTextPath(ctx, w.filesystem, root)
 	if err != nil {
 		return err
 	}
 	o := w.options
+	if !w.ripgrep && !o.flags['r'] {
+		if o.grepFilters.visible(root, entry.Mode.IsDir(), true) {
+			return w.file(actual, root, 0)
+		}
+		return nil
+	}
 	readDir := func(ctx context.Context, _, resolved string) ([]scm.Entry, error) {
 		return w.filesystem.ReadDir(ctx, resolved)
 	}
