@@ -312,7 +312,9 @@ func (p *provider) PrepareSearch(ctx context.Context, repo, commit string) error
 		if err := p.check(ctx, repo); err != nil {
 			return err
 		}
-		if f.aborted {
+		// A waiting search must acquire its own disk pin. The first
+		// search may release its descriptor as soon as it returns.
+		if f.aborted || f.reason == nil && p.config.Disk != nil {
 			continue
 		}
 		if f.reason != nil {
@@ -337,6 +339,12 @@ func (p *provider) fly(ctx context.Context, k key, f *flight) error {
 		close(f.done)
 	}()
 	if scope := p.config.Disk; scope != nil && scope.cache != nil {
+		// Independent wrappers may validate a warm manifest in parallel.
+		// Only a miss needs exclusive ownership of a download.
+		if p.restoreTree(ctx, k) != nil {
+			f.aborted = false
+			return nil
+		}
 		release, err := scope.cache.fill(ctx, scope.name(k))
 		if err != nil {
 			return err
@@ -435,12 +443,14 @@ func (p *provider) loadArchive(ctx context.Context, k key) (reason, err error) {
 		}
 		return err, nil
 	}
-	if p.config.Disk != nil && len(v.blobs) == 0 {
+	if p.config.Disk != nil {
 		if err := p.check(ctx, k.repo); err != nil {
 			p.release(reserved)
 			return nil, err
 		}
-		p.persist(ctx, v.tree)
+		if len(v.blobs) == 0 {
+			p.persist(ctx, v.tree)
+		}
 		if ctx.Err() != nil {
 			p.release(reserved)
 			return nil, ctx.Err()
@@ -575,6 +585,11 @@ func (p *provider) blob(ctx context.Context, t *tree, name string, id []byte) ([
 	}
 	if !bytes.Equal(objectID(t.newHash, "blob", data), id) {
 		return nil, fmt.Errorf("the provider's content for blob %x of %q does not hash to it", id, name)
+	}
+	if p.config.Disk != nil {
+		if err := p.check(ctx, t.key.repo); err != nil {
+			return nil, err
+		}
 	}
 	if p.keep(t, name, bytes.Clone(data)) {
 		p.persist(ctx, t)

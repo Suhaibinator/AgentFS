@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/snapshot"
@@ -409,5 +410,65 @@ func TestDiskPrivateWorkspaces(t *testing.T) {
 	checkPrivate(open(fresh, restored))
 	if w.fetches.Load() != 1 || fresh.fetches.Load() != 1 {
 		t.Fatalf("downloads %d, restored %d", w.fetches.Load(), fresh.fetches.Load())
+	}
+}
+
+// Pause a cold fetch while a second wrapper waits for the same snapshot.
+// Revoke a grant in that interval, independently on the leader and waiter.
+func TestDiskRevocationDuringFill(t *testing.T) {
+	for _, revoke := range []string{"leader", "waiter"} {
+		t.Run(revoke, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				d := openDisk(t, dir, 1<<20)
+				files := map[string]gitFile{"a": {data: "public"}}
+				body, id := archiveOf(t, files), gitTree(files).root
+				started, finish := make(chan struct{}), make(chan struct{})
+				var downloads atomic.Int32
+				var revoked atomic.Bool
+				prepare := func(who string) <-chan error {
+					cfg := diskConfig(t, d, "team", "github")
+					cfg.Authorize = func(context.Context, string) error {
+						if who == revoke && revoked.Load() {
+							return fs.ErrPermission
+						}
+						return nil
+					}
+					cfg.FetchArchive = func(context.Context, string, string) (snapshot.Archive, error) {
+						if downloads.Add(1) == 1 {
+							close(started)
+							<-finish
+						}
+						return snapshot.Archive{TreeID: id, StripTopLevel: true, Body: io.NopCloser(bytes.NewReader(body))}, nil
+					}
+					p := snapshot.New(scm.NewMemory(), cfg)
+					done := make(chan error, 1)
+					go func() {
+						done <- p.(scm.SearchPreparer).PrepareSearch(t.Context(), "repo", "pin")
+					}()
+					return done
+				}
+				first := prepare("leader")
+				<-started
+				second := prepare("waiter")
+				synctest.Wait()
+				revoked.Store(true)
+				close(finish)
+				for who, err := range map[string]error{"leader": <-first, "waiter": <-second} {
+					if who == revoke && !errors.Is(err, fs.ErrPermission) || who != revoke && err != nil {
+						t.Errorf("%s returned %v", who, err)
+					}
+				}
+				want := int32(1)
+				if revoke == "leader" {
+					// Discard the unpublishable fetch. The authorized session
+					// retries with its own provider.
+					want = 2
+				}
+				if downloads.Load() != want || len(diskPacks(t, dir)) != 1 {
+					t.Errorf("downloads = %d, want %d and one completed pack", downloads.Load(), want)
+				}
+			})
+		})
 	}
 }
