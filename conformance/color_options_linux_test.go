@@ -35,6 +35,14 @@ func TestLinuxCacheCustomColors(t *testing.T) {
 		"rg --color=always --colors path:fg:0x1,2,3 -l0 alpha a.txt",
 		"rg --color=always --colors column:style:underline --column -n0H -C1 beta a.txt >hits; cat hits",
 		"rg --colors match:none -p -o a a.txt; rg -p -o a a.txt",
+		"rg --color=always --colors match:none --column -M2 --max-columns-preview alpha a.txt",
+		"rg --color=always --colors match:none -o -M2 --max-columns-preview alpha a.txt",
+		"rg --color=always --colors match:none -M2 --max-columns-preview --vimgrep a a.txt",
+		"rg --color=always --colors match:fg:cyan -M2 --max-columns-preview --vimgrep a a.txt",
+		"rg --color=always -M2 --max-columns-preview --vimgrep a a.txt",
+		"rg --color=never -M2 --max-columns-preview --vimgrep a a.txt",
+		"rg --color=always -M2 --vimgrep a a.txt",
+		"rg --color=always --colors match:none -M2 --max-columns-preview -U --column 'a\\nb' a.txt",
 		"rg --colors",
 	} {
 		t.Run(script, func(t *testing.T) {

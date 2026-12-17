@@ -95,7 +95,8 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 		}
 		firstColumn := column
 		var colored highlightedLine
-		highlight := o.colorMatches() && hit && !flags['v'] && !summary && !flags['o']
+		preview := s.needPositions && o.tooLong(string(line), offset <= len(data))
+		highlight := hit && !flags['v'] && !summary && !flags['o'] && (o.colorMatches() || preview)
 		if highlight {
 			colored = o.highlight(string(line), offset <= len(data))
 		}

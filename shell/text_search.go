@@ -154,7 +154,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
-	needPositions := ((flags['o'] || options.column || options.vimgrep || options.colorMatches() || options.template != nil) && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
+	// Ripgrep includes the number of hidden matches in long-line previews
+	// when --stats is collecting match positions.
+	showPositions := flags['o'] || options.column || options.vimgrep || options.colorMatches() || options.template != nil ||
+		options.stats && !options.json && options.maxColumns > 0
+	needPositions := (showPositions && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
 	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || options.colorMatches() && options.showContext)
 	if err != nil {
 		return failure(err)

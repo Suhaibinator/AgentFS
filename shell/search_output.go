@@ -33,7 +33,14 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 			return false, err
 		}
 	}
-	if o.color && !o.flags['o'] && !o.vimgrep {
+	whole := text
+	truncated := o.tooLong(text, terminated)
+	// A colored --vimgrep preview has one highlight (and its own count
+	// of omitted matches) per result. A plain preview repeats all matches.
+	perMatchPreview := truncated && o.preview && o.vimgrep && o.colorMatches()
+	var repeatedStyle int64
+	if !o.flags['o'] && (o.colorMatches() && !o.vimgrep || truncated && !perMatchPreview) {
+		before := o.styleBytes
 		h := o.highlight(text, terminated)
 		column := -1
 		for start, end := range matches {
@@ -47,19 +54,14 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		return true, output(o.matchPrefix(header, line, column, offset) + h.body() + o.recordEnd)
-	}
-	whole := text
-	if !o.flags['o'] && o.tooLong(text, terminated) {
-		// Count once even if --vimgrep will repeat the line for every match.
-		preview := o.linePreview(text)
-		count := 0
-		for start := range matches {
-			if start >= len(preview) {
-				count++
-			}
+		whole = h.body()
+		if !o.vimgrep || column < 0 {
+			return true, output(o.matchPrefix(header, line, column, offset) + whole + o.recordEnd)
 		}
-		whole = o.omission(preview, false, count)
+		// The preview printer resets even an empty match style. Account
+		// for those bytes on every line the printer actually emits.
+		repeatedStyle = o.styleBytes - before
+		o.styleBytes = before
 	}
 	for start, end := range matches {
 		if start == end && !ripgrep {
@@ -69,8 +71,16 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 		if o.flags['o'] {
 			body = o.matchBody(text[start:end])
 			pos += start
-		} else if o.color && o.vimgrep && !o.tooLong(text, terminated) {
+		} else if perMatchPreview {
+			h := o.highlight(text, terminated)
+			if err := h.add(start, end); err != nil {
+				return printed, err
+			}
+			body = h.body()
+		} else if o.colorMatches() && o.vimgrep && !truncated {
 			body = text[:start] + o.style(matchStyle, text[start:end]) + text[end:]
+		} else {
+			o.styleBytes += repeatedStyle
 		}
 		printed = true
 		if err := output(o.matchPrefix(header, line, start, pos) + body + o.recordEnd); err != nil {
@@ -156,6 +166,9 @@ func (o *textSearch) matchBody(text string) string {
 	}
 	if o.tooLong(text, false) {
 		return o.omission("", false, -1)
+	}
+	if !o.colorMatches() {
+		return text
 	}
 	return o.style(matchStyle, text)
 }

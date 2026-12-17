@@ -163,7 +163,7 @@ func (o *textSearch) colorMatches() bool {
 }
 
 func (o *textSearch) style(field colorField, value string) string {
-	if !o.color || value == "" || field == matchStyle && !o.colorMatches() {
+	if !o.color || value == "" {
 		return value
 	}
 	code := o.palette[field].code
