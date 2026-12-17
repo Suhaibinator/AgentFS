@@ -108,10 +108,10 @@ func gitCombinedMode(file gitFile) string {
 func gitCombinedPatch(out io.Writer, p gitCombinedPath) {
 	n := len(p.parents)
 	modeDiffers := false
-	binary := bytes.IndexByte(p.result.data, 0) >= 0
+	binary := gitBinary(p.result.data)
 	for _, parent := range p.parents {
 		modeDiffers = modeDiffers || gitCombinedMode(parent) != gitCombinedMode(p.result)
-		binary = binary || bytes.IndexByte(parent.data, 0) >= 0
+		binary = binary || gitBinary(parent.data)
 	}
 	deleted := !p.result.found
 	added := !deleted && !slices.Contains(p.added, false)

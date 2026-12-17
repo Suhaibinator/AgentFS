@@ -259,14 +259,16 @@ func gitRelative(cwd, p string) string {
 		from = nil
 	}
 	common := 0
-	for common < len(from) && common < len(to)-1 && from[common] == to[common] {
+	for common < len(from) && common < len(to) && from[common] == to[common] {
 		common++
 	}
-	parts := make([]string, 0, len(from)-common+len(to)-common)
-	for range from[common:] {
-		parts = append(parts, "..")
+	// An untracked directory can be the current directory itself or
+	// an ancestor. Git keeps the trailing slash in both cases.
+	result := strings.Repeat("../", len(from)-common) + strings.Join(to[common:], "/")
+	if result == "" {
+		return "./"
 	}
-	return strings.Join(append(parts, to[common:]...), "/")
+	return result
 }
 
 type gitStatusEntry struct {
@@ -342,11 +344,8 @@ func (r gitRepo) status(ctx context.Context, format string) error {
 		if format != "porcelain" {
 			relative = gitRelative(cwd, p)
 		}
-		if directory {
+		if directory && !strings.HasSuffix(relative, "/") {
 			relative += "/"
-			if relative == "/" {
-				relative = "./"
-			}
 		}
 		quoted := gitQuotePath(relative)
 		if quoteSpace && quoted == relative && strings.ContainsRune(relative, ' ') {
@@ -926,7 +925,13 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 		case arg == "--oneline":
 			oneLine = true
 			continue
-		case (arg == "-n" || arg == "--max-count") && len(args) > 0:
+		case arg == "-n" || arg == "--max-count":
+			if len(args) == 0 {
+				if arg == "-n" {
+					return r.fatal(128, "error: -n requires an argument\n")
+				}
+				return r.fatal(128, "fatal: Option '--max-count' requires a value\n")
+			}
 			arg, args = args[0], args[1:]
 		case strings.HasPrefix(arg, "--max-count="):
 			arg = strings.TrimPrefix(arg, "--max-count=")
@@ -937,11 +942,12 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 		default:
 			return fmt.Errorf("unsupported git log argument %q. %s", arg, gitLogUsage)
 		}
-		var err error
-		limit, err = strconv.Atoi(arg)
-		if err != nil || limit < 0 {
-			return fmt.Errorf("invalid git log count %q. %s", arg, gitLogUsage)
+		// Git accepts any negative signed count as unlimited history.
+		count, err := strconv.ParseInt(arg, 10, 32)
+		if err != nil {
+			return r.fatal(128, "fatal: '%s': not an integer\n", arg)
 		}
+		limit = int(count)
 	}
 	// A blank line separates commits in the medium format.
 	shown := false
@@ -959,7 +965,9 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 		if err := print(pending[i].ID, pending[i].Message, nil, r.localAuthor(pending[i])); err != nil {
 			return err
 		}
-		limit--
+		if limit > 0 {
+			limit--
+		}
 	}
 	if limit == 0 {
 		return nil

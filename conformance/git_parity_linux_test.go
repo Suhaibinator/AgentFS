@@ -1,0 +1,50 @@
+package conformance
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestLinuxCacheGitStatusAndLog(t *testing.T) {
+	for _, script := range []string{
+		"mkdir fresh; echo text >fresh/file; cd fresh; git status --short",
+		"mkdir -p fresh/sub; echo text >fresh/sub/file; cd fresh/sub; git status -s; git status --porcelain",
+		"rm a.txt; mkdir a.txt; cd a.txt; git status --short",
+		"git log --oneline -n -1 >/dev/null",
+		"git log --oneline -n-5 >/dev/null",
+		"git log --oneline --max-count=-2 >/dev/null",
+		"git log --oneline -n -1 -n 0",
+		"git log -n", "git log --max-count", "git log -n abc", "git log --max-count=2147483648",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, linuxGit: true, prime: true, script: script})
+		})
+	}
+}
+
+func TestLinuxGitNegativeLocalCount(t *testing.T) {
+	g := newGitOracle(t)
+	g.write("anchor", "local\n", 0644)
+	g.compareExit("stage", "add", "anchor")
+	g.compareExit("commit", "commit", "-m", "local")
+	for _, args := range [][]string{
+		{"-n", "-1"}, {"-n-5"}, {"--max-count=-2"}, {"--max-count", "-2147483648"},
+		{"-n", "1", "--max-count=-1"}, {"-n", "-1", "-n", "1"},
+	} {
+		g.compare("local and published history", gitSubjects, append([]string{"log", "--oneline"}, args...)...)
+	}
+}
+
+// Git classifies a blob using only its first 8,000 bytes, for both working
+// and staged diffs. Filter for the actual hunk to keep object IDs out of the output.
+func TestLinuxCacheGitBinaryWindow(t *testing.T) {
+	for _, n := range []int{7999, 8000, 8030} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, linuxGit: true, prime: true,
+				files:  []extraFile{{name: "sample", data: strings.Repeat("a", n) + "\x00\n"}},
+				script: "echo edit >>sample; git diff | grep -aE '^(Binary files|[+]edit)'; git add sample; git diff --cached | grep -aE '^(Binary files|[+]edit)'",
+			})
+		})
+	}
+}

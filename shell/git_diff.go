@@ -456,7 +456,7 @@ func gitPatchDelta(out io.Writer, delta gitDelta) {
 	if bytes.Equal(old.data, new.data) {
 		return
 	}
-	if bytes.IndexByte(old.data, 0) >= 0 || bytes.IndexByte(new.data, 0) >= 0 {
+	if gitBinary(old.data) || gitBinary(new.data) {
 		fmt.Fprintf(out, "Binary files %s and %s differ\n", a, b)
 		return
 	}

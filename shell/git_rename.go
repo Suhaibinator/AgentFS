@@ -24,6 +24,11 @@ const (
 	gitBinaryWindow  = 8000
 )
 
+// Git's buffer_is_binary examines just the first 8,000 bytes.
+func gitBinary(data []byte) bool {
+	return bytes.IndexByte(data[:min(len(data), gitBinaryWindow)], 0) >= 0
+}
+
 // gitDelta is one path's change between two snapshots. A rename names its
 // source in from and keeps its similarity score.
 type gitDelta struct {
@@ -279,7 +284,7 @@ func gitSimilarity(src, dst gitFile, minimum int, spans func() (map[uint32]int, 
 // gitSpanHashes counts the bytes of each chunk of data, keyed by the chunk's
 // hash. A chunk ends after a newline or 64 bytes; text ignores the CR of CRLF.
 func gitSpanHashes(data []byte) map[uint32]int {
-	text := bytes.IndexByte(data[:min(len(data), gitBinaryWindow)], 0) < 0
+	text := !gitBinary(data)
 	counts := make(map[uint32]int)
 	var accum1, accum2 uint32
 	n := 0
