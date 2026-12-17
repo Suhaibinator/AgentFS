@@ -8,17 +8,21 @@ import (
 
 // Like ripgrep, use ordinary line counting when -U has no effect on the
 // pattern. Explicit text anchors still require the entire haystack.
-func (m *lineRegexp) needsWholeInput() bool {
+func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 	for _, inst := range m.prog.Inst {
 		switch inst.Op {
 		case syntax.InstEmptyWidth:
 			if syntax.EmptyOp(inst.Arg)&(syntax.EmptyBeginText|syntax.EmptyEndText) != 0 {
 				return true
 			}
+		case syntax.InstRuneAnyNotNL:
+			if terminator != '\n' {
+				return true
+			}
 		case syntax.InstRuneAny:
 			return true
 		case syntax.InstRune, syntax.InstRune1:
-			if inst.MatchRune('\n') {
+			if inst.MatchRune(terminator) {
 				return true
 			}
 		}
@@ -52,7 +56,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 	around := o.contextLines(data, printedGroup, header, output)
 	offset, groups, last := 0, 0, -2
 	column := -1
-	for i, line := range splitSearchLines(data, "\n") {
+	for i, line := range splitSearchLines(data, o.recordEnd) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -98,7 +102,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 				if flags['o'] && !summary {
 					lo, hi := max(start, pos), min(end, offset-1)
 					if hi > lo {
-						if err := output(o.matchPrefix(header, i, column, start) + o.matchBody(string(data[lo:hi])) + "\n"); err != nil {
+						if err := output(o.matchPrefix(header, i, column, start) + o.matchBody(string(data[lo:hi])) + o.recordEnd); err != nil {
 							return false, err
 						}
 					}
@@ -110,7 +114,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 			start, end, ok = next()
 		}
 		if selected && !summary && (!flags['o'] || flags['v']) {
-			if err := output(prefix + o.lineBody(string(line), offset <= len(data), false) + "\n"); err != nil {
+			if err := output(prefix + o.lineBody(string(line), offset <= len(data), false) + o.recordEnd); err != nil {
 				return false, err
 			}
 		} else if !selected && !summary && (around.after > 0 || o.passthru) {

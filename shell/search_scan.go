@@ -139,7 +139,11 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			return output(name + s.nameEnd)
 		}
 		if flags['c'] && !flags['q'] && !flags['l'] && (count != 0 || !s.ripgrep || options.includeZero) {
-			return output(header + strconv.Itoa(count) + "\n")
+			end := "\n"
+			if s.ripgrep {
+				end = options.recordEnd
+			}
+			return output(header + strconv.Itoa(count) + end)
 		}
 		return nil
 	}
@@ -197,7 +201,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			around = options.contextLines(text, &s.printedGroup, header, output)
 		}
 		offset := 0
-		for i, line := range splitSearchLines(text, "\n") {
+		for i, line := range splitSearchLines(text, options.recordEnd) {
 			if err := ctx.Err(); err != nil {
 				return printed, true, err
 			}
@@ -252,7 +256,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				continue // GNU grep selects inverted lines without printing their text.
 			}
 			printed = true
-			if err := output(options.matchPrefix(header, i, -1, start) + options.lineBody(string(line), offset <= len(text), false) + "\n"); err != nil {
+			if err := output(options.matchPrefix(header, i, -1, start) + options.lineBody(string(line), offset <= len(text), false) + options.recordEnd); err != nil {
 				return printed, true, err
 			}
 		}
@@ -321,7 +325,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 func (s *searchRun) inputMode(explicit bool) binarySearch {
 	flags := s.options.flags
 	switch {
-	case flags['a']:
+	case flags['a'] || s.options.recordEnd == "\x00":
 		return binaryAsText
 	case !s.ripgrep:
 		return binaryGrep

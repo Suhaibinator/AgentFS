@@ -35,6 +35,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -M, --max-columns N      Omit long lines
       --max-columns-preview  Show the beginning of omitted lines
       --max-filesize SIZE  Skip larger files during recursive traversal
+      --null-data          Search NUL-delimited records
       --passthru           Print nonmatches as context
   -g, --glob GLOB          Include or exclude paths
   -t, --type TYPE          Include a file type (-T to exclude)
@@ -140,7 +141,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 	}
 	nameEnd := "\n"
-	if flags['0'] {
+	if flags['0'] || ripgrep && !options.files && options.recordEnd == "\x00" {
 		nameEnd = "\x00"
 	}
 	without := flags['L'] && !flags['q']
@@ -163,7 +164,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			literal = []byte(prefix)
 		}
 	}
-	multiline := flags['U'] && !options.files && patterns[0].needsWholeInput()
+	multiline := flags['U'] && !options.files && patterns[0].needsWholeInput(rune(options.recordEnd[0]))
 	paths := options.paths
 	recursive := ripgrep || flags['r']
 	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin || options.files || patternStdin) {

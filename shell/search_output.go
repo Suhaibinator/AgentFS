@@ -54,7 +54,7 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 			pos += start
 		}
 		printed = true
-		if err := output(o.matchPrefix(header, line, start, pos) + body + "\n"); err != nil {
+		if err := output(o.matchPrefix(header, line, start, pos) + body + o.recordEnd); err != nil {
 			return printed, err
 		}
 		if !o.flags['o'] && !o.vimgrep {

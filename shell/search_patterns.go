@@ -163,15 +163,18 @@ func (options *textSearch) compilePatterns(c *Call, rawPatterns []string, ripgre
 			delimiter := "[^" + word + "]"
 			pattern = "(?:^|" + delimiter + ")(?:" + pattern + ")(?:$|" + delimiter + ")"
 		}
+		if !ripgrep && options.recordEnd == "\x00" {
+			pattern = "(?s)" + pattern
+		}
 		var compiled *lineRegexp
 		var err error
 		if ripgrep {
 			if flags['i'] {
 				pattern = "(?i)" + pattern
 			}
-			if flags['U'] {
+			if flags['U'] || options.recordEnd == "\x00" {
 				pattern = "(?m)" + pattern
-				if options.dotall {
+				if flags['U'] && options.dotall {
 					pattern = "(?s)" + pattern
 				}
 			}

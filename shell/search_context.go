@@ -29,7 +29,7 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 		prefix += strconv.Itoa(offset) + "-"
 	}
 	c.last = i
-	return c.output(prefix + c.options.lineBody(string(b), offset+len(b) < len(c.data), true) + "\n")
+	return c.output(prefix + c.options.lineBody(string(b), offset+len(b) < len(c.data), true) + c.options.recordEnd)
 }
 
 func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
@@ -38,7 +38,7 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		start = bytes.LastIndexByte(c.data[:start-1], '\n') + 1
+		start = bytes.LastIndexByte(c.data[:start-1], c.options.recordEnd[0]) + 1
 		first--
 	}
 	if *c.printed && (c.last < 0 || first > c.last+1) && c.separator != "" {
@@ -47,7 +47,7 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 		}
 	}
 	*c.printed = true
-	for j, b := range splitSearchLines(c.data[start:offset], "\n") {
+	for j, b := range splitSearchLines(c.data[start:offset], c.options.recordEnd) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

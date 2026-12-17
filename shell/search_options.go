@@ -14,6 +14,7 @@ type globArgument struct {
 }
 
 type textSearch struct {
+	recordEnd                            string
 	template                             *string
 	replacement                          []replacementPart
 	maxColumns                           int
@@ -51,7 +52,7 @@ type textSearch struct {
 }
 
 func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
-	options := textSearch{flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, maxDepth: -1, groupSeparator: "--\n"}
+	options := textSearch{recordEnd: "\n", flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, maxDepth: -1, groupSeparator: "--\n"}
 	contextLines := -1
 	var operands []string
 	for len(args) > 0 {
@@ -120,7 +121,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			if ripgrep {
 				allowed += "IsUSN0u.L"
 			} else {
-				allowed += "rREsILZG"
+				allowed += "rREsILZGz"
 			}
 			if strings.IndexByte(allowed, flag) < 0 {
 				if ripgrep {
@@ -152,6 +153,9 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		options.after = contextLines
 	}
 	options.showContext = options.passthru || options.before > 0 || options.after > 0 || !ripgrep && (options.before == 0 || options.after == 0)
+	if ripgrep && options.recordEnd == "\x00" && options.groupSeparator != "" {
+		options.groupSeparator = strings.TrimSuffix(options.groupSeparator, "\n") + options.recordEnd
+	}
 	if !ripgrep && options.flags['o'] {
 		options.showContext = false
 	}
@@ -212,6 +216,10 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 	}
 	if flag != 0 {
 		o.setShort(flag, rg)
+		return true
+	}
+	if arg == "--null-data" {
+		o.recordEnd = "\x00"
 		return true
 	}
 	if arg == "--files-without-match" {
@@ -309,6 +317,9 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 func (o *textSearch) setShort(flag byte, ripgrep bool) {
 	if !ripgrep {
 		switch flag {
+		case 'z':
+			o.recordEnd = "\x00"
+			return
 		case 'r', 'R':
 			o.flags['r'] = true
 			o.follow = flag == 'R'

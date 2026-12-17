@@ -365,3 +365,30 @@ func TestLinuxCacheReplacements(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheNullData(t *testing.T) {
+	for _, script := range []string{
+		"rg --null-data alpha a.txt", "rg --null-data -n alpha records",
+		"rg --null-data -no alpha records", "rg --null-data -nbH alpha records",
+		"rg --null-data -0H alpha records", "rg --null-data -l alpha records",
+		"rg --null-data -c alpha records", "rg --null-data --files records",
+		"rg --null-data -A1 alpha records", "rg --null-data -B2 alpha records",
+		"rg --null-data -n ^beta records", "rg --null-data -n a.b records",
+		"rg --null-data -no '\\n' records", "rg --null-data '\\x00' records",
+		"rg --null-data -Un 'x\\x00y' records", "rg --null-data -Uon 'x\\x00y' records",
+		"rg --null-data --passthru -n alpha records",
+		"grep -z alpha a.txt", "grep --null-data -n alpha records",
+		"grep -zon alpha records", "grep -zbH alpha records",
+		"grep -zc alpha records", "grep -zl alpha records", "grep -zZl alpha records",
+		"grep -zA1 alpha records", "grep -zB2 alpha records",
+		"grep -z ^beta records", "grep -zon a.b records",
+		"printf 'alpha\\000beta\\000' | grep -zn beta",
+		"printf 'alpha\\000beta\\000' | rg --null-data -n beta",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "records", data: "alpha\nbeta\x00xx\x00yy\x00zz\x00alpha\x00last"},
+			}})
+		})
+	}
+}

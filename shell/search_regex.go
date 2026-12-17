@@ -50,6 +50,12 @@ func (o *textSearch) ripgrepPattern(patterns []string) (string, error) {
 	if err != nil {
 		return "", ripgrepSyntaxError(patterns, err)
 	}
+	if o.recordEnd == "\x00" {
+		if !o.flags['U'] && containsLiteral(parsed, 0) {
+			return "", errors.New(strings.Replace(unsupportedRipgrepMultiline.Error(), `\n`, `\0`, 1))
+		}
+		return pattern, nil
+	}
 	if !o.flags['U'] && containsLiteral(parsed, '\n') {
 		return "", unsupportedRipgrepMultiline
 	}
