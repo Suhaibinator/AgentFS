@@ -152,7 +152,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if options.files {
 		// A file listing has no pattern and never reads candidate contents.
 	} else if ripgrep {
-		pattern, err := ripgrepPattern(options.patterns, flags['F'], flags['U'])
+		pattern, err := ripgrepPattern(options.patterns, flags['F'], flags['U'], flags['a'])
 		if err != nil {
 			return failure(err)
 		}
@@ -174,8 +174,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					pattern = posixFixedPattern(pattern, utf8Locale, flags['i'])
 				} else {
 					var err error
+					raw := pattern
 					if pattern, err = translatePOSIX(pattern, dialect); err != nil {
-						return failure(err)
+						return failure(grepSyntaxError(raw, err))
 					}
 				}
 				expressions = append(expressions, pattern)
@@ -226,7 +227,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			compiled, err = compileLineRegexpMode(pattern, asciiWordRune, true, false, needPositions)
 		}
 		if err != nil {
-			return failure(err)
+			if ripgrep {
+				return failure(ripgrepSyntaxError(options.patterns, err))
+			}
+			return failure(errors.New("Invalid regular expression"))
 		}
 		if needPositions && !ripgrep {
 			compiled.Longest()

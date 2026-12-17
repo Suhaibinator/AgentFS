@@ -51,6 +51,8 @@ func TestLinuxCacheMatrix(t *testing.T) {
 		"echo '*.txt' > .ignore; rg -n -g '!*.txt' alpha a.txt",
 		"rg -j1 --sort path -g '*.txt' -g '!b.txt' -n0 alpha .",
 		"rg -o 'al|alpha' a.txt",
+		"rg -o 'a{ 1, 2 }' a.txt",
+		`rg -a '\x00' binary`,
 		"rg -n '\\balpha\\b' a.txt",
 		"rg -S 'école' utf8",
 		"rg -i -S 'Alpha' a.txt",
@@ -150,6 +152,23 @@ func TestLinuxCacheMultiline(t *testing.T) {
 				{name: "multi", data: "foo start\nalpha\nbeta test beta\ngamma\nalpha\nbeta\nlast\n"},
 				{name: "multi-bin", data: "alpha\nbeta\x00end"},
 			}})
+		})
+	}
+}
+
+func TestLinuxCacheRegexErrors(t *testing.T) {
+	for _, script := range []string{
+		`rg '[' a.txt`, `rg '(' a.txt`, `rg ')' a.txt`, `rg '*' a.txt`,
+		`rg '[z-a]' a.txt`, `rg -e foo -e '[' a.txt`, `rg '^a\b[' a.txt`,
+		`rg '(?=a)' a.txt`, `rg '(?<!a)' a.txt`, `rg '(.)\1' a.txt`,
+		`rg '\q' a.txt`, `rg '\Qx\E' a.txt`, `rg '\p{Bogus}' a.txt`,
+		`rg 'a{2x}' a.txt`, `rg 'a{1,w}' a.txt`, `rg 'a{4' a.txt`, `rg 'a{w}' a.txt`, `rg 'a{2,1}' a.txt`,
+		`rg '\x00' a.txt`, `rg -a '\x00' a.txt`,
+		`grep '[' a.txt`, `grep '[a' a.txt`, `grep '[z-a]' a.txt`,
+		`grep -E '(' a.txt`, `grep '\1' a.txt`, `grep '[[:xyz:]]' a.txt`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
 		})
 	}
 }

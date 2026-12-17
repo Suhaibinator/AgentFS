@@ -266,13 +266,13 @@ func TestRipgrepSearchUsageErrors(t *testing.T) {
 		hint string
 	}{
 		{[]string{"--not-an-option", "a"}, "unrecognized flag"},
-		{[]string{"-e", `\141`}, "-F"},
-		{[]string{"-e", `\Qa\E`}, "-F"},
+		{[]string{"-e", `\141`}, "backreferences are not supported"},
+		{[]string{"-e", `\Qa\E`}, "unrecognized escape sequence"},
 		{[]string{"-e", `[a-z&&b-d]`}, "explicit characters or ranges"},
 		{[]string{"-e", `[a-z--b-d]`}, "explicit characters or ranges"},
 		{[]string{"-e", `[a-z~~b-d]`}, "explicit characters or ranges"},
 		{[]string{"-e", `[[a]b]`}, "explicit characters or ranges"},
-		{[]string{"-e", "["}, "-F"},
+		{[]string{"-e", "["}, "unclosed character class"},
 	} {
 		var stdout, stderr bytes.Buffer
 		call := &Call{Args: test.args, Stdin: strings.NewReader("a\n"), HasStdin: true, Stdout: &stdout, Stderr: &stderr}
@@ -283,10 +283,10 @@ func TestRipgrepSearchUsageErrors(t *testing.T) {
 }
 
 func TestRipgrepBoundsPatternTranslation(t *testing.T) {
-	if _, err := ripgrepPattern([]string{strings.Repeat(`[\W]`, 10_000)}, false, false); err != ripgrepPatternTooLarge {
+	if _, err := ripgrepPattern([]string{strings.Repeat(`[\W]`, 10_000)}, false, false, false); err != ripgrepPatternTooLarge {
 		t.Fatalf("expanding many Unicode complements returns %v, want the pattern limit error", err)
 	}
-	if _, err := ripgrepPattern([]string{strings.Repeat("[", 100_000)}, false, false); err == nil || !strings.Contains(err.Error(), "explicit characters or ranges") {
+	if _, err := ripgrepPattern([]string{strings.Repeat("[", 100_000)}, false, false, false); err == nil || !strings.Contains(err.Error(), "explicit characters or ranges") {
 		t.Fatalf("repeated opening brackets return %v, want a nested class diagnostic", err)
 	}
 }
@@ -296,8 +296,8 @@ func TestGrepSearchUsageErrors(t *testing.T) {
 		args []string
 		hint string
 	}{
-		{[]string{"-e", `\141`}, "grep -F"},
-		{[]string{"-Ee", `a\1`}, "grep -F"},
+		{[]string{"-e", `\141`}, "Invalid back reference"},
+		{[]string{"-Ee", `a\1`}, "Invalid back reference"},
 	} {
 		var stdout, stderr bytes.Buffer
 		call := &Call{Args: test.args, Stdin: strings.NewReader("a\n"), HasStdin: true, Stdout: &stdout, Stderr: &stderr}
