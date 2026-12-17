@@ -56,7 +56,7 @@ func TestDiskVerifiedRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	cache := openDisk(t, dir, 1<<20)
 	files := map[string]gitFile{
-		"empty": {}, "dir/cmd": {data: "hello", mode: "100755"},
+		"empty": {}, "legacy": {mode: "100664"}, "dir/cmd": {data: "hello", mode: "100755"},
 		"dir/link":           {data: "../../outside", mode: "120000"},
 		"mod":                {data: strings.Repeat("1", 40), mode: "160000"},
 		"dir/nested/missing": {data: "missing"}, "rewritten": {data: "original"},
@@ -101,6 +101,9 @@ func TestDiskVerifiedRoundTrip(t *testing.T) {
 		}
 	}
 	saved.prepare(t)
+	if _, err := saved.provider.ReadFile(ctx, "repo", saved.pin, "mod"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("gitlink returned a blob: %v", err)
+	}
 	for name, expected := range files {
 		if name != "mod" && saved.readFile(t, name) != expected.data {
 			t.Errorf("wrong body for %q", name)

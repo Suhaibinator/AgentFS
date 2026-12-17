@@ -75,3 +75,36 @@ func TestDiskCancelledWaiter(t *testing.T) {
 		t.Fatalf("cancelled waiter returned %v", err)
 	}
 }
+
+func TestDiskUnlinkedReaderStillUsesBudget(t *testing.T) {
+	d, err := NewDiskCache(t.TempDir(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := d.root.WriteFile("pack", []byte("1234567890"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.reserve(10); err != nil {
+		t.Fatal(err)
+	}
+	d.add("pack", 10)
+	item := d.items["pack"]
+	release, err := item.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.remove(item); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.reserve(1); err == nil {
+		t.Fatal("allocated over budget with a descriptor still live")
+	}
+	release()
+	if d.used != 0 {
+		t.Fatalf("unreleased storage: %d", d.used)
+	}
+	if err := d.reserve(10); err != nil {
+		t.Fatal(err)
+	}
+}

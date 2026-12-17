@@ -234,7 +234,11 @@ func (d *DiskCache) remove(item *diskItem) error {
 	d.lru.Remove(item.element)
 	delete(d.items, item.name)
 	item.removed.Store(true)
-	d.used -= item.size
+	// Unlinking a damaged pack does not release its storage while
+	// a search still holds its descriptor. Charge it until the last close.
+	if item.refs == 0 {
+		d.used -= item.size
+	}
 	return nil
 }
 
@@ -316,6 +320,9 @@ func (item *diskItem) release() {
 	if item.refs == 0 {
 		item.file.Close()
 		item.file = nil
+		if item.removed.Load() && !d.closed {
+			d.used -= item.size
+		}
 	}
 }
 

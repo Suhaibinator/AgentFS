@@ -67,7 +67,13 @@ func encodeManifest(ctx context.Context, name string, t *tree) (manifest, int64,
 			if !ok && !e.Mode.IsDir() && e.Mode != fs.ModeIrregular {
 				return manifest{}, 0, errCorrupt
 			}
-			b = binary.LittleEndian.AppendUint64(b, uint64(len(data)))
+			// A gitlink has no body. A legacy 100664 file has the same
+			// adapter mode, but its blob may have length zero.
+			size := int64(len(data))
+			if !ok {
+				size = -1
+			}
+			b = binary.LittleEndian.AppendUint64(b, uint64(size))
 			if len(data) > 0 {
 				m.bodies = append(m.bodies, data)
 			}
@@ -153,7 +159,13 @@ func (item *diskItem) load(ctx context.Context, k key, c Config) (*tree, error) 
 		oid := string(b[:idLen])
 		size := int64(binary.LittleEndian.Uint64(b[idLen:]))
 		b = b[idLen+8:]
-		if size < 0 || size > item.size-offset || int64(int(size)) != size {
+		hasBody := size != -1
+		if !hasBody {
+			if !mode.IsDir() && mode != fs.ModeIrregular {
+				return nil, errCorrupt
+			}
+			size = 0
+		} else if mode.IsDir() || size < 0 || size > item.size-offset || int64(int(size)) != size {
 			return nil, errCorrupt
 		}
 		t.size += entryOverhead(full)
@@ -168,7 +180,7 @@ func (item *diskItem) load(ctx context.Context, k key, c Config) (*tree, error) 
 		t.dirs[dir] = append(entries, scm.TreeEntry{Name: base, Mode: mode, OID: oid})
 		if mode.IsDir() {
 			t.dirs[full] = nil
-		} else if mode != fs.ModeIrregular || size != 0 {
+		} else if hasBody {
 			t.offsets[full] = span{offset, int(size), oid}
 		}
 		offset += size
