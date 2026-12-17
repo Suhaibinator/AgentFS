@@ -9,6 +9,7 @@ import (
 )
 
 type textSearch struct {
+	encoding                             searchEncoding
 	column, heading, vimgrep             bool
 	dotall                               bool
 	grepFilters                          grepFilters
@@ -80,6 +81,9 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 		if ripgrep {
 			switch arg {
+			case "--no-encoding":
+				options.encoding = searchEncoding{}
+				continue
 			case "--heading", "--no-heading":
 				options.heading = arg == "--heading"
 				continue
@@ -280,7 +284,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 		for i := 1; i < len(arg); i++ {
 			flag := arg[i]
-			if strings.IndexByte("eABCm", flag) >= 0 || ripgrep && strings.IndexByte("gtTdj", flag) >= 0 {
+			if strings.IndexByte("eABCm", flag) >= 0 || ripgrep && strings.IndexByte("gtTdjE", flag) >= 0 {
 				name := "-" + string(flag)
 				value := arg[i+1:]
 				if value == "" {
@@ -471,7 +475,7 @@ var grepValueFlags = map[string]byte{
 	"--include": 'i', "--exclude": 'x', "--exclude-dir": 'D', "--binary-files": 'b',
 }
 
-var ripgrepValueFlags = map[string]byte{"--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd', "--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K'}
+var ripgrepValueFlags = map[string]byte{"--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd', "--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K'}
 
 func missingSearchValue(name string, rg bool) error {
 	if rg {
@@ -498,6 +502,8 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		options.flags['I'] = value == "without-match"
 		options.flags['a'] = value == "text"
 		return nil
+	case 'E':
+		return options.encoding.set(name, value)
 	case 'g', 'G':
 		glob, negate := strings.CutPrefix(value, "!")
 		return options.globs.add(glob, !negate, flag == 'G')

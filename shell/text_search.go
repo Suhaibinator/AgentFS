@@ -31,8 +31,6 @@ var unsupportedRipgrepMultiline = errors.New(`the literal "\n" is not allowed in
 Consider enabling multiline mode with the --multiline flag (or -U for short).
 When multiline mode is enabled, new line characters can be matched.`)
 
-var utf8ByteOrderMark = []byte{0xef, 0xbb, 0xbf}
-
 // binarySearch selects how a search treats input that contains a NUL byte.
 type binarySearch uint8
 
@@ -75,6 +73,7 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -t, --type TYPE          Include a file type (-T to exclude)
   -L, --follow             Follow symbolic links
   -d, --max-depth N        Limit directory descent
+  -E, --encoding LABEL     Decode input using a specified encoding
   -e, --regexp PATTERN     Add a search pattern
   -F, --fixed-strings      Match literal strings
   -a, --text               Search text containing NUL bytes
@@ -283,6 +282,14 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	// match, which ends the whole search.
 	search := func(name string, data []byte, prefix bool, mode binarySearch, streamed bool) error {
 		searched = true
+		var bom bool
+		if ripgrep {
+			var err error
+			data, bom, err = options.encoding.decode(data)
+			if err != nil {
+				return fmt.Errorf("%s: Invalid or incomplete multibyte or wide character", name)
+			}
+		}
 		if len(literal) != 0 && !bytes.Contains(data, literal) {
 			return ctx.Err()
 		}
@@ -298,12 +305,6 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			output = headingOutput(output, name+nameEnd, &printedHeading)
 			header = ""
 			printedGroup = false
-		}
-		// ripgrep sniffs a byte-order mark and drops a UTF-8 one before
-		// it searches, so line 1 starts after the mark. GNU grep keeps it.
-		bom := ripgrep && bytes.HasPrefix(data, utf8ByteOrderMark)
-		if bom {
-			data = data[len(utf8ByteOrderMark):]
 		}
 		nul := -1
 		if mode != binaryAsText {

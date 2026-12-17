@@ -197,3 +197,24 @@ func TestLinuxCacheMatchLocations(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheEncodings(t *testing.T) {
+	for _, script := range []string{
+		"rg -n '^alpha' le", "rg -n '^alpha' be", "rg -n '^alpha' <le",
+		"rg --sort path -n '^alpha' .", "rg -i -b --column école le",
+		"rg -E UTF-16LE '^alpha' unmarked", "rg --encoding=utf-16be alpha le",
+		"rg -Eutf-8 alpha be", "rg --encoding=none alpha le", "rg --encoding=none alpha utf8",
+		"rg --no-encoding alpha le", "rg --encoding=latin1 école latin",
+		"rg --encoding=unknown alpha le", "rg -n -Eutf-8 . invalid", "rg -n . invalid",
+	} {
+		t.Run(script, func(t *testing.T) {
+			const little = "a\x00l\x00p\x00h\x00a\x00\n\x00\xc9\x00c\x00o\x00l\x00e\x00\n\x00"
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "le", data: "\xff\xfe" + little}, {name: "unmarked", data: little},
+				{name: "be", data: "\xfe\xff\x00a\x00l\x00p\x00h\x00a\x00\n"},
+				{name: "utf8", data: "\ufeffalpha\n"}, {name: "latin", data: "\xe9cole\n"},
+				{name: "invalid", data: "\xffabc\xf9\na\n"},
+			}})
+		})
+	}
+}
