@@ -304,11 +304,12 @@ func runOracle(t *testing.T, c oracleCase) {
 	if c.bash || c.linuxMatrix {
 		shellPath = "/bin/bash"
 	}
-	// Keep setup on one line so Bash reports the script's own line numbers.
-	setup := "ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125; umask 022; trap 'command pwd >&3' EXIT; "
-	args := []string{"-c", setup + reference}
+	// Install the trap before parsing possibly invalid syntax. The Linux
+	// matrix uses valid scripts and preserves their original line numbers.
+	setup := "ulimit -c 0 && ulimit -f 256 && ulimit -t 3 || exit 125; umask 022; trap 'command pwd >&3' EXIT"
+	args := []string{"-c", setup + "\n" + reference}
 	if c.linuxMatrix {
-		args = append(args, "bash")
+		args = []string{"-c", setup + "; " + reference, "bash"}
 	}
 	cmd := oracleCommand(t, ctx, base, shellPath, args...)
 	cmd.Dir = root

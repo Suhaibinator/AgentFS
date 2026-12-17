@@ -91,7 +91,7 @@ func TestShellSyntaxFeatures(t *testing.T) {
 		{"cd home", "HOME=/w/dir; cd; pwd", "/w/dir\n", 0, ""},
 		{"cd home unset", "cd dir; cd; echo \"$?/$PWD/$OLDPWD\"", "1//w/dir//w\n", 0, "HOME not set"},
 		{"fd redirects", "echo a 1>o; echo b 1>>o; cat 0<o", "a\nb\n", 0, ""},
-		{"fd duplication order", "cat missing 2>&1 >/dev/null; cat missing >/dev/null 2>&1; echo $?", "cat: stat /w/missing: file does not exist\n1\n", 0, ""},
+		{"fd duplication order", "cat missing 2>&1 >/dev/null; cat missing >/dev/null 2>&1; echo $?", "cat: missing: No such file or directory\n1\n", 0, ""},
 		{"stdout to stderr", "echo moved 2>e >&2; cat e", "moved\n", 0, ""},
 		{"dev null", "echo x > /dev/null; cat /dev/null < /dev/null; grep -c x /dev/null; ls /dev", "0\nnull\n", 0, ""},
 		{"dev null is reserved", "rm /dev/null; mkdir /dev/x; echo y > /dev/z; cat /dev/null", "", 0, "read-only"},

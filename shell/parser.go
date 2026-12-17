@@ -40,6 +40,7 @@ type redirect struct {
 // definition. A compound command's redirections apply to its entire body.
 // declarations marks operands which must expand as assignments.
 type simpleCommand struct {
+	line         uint
 	words        []word
 	redirects    []redirect
 	group        []pipeline
@@ -227,6 +228,7 @@ func (p *astAdapter) stages(stmt *syntax.Stmt, depth int, commands *[]simpleComm
 
 func (p *astAdapter) command(stmt *syntax.Stmt, depth int) (simpleCommand, error) {
 	var cmd simpleCommand
+	cmd.line = stmt.Pos().Line()
 	if err := checkStatement(stmt); err != nil {
 		return cmd, err
 	}

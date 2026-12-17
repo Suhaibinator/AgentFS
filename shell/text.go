@@ -66,7 +66,7 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 				if err := unreadable(name, err); err != nil {
 					return err
 				}
-			} else if err := reportTextOperand(c, command, err); err != nil {
+			} else if err := reportTextOperand(c, command, fileDiagnostic(command, name, err)); err != nil {
 				return err
 			}
 			status = Exit(1)
@@ -518,9 +518,8 @@ func wcCommand(ctx context.Context, c *Call) error {
 			if err := printCounts(name, wordCounts{}); err != nil {
 				return err
 			}
-			readErr = fmt.Errorf("%s: Is a directory", name)
 		}
-		return reportTextOperand(c, "wc", readErr)
+		return reportTextOperand(c, "wc", fileDiagnostic("wc", name, readErr))
 	})
 	if err != nil && err != Exit(1) {
 		return err

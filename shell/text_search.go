@@ -40,6 +40,12 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		case "--":
 			operands = append(operands, args...)
 			goto parsed
+		case "--no-messages":
+			arg = "-s"
+			if ripgrep {
+				options.flags['s'] = true
+				continue
+			}
 		case "--hidden":
 			if !ripgrep {
 				return options, usageErrorf("unsupported option %s", arg)
@@ -109,7 +115,10 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 				pattern := arg[i+1:]
 				if i+1 == len(arg) {
 					if len(args) == 0 {
-						return options, usageErrorf("-e requires a pattern")
+						if ripgrep {
+							return options, errors.New("missing value for flag -e: missing argument for option '-e'")
+						}
+						return options, fmt.Errorf("option requires an argument -- 'e'\n%s", grepUsage)
 					}
 					pattern = args[0]
 					args = args[1:]
@@ -121,10 +130,19 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			if ripgrep {
 				allowed += "IsU"
 			} else {
-				allowed += "rREo"
+				allowed += "rREos"
 			}
 			if !strings.ContainsRune(allowed, rune(flag)) {
-				return options, usageErrorf("unsupported option %s", arg)
+				if ripgrep {
+					if flag == '-' {
+						return options, fmt.Errorf("unrecognized flag %s", arg)
+					}
+					return options, fmt.Errorf("unrecognized flag -%c", flag)
+				}
+				if flag == '-' {
+					return options, fmt.Errorf("unrecognized option '%s'\n%s", arg, grepUsage)
+				}
+				return options, fmt.Errorf("invalid option -- '%c'\n%s", flag, grepUsage)
 			}
 			if !ripgrep && flag == 'R' {
 				return options, errors.New("following symbolic links during recursion is unsupported. Use grep -r PATTERN PATH or pass explicit file paths")
@@ -169,7 +187,10 @@ parsed:
 	}
 	if len(options.patterns) == 0 {
 		if len(operands) == 0 {
-			return options, usageErrorf("expected a pattern")
+			if ripgrep {
+				return options, errors.New("ripgrep requires at least one pattern to execute a search")
+			}
+			return options, errors.New(grepUsage)
 		}
 		options.patterns = []string{operands[0]}
 		operands = operands[1:]
@@ -185,6 +206,8 @@ func grepCommand(ctx context.Context, c *Call) error {
 func rgCommand(ctx context.Context, c *Call) error {
 	return runTextSearch(ctx, c, true)
 }
+
+const grepUsage = "Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information."
 
 var stopTextSearch = errors.New("search finished")
 
@@ -261,6 +284,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			return ctx.Err()
 		}
 		diagnostic := fmt.Sprintf("%s: %s\n", command, err)
+		if !ripgrep && err.Error() == grepUsage {
+			diagnostic = grepUsage + "\n"
+		}
 		if _, ok := errors.AsType[usageError](err); ok {
 			diagnostic += "usage: " + commandForms[command] + "\n"
 		}
@@ -561,14 +587,27 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if stdin == nil {
 		stdin = strings.NewReader("")
 	}
+	var searchFailure error
+	// A failed input sets status 2 but does not suppress later files.
+	// Only -q may return success once a match has been found.
+	unreadable := func(name string, single bool, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		searchFailure = Exit(2)
+		if flags['s'] {
+			return nil
+		}
+		diagnostic := searchDiagnostic(ripgrep, single, name, err)
+		return writeText(c.Stderr, fmt.Sprintf("%s: %s\n", command, diagnostic))
+	}
 	readFile := func(name, displayName string, prefix, explicit bool) error {
 		data, err := c.FS.ReadFile(ctx, name)
 		if err != nil {
-			return err
+			return unreadable(displayName, false, err)
 		}
 		return search(displayName, data, prefix, inputMode(explicit), !explicit)
 	}
-	var searchFailure error
 	var prepareSearch func(context.Context, string) error
 	prepareDir := func(name string) error {
 		if flags['q'] {
@@ -645,9 +684,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if ignoreErr, ok := errors.AsType[*ripgrepIgnoreError](searchErr); ok {
 				return failure(ignoreErr)
 			}
-			searchFailure = failure(searchErr)
-			if !errors.Is(searchFailure, Exit(2)) {
-				return searchFailure
+			if target == "-" {
+				return failure(searchErr)
+			}
+			if err := unreadable(target, len(paths) == 1, searchErr); err != nil {
+				return err
 			}
 		}
 	}
@@ -655,7 +696,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		return searchFailure
 	}
 	if ripgrep && len(options.paths) == 0 && !searched {
-		return failure(errors.New("No files were searched. Check ignore rules or use --no-ignore and --hidden"))
+		return failure(errors.New("No files were searched, which means ripgrep probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped."))
 	}
 	if !matched {
 		return Exit(1)

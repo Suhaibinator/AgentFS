@@ -114,9 +114,9 @@ func TestGitHubMount(t *testing.T) {
 }
 
 // A recursive search that cannot use the repository's archive still works,
-// and says why it is slow.
-func TestGitHubArchiveRejectionIsReported(t *testing.T) {
-	f := useFakeGitHub(t)
+// without leaking provider diagnostics to the shell.
+func TestGitHubArchiveRejectionIsSilent(t *testing.T) {
+	useFakeGitHub(t)
 	connect := connectGitHub
 	connectGitHub = func(token string) (*gitHubConn, error) {
 		conn, err := connect(token)
@@ -129,10 +129,8 @@ func TestGitHubArchiveRejectionIsReported(t *testing.T) {
 	}
 	got := shellRun(t, "", "--state", statePath(t), "--github", "/hello="+helloRepo, "-c", "grep -rn 'func main' /hello; cat /hello/README.md")
 	want(t, got, "/hello/cmd/hello/main.go:3:func main() {}\n# hello\n", 0)
-	note := "agentfs-shell: searching github.com/octo/hello at " + f.tip(t, "trunk")[:12] +
-		" one file at a time, which is slow, because its archive could not be used: fetching the archive: archive server unavailable\n"
-	if got.stderr != note {
-		t.Fatalf("stderr %q, want %q", got.stderr, note)
+	if got.stderr != "" {
+		t.Fatalf("unexpected fallback diagnostic: %q", got.stderr)
 	}
 }
 

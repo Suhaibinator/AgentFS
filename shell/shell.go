@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -25,6 +26,7 @@ const (
 
 // Call is one invocation of a registered command.
 type Call struct {
+	line     uint
 	FS       *vfs.FS
 	Args     []string
 	Stdin    io.Reader
@@ -249,6 +251,7 @@ func (r *runner) pipeline(ctx context.Context, p pipeline, io streams, status in
 }
 
 func (r *runner) command(ctx context.Context, command simpleCommand, call *Call, ignoreErrexit bool) (code int, runErr error) {
+	call.line = command.line
 	fsys := call.FS
 	if definition := command.function; definition != nil {
 		r.define(definition)
@@ -344,7 +347,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		if redirect.operator == "<" {
 			contents, err := fsys.ReadFile(ctx, target)
 			if err != nil {
-				return report(call.Stderr, target, err)
+				return redirectError(call, target, err)
 			}
 			call.Stdin, call.HasStdin = &fileInput{bytes.NewReader(contents)}, true
 			inputPath = fsys.Abs(target)
@@ -354,7 +357,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		appendOutput := redirect.operator == ">>"
 		if fsys.Abs(target) != vfs.NullDevice {
 			if err := openRedirect(ctx, fsys, target, appendOutput); err != nil {
-				return report(call.Stderr, target, err)
+				return redirectError(call, target, err)
 			}
 			filePath := fsys.Abs(target)
 			file := files[filePath]
@@ -458,7 +461,11 @@ func (e *Engine) run(ctx context.Context, call *Call) (int, error) {
 	call.Args = call.Args[1:]
 	handler, ok := e.Commands[name]
 	if !ok {
-		_, err := fmt.Fprintf(call.Stderr, "%s: command not found (%s)\n", name, e.commandHint(name))
+		reason := "command not found"
+		if strings.Contains(name, "/") {
+			reason = "No such file or directory"
+		}
+		_, err := fmt.Fprintf(call.Stderr, "bash: line %d: %s: %s\n", max(1, call.line), name, reason)
 		return 127, err
 	}
 	if input, ok := call.Stdin.(*scriptInput); ok {
@@ -663,6 +670,14 @@ func (w *redirectWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+func redirectError(call *Call, target string, err error) (int, error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isLimitError(err) {
+		return 1, err
+	}
+	reason, _ := linuxError(err)
+	return report(call.Stderr, "", fmt.Errorf("bash: line %d: %s: %s", max(1, call.line), target, reason))
+}
+
 func openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput bool) error {
 	create := true
 	if appendOutput {
@@ -671,7 +686,7 @@ func openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput
 			return err
 		}
 		if err == nil && entry.Mode.IsDir() {
-			return fmt.Errorf("is a directory")
+			return syscall.EISDIR
 		}
 		if err == nil && !entry.Mode.IsRegular() {
 			return fmt.Errorf("not a regular file")

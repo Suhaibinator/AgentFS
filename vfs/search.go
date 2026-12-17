@@ -43,6 +43,6 @@ func (f *FS) SearchPreparation() func(context.Context, string) error {
 			return nil
 		}
 		prepared[mount] = true
-		return preparer.PrepareSearch(ctx, mount.repo, mount.commit)
+		return readFailure(ctx, preparer.PrepareSearch(ctx, mount.repo, mount.commit))
 	}
 }

@@ -69,7 +69,7 @@ func TestRecursiveSearchPreparesOnlyVisitedRepository(t *testing.T) {
 	run("rg match / /project/dir", 0, "/project/dir/dirty.txt:match dirty\n/project/dir/keep.txt:match base\n/scratch/note:match\n/project/dir/dirty.txt:match dirty\n/project/dir/keep.txt:match base\n")
 	run("grep -r match /project/dir", 0, "/project/dir/dirty.txt:match dirty\n/project/dir/keep.txt:match base\n")
 	denied = true
-	if got := run("grep -r match /project", 2, ""); !strings.Contains(got, fs.ErrPermission.Error()) {
+	if got := run("grep -r match /project", 2, ""); got != "grep: /project: Permission denied\n" {
 		t.Fatalf("expected authorization failure, stderr %q", got)
 	}
 	if want := [][2]string{{"project", pinned}, {"project", pinned}}; !slices.Equal(provider.prepared, want) {
@@ -265,7 +265,7 @@ func TestRipgrepSearchUsageErrors(t *testing.T) {
 		args []string
 		hint string
 	}{
-		{[]string{"--not-an-option", "a"}, "rg --help"},
+		{[]string{"--not-an-option", "a"}, "unrecognized flag"},
 		{[]string{"-U", "a"}, "multiple -e PATTERN"},
 		{[]string{"--multiline", "a"}, "multiple -e PATTERN"},
 		{[]string{"-e", `\141`}, "-F"},
@@ -315,3 +315,52 @@ func TestGrepSearchUsageErrors(t *testing.T) {
 type failingTextWriter struct{}
 
 func (failingTextWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+type failedRead struct {
+	scm.Provider
+	err error
+}
+
+func (p failedRead) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	if name == "broken" {
+		return nil, p.err
+	}
+	return p.Provider.ReadFile(ctx, repo, commit, name)
+}
+
+func TestReadFailuresRemainVisibleOnlyToHost(t *testing.T) {
+	memory := scm.NewMemory()
+	pin, err := memory.Seed("repo", "main", map[string][]byte{"broken": []byte("private"), "valid": []byte("match\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := vfs.NewState()
+	state.Mounts["/work"] = vfs.Mount{Provider: "test", Repository: "repo", Commit: pin}
+	state.Cwd = "/work"
+	cause := errors.New("github: failed /var/cache/agentfs/secret")
+	ws, err := vfs.Open(state, map[string]scm.Provider{"test": failedRead{memory, cause}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reported error
+	ctx := vfs.WithReadErrorHandler(t.Context(), func(err error) { reported = err })
+	for _, c := range []struct {
+		script    string
+		status    int
+		out, diag string
+	}{
+		{"rg match .", 2, "./valid:match\n", "rg: ./broken: Input/output error (os error 5)\n"},
+		{"grep -r absent .", 2, "", "grep: ./broken: Input/output error\n"},
+		{"rg --no-messages absent .", 2, "", ""},
+		{"grep -rs absent .", 2, "", ""},
+		{"cat broken", 1, "", "cat: broken: Input/output error\n"},
+		{"cat <broken", 1, "", "bash: line 1: broken: Input/output error\n"},
+	} {
+		reported = nil
+		var out, diag bytes.Buffer
+		status, err := New().Run(ctx, ws, c.script, &out, &diag)
+		if err != nil || status != c.status || out.String() != c.out || diag.String() != c.diag || reported != cause {
+			t.Errorf("%s: status %d, err %v, stdout %q, stderr %q, host %v", c.script, status, err, out.String(), diag.String(), reported)
+		}
+	}
+}

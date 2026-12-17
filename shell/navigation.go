@@ -108,7 +108,7 @@ func ls(ctx context.Context, call *Call) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			operandErrors = append(operandErrors, err)
+			operandErrors = append(operandErrors, fileDiagnostic("ls", target, err))
 			continue
 		}
 		if entry.Mode.IsDir() && !options.flags['d'] {
@@ -126,7 +126,7 @@ func ls(ctx context.Context, call *Call) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			operandErrors = append(operandErrors, err)
+			operandErrors = append(operandErrors, fileDiagnostic("ls", dir.name, err))
 			continue
 		}
 		if len(targets) > 1 {

@@ -107,7 +107,7 @@ func TestStreamingPipelines(t *testing.T) {
 		{"closed pipe in a substitution", `x=$(seq 1 100000 | head -n 1); echo "$x $?"`, "1 0\n", "", 0},
 
 		// What ran one stage after another still does.
-		{"small stages keep their order", `{ echo a; ls /missing; } | cat /missing2 -`, "a\n", "ls: stat /missing: file does not exist\ncat: stat /missing2: file does not exist\n", 1},
+		{"small stages keep their order", `{ echo a; ls /missing; } | cat /missing2 -`, "a\n", "ls: cannot access '/missing': No such file or directory\ncat: /missing2: No such file or directory\n", 1},
 		{"statuses", `false | true; echo $?; true | false; echo $?; exit 3 | exit 4; echo $?`, "0\n1\n4\n", "", 0},
 		{"pipefail picks the rightmost failure", `set -o pipefail; exit 3 | exit 4 | true; echo $?; exit 3 | true | true; echo $?`, "4\n3\n", "", 0},
 		{"previous status in every stage", `false; echo $? | { echo $?; cat; }`, "1\n1\n", "", 0},
