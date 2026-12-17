@@ -1,0 +1,111 @@
+package shell
+
+import (
+	"context"
+	"iter"
+	"regexp/syntax"
+	"strconv"
+)
+
+// Like ripgrep, use ordinary line counting when -U has no effect on the
+// pattern. Explicit text anchors still require the entire haystack.
+func (m *lineRegexp) needsWholeInput() bool {
+	for _, inst := range m.prog.Inst {
+		switch inst.Op {
+		case syntax.InstEmptyWidth:
+			if syntax.EmptyOp(inst.Arg)&(syntax.EmptyBeginText|syntax.EmptyEndText) != 0 {
+				return true
+			}
+		case syntax.InstRuneAny:
+			return true
+		case syntax.InstRune, syntax.InstRune1:
+			if inst.MatchRune('\n') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Merge the stream of non-overlapping match spans with the stream of
+// input lines. Hold one pending span, even for matches covering the whole
+// file. A match ending in a newline belongs to the preceding line.
+func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, data []byte, header string, printedGroup *bool, output func(string) error, found func() (bool, error)) (bool, error) {
+	flags := o.flags
+	summary := flags['c'] || flags['l'] || flags['L'] || flags['q']
+	if flags['v'] && summary {
+		// The multiline summary sink counts occurrences in the selected
+		// ranges. Inverted ranges contain no occurrences.
+		return false, nil
+	}
+	next, stop := iter.Pull2(pattern.matchOffsets(ctx, string(data)))
+	defer stop()
+	start, end, ok := next()
+	around := o.contextLines(data, printedGroup, header, output)
+	offset, groups, last := 0, 0, -2
+	for i, line := range splitSearchLines(data, "\n") {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		pos := offset
+		offset += len(line) + 1
+		hit := ok && start < offset
+		selected := hit != flags['v']
+		if selected && last+1 != i {
+			groups++
+		}
+		if o.maxCount >= 0 && groups > o.maxCount {
+			break
+		}
+		prefix := header
+		if selected {
+			if flags['n'] {
+				prefix += strconv.Itoa(i+1) + ":"
+			}
+			if o.showContext && !summary {
+				if err := around.before(ctx, i, pos, o.before); err != nil {
+					return false, err
+				}
+				around.after = o.after
+			}
+			last = i
+			if flags['v'] {
+				if stop, err := found(); stop || err != nil {
+					return stop, err
+				}
+			}
+		}
+		for ok && start < offset {
+			if !flags['v'] {
+				if start >= pos {
+					if stop, err := found(); stop || err != nil {
+						return stop, err
+					}
+				}
+				if flags['o'] && !summary {
+					lo, hi := max(start, pos), min(end, offset-1)
+					if hi > lo {
+						if err := output(prefix + string(data[lo:hi]) + "\n"); err != nil {
+							return false, err
+						}
+					}
+				}
+			}
+			if end > offset {
+				break
+			}
+			start, end, ok = next()
+		}
+		if selected && !summary && (!flags['o'] || flags['v']) {
+			if err := output(prefix + string(line) + "\n"); err != nil {
+				return false, err
+			}
+		} else if !selected && around.after > 0 {
+			around.after--
+			if err := around.line(i, line); err != nil {
+				return false, err
+			}
+		}
+	}
+	return false, ctx.Err()
+}

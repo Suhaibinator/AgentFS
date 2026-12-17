@@ -26,7 +26,10 @@ const grepUsage = "Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help'
 
 var stopTextSearch = errors.New("search finished")
 
-var unsupportedRipgrepMultiline = errors.New("the regex contains a literal newline. Use multiple -e PATTERN options to search for alternatives on individual lines")
+var unsupportedRipgrepMultiline = errors.New(`the literal "\n" is not allowed in a regex
+
+Consider enabling multiline mode with the --multiline flag (or -U for short).
+When multiline mode is enabled, new line characters can be matched.`)
 
 var utf8ByteOrderMark = []byte{0xef, 0xbb, 0xbf}
 
@@ -76,6 +79,8 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -F, --fixed-strings      Match literal strings
   -a, --text               Search text containing NUL bytes
   -o, --only-matching      Print each match on its own line
+  -U, --multiline          Allow matches to cross line boundaries
+      --multiline-dotall   Let . match newlines in multiline mode
   -S, --smart-case         Ignore case unless a pattern contains uppercase
   -i, --ignore-case        Ignore case
   -s, --case-sensitive     Match case (default)
@@ -147,7 +152,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if options.files {
 		// A file listing has no pattern and never reads candidate contents.
 	} else if ripgrep {
-		pattern, err := ripgrepPattern(options.patterns, flags['F'])
+		pattern, err := ripgrepPattern(options.patterns, flags['F'], flags['U'])
 		if err != nil {
 			return failure(err)
 		}
@@ -191,7 +196,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	for _, pattern := range expressions {
 		if flags['x'] {
 			pattern = "^(?:" + pattern + ")$"
-		} else if flags['w'] && needPositions {
+		} else if flags['w'] && (needPositions || flags['U']) {
 			pattern = wordMarker(previousNonWordAssertion, 0) + "(?:" + pattern + ")" + wordMarker(nextNonWordAssertion, 0)
 		} else if flags['w'] {
 			word := "[:alnum:]_"
@@ -208,7 +213,13 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if flags['i'] {
 				pattern = "(?i)" + pattern
 			}
-			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, false, needPositions)
+			if flags['U'] {
+				pattern = "(?m)" + pattern
+				if options.dotall {
+					pattern = "(?s)" + pattern
+				}
+			}
+			compiled, err = compileLineRegexpMode(pattern, unicodeWordRune, false, false, needPositions || flags['U'])
 		} else if utf8Locale {
 			compiled, err = compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true, needPositions)
 		} else {
@@ -232,6 +243,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			literal = []byte(prefix)
 		}
 	}
+	multiline := flags['U'] && !options.files && patterns[0].needsWholeInput()
 	paths := options.paths
 	recursive := ripgrep || flags['r']
 	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin || options.files) {
@@ -318,6 +330,29 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				return output(header + strconv.Itoa(count) + "\n")
 			}
 			return nil
+		}
+		if multiline {
+			if mode == binaryQuit {
+				return nil
+			}
+			report := found
+			if mode == binaryConvert && !flags['c'] {
+				report = func() (bool, error) {
+					if stop, err := found(); stop || err != nil {
+						return stop, err
+					}
+					prefix := ""
+					if header != "" {
+						prefix = name + ": "
+					}
+					return true, output(fmt.Sprintf("%sbinary file matches (found \"\\0\" byte around offset %d)\n", prefix, nul))
+				}
+			}
+			stop, err := options.searchMultiline(ctx, patterns[0], data, header, &printedGroup, output, report)
+			if stop || err != nil {
+				return err
+			}
+			return finish()
 		}
 		if mode == binaryGrep {
 			if flags['I'] {

@@ -9,6 +9,7 @@ import (
 )
 
 type textSearch struct {
+	dotall                               bool
 	grepFilters                          grepFilters
 	files, typeList, reverse, binary     bool
 	follow, singleThread                 bool
@@ -203,9 +204,19 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			}
 			options.help = true
 			continue
-		case "--multiline", "--multiline-dotall":
+		case "--multiline":
 			if ripgrep {
-				return options, errors.New("multiline search is unsupported. Use multiple -e PATTERN options to search for alternatives on individual lines")
+				arg = "-U"
+			}
+		case "--no-multiline":
+			if ripgrep {
+				delete(options.flags, 'U')
+				continue
+			}
+		case "--multiline-dotall", "--no-multiline-dotall":
+			if ripgrep {
+				options.dotall = arg == "--multiline-dotall"
+				continue
 			}
 		case "--recursive":
 			if !ripgrep {
@@ -318,8 +329,6 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 						options.binary = true
 					}
 					continue
-				case 'U':
-					return options, errors.New("multiline search is unsupported. Use multiple -e PATTERN options to search for alternatives on individual lines")
 				case 'h':
 					options.help = true
 					continue

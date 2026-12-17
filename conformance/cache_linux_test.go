@@ -116,3 +116,40 @@ func TestLinuxCacheBetweenCalls(t *testing.T) {
 		"cat <fresh; set -o pipefail; rg -n private . | sort; ls -1",
 	}})
 }
+
+func TestLinuxCacheMultiline(t *testing.T) {
+	for _, script := range []string{
+		`rg 'a\nb' multi`,
+		`rg -Un 'a\nb' multi`,
+		`rg --multiline -oHn 'a\nb|beta' multi`,
+		`rg -Un '^alpha\nbeta' multi`,
+		`rg -Un -x 'alpha\nbeta' multi`,
+		`rg -Un -w 'alpha\nbeta' multi`,
+		`rg -Un -m1 'alpha\nbeta' multi`,
+		`rg -Un -C1 'a\nb' multi`,
+		`rg -Unv 'a\nb' multi`,
+		`rg -Uc 'a\nb|beta' multi`,
+		`rg -Uvc 'a\nb' multi`,
+		`rg -Uc 'a' multi`,
+		`rg -U --count-matches 'a' multi`,
+		`rg -U --multiline-dotall -n 'alpha.*beta' multi`,
+		`rg -U -n '(?s)alpha.*?beta' multi`,
+		`rg -U -o '\n' multi`,
+		`rg -U -n '\n' multi`,
+		`rg -U -n 'alpha\n' multi`,
+		`rg -U --no-multiline 'a\nb' multi`,
+		`rg -U -q 'a\nb' multi`,
+		`rg -U -l 'a\nb' multi`,
+		`rg -Un --sort path 'a\nb' .`,
+		`rg -Un 'a\nb' multi-bin`,
+		`printf 'line1\nline2\n' | rg -Un '1\nline'`,
+		"rg -UnF 'alpha\nbeta' multi",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "multi", data: "foo start\nalpha\nbeta test beta\ngamma\nalpha\nbeta\nlast\n"},
+				{name: "multi-bin", data: "alpha\nbeta\x00end"},
+			}})
+		})
+	}
+}

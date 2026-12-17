@@ -103,7 +103,7 @@ func TestUnsupportedCommandOptions(t *testing.T) {
 func TestRipgrepNewlinePatternStatus(t *testing.T) {
 	t.Run("escaped newline", func(t *testing.T) {
 		script := `rg -e '\x0A' b.txt`
-		requireShellRejection(t, script, 2, "newline", "-e PATTERN")
+		requireShellRejection(t, script, 2, "literal", "--multiline")
 		compare(t, script+`
 echo "$?"`)
 	})

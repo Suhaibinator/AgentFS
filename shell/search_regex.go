@@ -13,7 +13,7 @@ import (
 
 var ripgrepPatternTooLarge = fmt.Errorf("search patterns exceed %d bytes after translation. Run smaller searches separately", maxExpansionBytes)
 
-func ripgrepPattern(patterns []string, fixed bool) (string, error) {
+func ripgrepPattern(patterns []string, fixed, multiline bool) (string, error) {
 	remaining := maxExpansionBytes
 	alternatives := make([]string, 0, len(patterns))
 	for _, pattern := range patterns {
@@ -41,7 +41,7 @@ func ripgrepPattern(patterns []string, fixed bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w. Use -F to search for literal text", err)
 	}
-	if containsNewlineLiteral(parsed) {
+	if !multiline && containsNewlineLiteral(parsed) {
 		return "", unsupportedRipgrepMultiline
 	}
 	return pattern, nil

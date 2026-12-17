@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"regexp"
 	"regexp/syntax"
 	"slices"
@@ -201,43 +202,54 @@ func (m *lineRegexp) Match(b []byte) bool {
 // input. Keeping the whole line in the VM preserves anchors and word borders
 // while advancing past each match.
 func (m *lineRegexp) visitMatches(ctx context.Context, input string, visit func(int, int) error) error {
-	var offsets []int
-	if m.byteMode {
-		input, offsets = regexpByteInput(input, true)
-	}
-	useVM := m.useVM(input) || slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
-		return inst.Op == syntax.InstEmptyWidth
-	})
-	for pos, previousEnd := 0, -1; pos <= len(input); {
-		if err := ctx.Err(); err != nil {
+	for start, end := range m.matchOffsets(ctx, input) {
+		if err := visit(start, end); err != nil {
 			return err
 		}
-		var match []int
-		if useVM {
-			match = m.exec(input, pos, true)
-		} else if match = m.re.FindStringIndex(input[pos:]); match != nil {
-			match[0] += pos
-			match[1] += pos
+	}
+	return ctx.Err()
+}
+
+func (m *lineRegexp) matchOffsets(ctx context.Context, text string) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		input := text
+		var offsets []int
+		if m.byteMode {
+			input, offsets = regexpByteInput(input, true)
 		}
-		if match == nil {
-			return nil
-		}
-		start, end := match[0], match[1]
-		if start != end || end != previousEnd {
-			if offsets != nil {
-				start, end = offsets[start], offsets[end]
+		useVM := m.useVM(input) || slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
+			return inst.Op == syntax.InstEmptyWidth
+		})
+		for pos, previousEnd := 0, -1; pos <= len(input); {
+			if err := ctx.Err(); err != nil {
+				return
 			}
-			if err := visit(start, end); err != nil {
-				return err
+			var match []int
+			if useVM {
+				match = m.exec(input, pos, true)
+			} else if match = m.re.FindStringIndex(input[pos:]); match != nil {
+				match[0] += pos
+				match[1] += pos
 			}
-		}
-		pos, previousEnd = match[1], match[1]
-		if match[0] == match[1] {
-			_, width := utf8.DecodeRuneInString(input[pos:])
-			pos += max(width, 1)
+			if match == nil {
+				return
+			}
+			start, end := match[0], match[1]
+			if start != end || end != previousEnd {
+				if offsets != nil {
+					start, end = offsets[start], offsets[end]
+				}
+				if !yield(start, end) {
+					return
+				}
+			}
+			pos, previousEnd = match[1], match[1]
+			if match[0] == match[1] {
+				_, width := utf8.DecodeRuneInString(input[pos:])
+				pos += max(width, 1)
+			}
 		}
 	}
-	return nil
 }
 
 // FindAllSubmatchIndex follows regexp.Regexp.FindAllSubmatchIndex.
