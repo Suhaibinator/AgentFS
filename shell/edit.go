@@ -30,8 +30,15 @@ func atomicEdit(c *Call, edit func() error) error {
 	staged.State = original.State.Clone()
 	c.FS = &staged
 	defer func() { c.FS = original }()
+	if c.shell != nil && len(c.shell.inputs) != 0 {
+		c.inputTransfers = make(map[*fileInput]string)
+		defer func() { c.inputTransfers = nil }()
+	}
 	if err := edit(); err != nil {
 		return err
+	}
+	if c.inputTransfers != nil {
+		c.commitInputTransfers(original.State, staged.State)
 	}
 	*original.State = *staged.State
 	return nil
@@ -244,6 +251,7 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, source, display str
 		defer func() {
 			if err == nil {
 				c.FS.PreserveModTime(source, target)
+				c.transferInputs(source, target)
 			}
 		}()
 	}
@@ -280,6 +288,7 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, source, display str
 			// the destination's mode, even with -f. Only an unsuccessful
 			// open causes -f to unlink and recreate the entry.
 			if !existing.Mode.IsRegular() || existing.Mode.Perm()&0200 != 0 {
+				c.transferInputs(target, target)
 				return c.FS.WriteFile(ctx, target, data)
 			}
 			if !o.force {
