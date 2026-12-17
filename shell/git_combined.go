@@ -42,10 +42,11 @@ type gitCombinedLine struct {
 
 // gitCombinedPath is one path that differs from every parent of a merge.
 type gitCombinedPath struct {
-	path    string
-	result  gitFile
-	parents []gitFile
-	added   []bool
+	diffMode gitDiffMode
+	path     string
+	result   gitFile
+	parents  []gitFile
+	added    []bool
 }
 
 // showCombined prints the dense combined diff of a merge commit: for each path
@@ -89,7 +90,13 @@ func (r gitRepo) showCombined(ctx context.Context, parents []string, id string) 
 	// Unlike other commits, a merge ends its message with a blank line even
 	// when no patch follows.
 	out := bytes.NewBufferString("\n")
+	attrs := r.diffAttributes()
 	for _, p := range paths {
+		mode, err := attrs.mode(ctx, p.path)
+		if err != nil {
+			return err
+		}
+		p.diffMode = mode
 		gitCombinedPatch(out, p)
 	}
 	_, err := r.call.Stdout.Write(out.Bytes())
@@ -108,10 +115,10 @@ func gitCombinedMode(file gitFile) string {
 func gitCombinedPatch(out io.Writer, p gitCombinedPath) {
 	n := len(p.parents)
 	modeDiffers := false
-	binary := gitBinary(p.result.data)
+	binary := p.diffMode.binary(p.result.data)
 	for _, parent := range p.parents {
 		modeDiffers = modeDiffers || gitCombinedMode(parent) != gitCombinedMode(p.result)
-		binary = binary || gitBinary(parent.data)
+		binary = binary || p.diffMode.binary(parent.data)
 	}
 	deleted := !p.result.found
 	added := !deleted && !slices.Contains(p.added, false)

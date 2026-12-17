@@ -33,13 +33,16 @@ func (r gitRepo) diff(ctx context.Context, cached bool) error {
 		}
 		return r.printPatches(ctx, r.call.Stdout, deltas)
 	}
+	attrs := r.diffAttributes()
 	for _, p := range gitPaths(r.candidates(r.root)) {
 		_, index, work, err := r.files(ctx, p)
 		if err != nil {
 			return err
 		}
 		if index.found {
-			gitPatch(r.call.Stdout, r.relative(p), index, work)
+			if err := attrs.patch(ctx, r.call.Stdout, gitDelta{path: r.relative(p), old: index, new: work}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -433,8 +436,23 @@ func (r gitRepo) treeDeltas(ctx context.Context, parent, commit, dir string, del
 	return nil
 }
 
-func gitPatch(out io.Writer, p string, old, new gitFile) {
-	gitPatchDelta(out, gitDelta{path: p, old: old, new: new})
+func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitDelta) error {
+	if delta.from == "" && gitChange(delta.old, delta.new) == ' ' {
+		return nil
+	}
+	after, err := a.mode(ctx, delta.path)
+	if err != nil {
+		return err
+	}
+	before := after
+	if delta.from != "" {
+		before, err = a.mode(ctx, delta.from)
+		if err != nil {
+			return err
+		}
+	}
+	gitPatchDelta(out, delta, before, after)
+	return nil
 }
 
 // printPatches prints the changes between two snapshots, given as deltas
@@ -444,13 +462,16 @@ func (r gitRepo) printPatches(ctx context.Context, out io.Writer, deltas []gitDe
 	if err != nil {
 		return err
 	}
+	attrs := r.diffAttributes()
 	for _, delta := range deltas {
-		gitPatchDelta(out, delta)
+		if err := attrs.patch(ctx, out, delta); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func gitPatchDelta(out io.Writer, delta gitDelta) {
+func gitPatchDelta(out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode) {
 	p, old, new := delta.path, delta.old, delta.new
 	change := gitChange(old, new)
 	if delta.from != "" {
@@ -460,8 +481,8 @@ func gitPatchDelta(out io.Writer, delta gitDelta) {
 		return
 	}
 	if change == 'T' {
-		gitPatch(out, p, old, gitFile{})
-		gitPatch(out, p, gitFile{}, new)
+		gitPatchDelta(out, gitDelta{path: p, old: old}, oldMode, newMode)
+		gitPatchDelta(out, gitDelta{path: p, new: new}, oldMode, newMode)
 		return
 	}
 	from := p
@@ -488,7 +509,7 @@ func gitPatchDelta(out io.Writer, delta gitDelta) {
 	if bytes.Equal(old.data, new.data) {
 		return
 	}
-	if gitBinary(old.data) || gitBinary(new.data) {
+	if old.found && oldMode.binary(old.data) || new.found && newMode.binary(new.data) {
 		fmt.Fprintf(out, "Binary files %s and %s differ\n", a, b)
 		return
 	}

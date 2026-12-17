@@ -4,6 +4,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/Suhaibinator/AgentFS/scm"
 )
 
 func TestLinuxCacheGitStatusAndLog(t *testing.T) {
@@ -83,5 +85,49 @@ func TestLinuxGitRevisionPrecedence(t *testing.T) {
 	g.compareExit("commit", "commit", "-m", "pending")
 	for _, ref := range []string{"HEAD", "main", "refs/heads/main", "heads/main", "tags/main"} {
 		show(ref)
+	}
+}
+
+func TestLinuxCacheGitDiffAttributes(t *testing.T) {
+	const edits = "echo changed >>a.txt; git diff | grep -aE '^(Binary files|[+]changed)'; git add a.txt; git diff --cached | grep -aE '^(Binary files|[+]changed)'"
+	for _, script := range []string{
+		"echo 'a.txt -diff' >.gitattributes; " + edits,
+		"echo '*.txt binary' >.gitattributes; " + edits,
+		"echo '/a.txt diff -diff' >.gitattributes; " + edits,
+		"echo '*.txt -diff' >.gitattributes; echo 'a.txt !diff' >>.gitattributes; " + edits,
+		"echo 'a.txt -diff' >.gitattributes; git add .gitattributes; rm .gitattributes; " + edits,
+		"echo 'a.txt -diff' >.gitattributes; git add .gitattributes; echo 'a.txt diff' >.gitattributes; " + edits,
+		"echo '* -diff' >.gitattributes; echo 'a.txt diff' >dir/.gitattributes; cd dir; " + edits,
+		"echo '/a.txt -diff' >.gitattributes; cd dir; " + edits,
+		"echo '**/a.txt -diff' >.gitattributes; cd dir; " + edits,
+		"echo 'dir/*.txt -diff' >.gitattributes; cd dir; " + edits,
+		"echo '* -diff' >.gitattributes; echo 'a.txt diff=other' >>.gitattributes; " + edits,
+		"echo '\"two words\" -diff' >.gitattributes; echo changed >>'two words'; git diff | grep 'Binary files'",
+		"echo 'sample diff' >.gitattributes; echo changed >>sample; git diff | grep -aE '^(Binary files|[+]changed)'",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, linuxGit: true, prime: true, script: script,
+				files: []extraFile{{name: "sample", data: "binary\x00\n"}}})
+		})
+	}
+}
+
+func TestLinuxGitShowAttributes(t *testing.T) {
+	for _, kind := range []string{"commit", "merge"} {
+		t.Run(kind, func(t *testing.T) {
+			g := newGitOracle(t)
+			if kind == "merge" {
+				change := func(text string) []scm.Change {
+					return []scm.Change{{Path: "anchor", Data: []byte(text)}}
+				}
+				g.merge(change("main\n"), change("feature\n"), change("resolved\n"))
+			} else {
+				g.publish("second", map[string]string{"anchor": "second\n"})
+			}
+			for _, attr := range []string{"-diff", "diff"} {
+				g.write(".gitattributes", "anchor "+attr+"\n", 0644)
+				g.compare(attr, gitMergeText, "show", "HEAD")
+			}
+		})
 	}
 }
