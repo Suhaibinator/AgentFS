@@ -304,7 +304,9 @@ func sedRegexp(value string, dialect posixDialect) (*lineRegexp, error) {
 	if err != nil {
 		return nil, err
 	}
-	pattern, err := compilePOSIXLineRegexp(translated, dialect.unicodeClasses)
+	// An earlier substitution can insert newlines into the pattern
+	// space. GNU sed's dot matches them along with other characters.
+	pattern, err := compilePOSIXLineRegexp("(?s)"+translated, dialect.unicodeClasses)
 	if err == nil {
 		pattern.Longest()
 	}

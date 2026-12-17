@@ -788,11 +788,15 @@ func (t *posixTranslator) escape(i int) (int, error) {
 			t.atom(`[^0-9A-Za-z_]`)
 		}
 		return i + 1, nil
-	case 's':
-		t.atom(`[\t\n\v\f\r ]`)
-		return i + 1, nil
-	case 'S':
-		t.atom(`[^\t\n\v\f\r ]`)
+	case 's', 'S':
+		class := "[:space:]"
+		if t.dialect.unicodeClasses {
+			class = unicodePOSIXClasses["space"]
+		}
+		if c == 'S' {
+			class = "^" + class
+		}
+		t.atom("[" + class + "]")
 		return i + 1, nil
 	}
 	if t.dialect.sed && !strings.ContainsRune("dox", rune(c)) {
