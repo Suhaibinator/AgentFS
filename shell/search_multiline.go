@@ -89,7 +89,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 				if flags['o'] && !summary {
 					lo, hi := max(start, pos), min(end, offset-1)
 					if hi > lo {
-						if err := output(o.matchPrefix(header, i, column, start) + string(data[lo:hi]) + "\n"); err != nil {
+						if err := output(o.matchPrefix(header, i, column, start) + o.matchBody(string(data[lo:hi])) + "\n"); err != nil {
 							return false, err
 						}
 					}
@@ -101,7 +101,7 @@ func (o *textSearch) searchMultiline(ctx context.Context, pattern *lineRegexp, d
 			start, end, ok = next()
 		}
 		if selected && !summary && (!flags['o'] || flags['v']) {
-			if err := output(prefix + string(line) + "\n"); err != nil {
+			if err := output(prefix + o.lineBody(string(line), offset <= len(data), false) + "\n"); err != nil {
 				return false, err
 			}
 		} else if !selected && !summary && (around.after > 0 || o.passthru) {

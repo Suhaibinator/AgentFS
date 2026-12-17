@@ -3,6 +3,8 @@ package shell
 import (
 	"context"
 	"strconv"
+
+	"github.com/rivo/uniseg"
 )
 
 // Column numbers and byte offsets are in bytes, even in UTF-8 mode.
@@ -20,15 +22,27 @@ func (o *textSearch) matchPrefix(header string, line, column, offset int) string
 	return header
 }
 
-func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep bool, output func(string) error) (bool, error) {
+func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, output func(string) error) (bool, error) {
 	printed := false
+	whole := text
+	if !o.flags['o'] && o.tooLong(text, terminated) {
+		// Count once even if --vimgrep will repeat the line for every match.
+		preview := o.linePreview(text)
+		count := 0
+		for start := range pattern.matchOffsets(ctx, text) {
+			if start >= len(preview) {
+				count++
+			}
+		}
+		whole = o.omission(preview, false, count)
+	}
 	for start, end := range pattern.matchOffsets(ctx, text) {
 		if start == end && !ripgrep {
 			continue
 		}
-		body, pos := text, offset
+		body, pos := whole, offset
 		if o.flags['o'] {
-			body = text[start:end]
+			body = o.matchBody(text[start:end])
 			pos += start
 		}
 		printed = true
@@ -58,4 +72,57 @@ func headingOutput(write func(string) error, name string, previous *bool) func(s
 		}
 		return write(value)
 	}
+}
+
+// Ripgrep tests the byte length of the original record (including its
+// terminator) but prints a preview in extended grapheme clusters. -o
+// formats just the matched bytes, without the input terminator.
+func (o *textSearch) tooLong(text string, terminated bool) bool {
+	return o.maxColumns > 0 && (len(text) > o.maxColumns || terminated && len(text) == o.maxColumns)
+}
+
+func (o *textSearch) linePreview(text string) string {
+	if !o.preview {
+		return ""
+	}
+	rest, state := text, -1
+	for i := 0; i < o.maxColumns && rest != ""; i++ {
+		_, rest, _, state = uniseg.FirstGraphemeClusterInString(rest, state)
+	}
+	return text[:len(text)-len(rest)]
+}
+
+// A negative count indicates that this output mode does not collect match
+// positions. Ripgrep uses different messages when positions are available.
+func (o *textSearch) omission(preview string, contextLine bool, count int) string {
+	if o.preview {
+		if count < 0 {
+			return preview + " [... omitted end of long line]"
+		}
+		if count == 1 {
+			return preview + " [... 1 more match]"
+		}
+		return preview + " [... " + strconv.Itoa(count) + " more matches]"
+	}
+	if contextLine {
+		return "[Omitted long context line]"
+	}
+	if count >= 0 {
+		return "[Omitted long line with " + strconv.Itoa(count) + " matches]"
+	}
+	return "[Omitted long matching line]"
+}
+
+func (o *textSearch) lineBody(text string, terminated, contextLine bool) string {
+	if !o.tooLong(text, terminated) {
+		return text
+	}
+	return o.omission(o.linePreview(text), contextLine, -1)
+}
+
+func (o *textSearch) matchBody(text string) string {
+	if o.preview && o.tooLong(text, false) {
+		return o.omission(o.linePreview(text), false, 0)
+	}
+	return o.lineBody(text, false, false)
 }

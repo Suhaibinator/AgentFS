@@ -233,7 +233,7 @@ Each command implements a subset of the corresponding Unix utility's options. `g
 
 Both tools accept `-e PATTERN` and `-f FILE` in argument order, including `-f -` to read patterns from standard input. Use `grep -r --include='*.go' --exclude-dir=vendor` to filter recursive searches and `grep -I` to skip binary files. Both `grep -L` and `rg --files-without-match` print files without a match. GNU grep bases its exit status on finding a match, while ripgrep bases it on listing a path.
 
-Use `rg --column` for one-based byte columns, `--vimgrep` for one location per match and `--heading` to group output by file. Both tools support `-b` for zero-based byte offsets.
+Use `rg --column` for one-based byte columns, `--vimgrep` for one location per match and `--heading` to group output by file. Both tools support `-b` for zero-based byte offsets. Use `rg -M 200` to omit long lines or add `--max-columns-preview` to keep their beginning. Previews preserve Unicode grapheme clusters.
 
 Use `rg --files` to list candidate paths, `-g` or `--iglob` for path overrides, `-t` and `-T` for file types, `--sort path` for deterministic traversal, `-d` for a depth bound, and `--max-filesize 1M` to skip large files encountered during traversal. Use `--passthru` to show nonmatching lines as context. The built-in file type table is generated from [ripgrep 14.1.1](https://github.com/BurntSushi/ripgrep/tree/14.1.1) (Unlicense or MIT) using `rg --type-list` in the Linux reference image. `grep` and `rg` support `-A`, `-B`, `-C` and `-m` for context lines and per-file match limits.
 

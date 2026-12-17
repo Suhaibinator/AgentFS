@@ -295,3 +295,26 @@ func TestLinuxCacheSearchLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheLongLines(t *testing.T) {
+	for _, script := range []string{
+		"rg -nM5 alpha lines", "rg --max-columns=5 -B1 -A1 alpha lines",
+		"rg -M0 -n alpha lines", "rg -M3 -n -o alpha lines",
+		"rg -M5 -n -o alpha lines", "rg -nM5 --column alpha lines",
+		"rg --vimgrep -M5 alpha lines", "rg -M5 --column --max-columns-preview alpha lines",
+		"rg -M3 --max-columns-preview -o alpha lines", "rg -M3 --max-columns-preview --column beta lines",
+		"rg -nM3 --max-columns-preview --passthru alpha lines",
+		"rg -nM1 --max-columns-preview . lines",
+		"rg -nM1 --max-columns-preview --no-max-columns-preview . lines",
+		"rg -nM3 --max-columns-preview -C2 alpha lines",
+		"rg -nM3 --max-columns-preview -v alpha lines",
+		"rg -nUM3 'alpha\\nend' lines", "rg -onUM3 'alpha\\nend' lines",
+		"rg -Mbad alpha lines",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "lines", data: "e\u0301😆xxü\nalpha beta alpha\n👩‍🔬science\nalpha\nend\nalpha"},
+			}})
+		})
+	}
+}

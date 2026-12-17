@@ -32,6 +32,8 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
        rg [OPTIONS] -e PATTERN ... [PATH ...]
 
       --files              List candidate file paths
+  -M, --max-columns N      Omit long lines
+      --max-columns-preview  Show the beginning of omitted lines
       --max-filesize SIZE  Skip larger files during recursive traversal
       --passthru           Print nonmatches as context
   -g, --glob GLOB          Include or exclude paths

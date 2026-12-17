@@ -14,6 +14,8 @@ type globArgument struct {
 }
 
 type textSearch struct {
+	maxColumns int
+	preview bool
 	maxFileSize                          *uint64
 	passthru                             bool
 	ignoreDiagnostic                     func(string, bool) error
@@ -98,7 +100,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 		for i := 1; i < len(arg); i++ {
 			flag := arg[i]
-			if strings.IndexByte("efABCm", flag) >= 0 || ripgrep && strings.IndexByte("gtTdjE", flag) >= 0 {
+			if strings.IndexByte("efABCm", flag) >= 0 || ripgrep && strings.IndexByte("gtTdjEM", flag) >= 0 {
 				name := "-" + string(flag)
 				value := arg[i+1:]
 				if value == "" {
@@ -230,6 +232,8 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 		return true
 	}
 	switch arg {
+	case "--max-columns-preview", "--no-max-columns-preview":
+		o.preview = arg == "--max-columns-preview"
 	case "--no-context-separator":
 		o.groupSeparator = ""
 	case "--no-encoding":
@@ -415,7 +419,7 @@ var grepValueFlags = map[string]byte{
 }
 
 var ripgrepValueFlags = map[string]byte{
-	"--max-filesize": 'Z', "--ignore-file": 'X', "--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
+	"--max-columns": 'M', "--max-filesize": 'Z', "--ignore-file": 'X', "--context-separator": ':', "--encoding": 'E', "--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd',
 	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K',
 }
 
@@ -501,6 +505,8 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		options.after = n
 	case 'C':
 		*contextLines = n
+	case 'M':
+		options.maxColumns = n
 	case 'm':
 		options.maxCount = n
 	case 'j':

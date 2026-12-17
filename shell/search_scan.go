@@ -241,7 +241,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				continue
 			}
 			if s.needPositions {
-				wrote, err := options.printMatches(ctx, s.patterns[0], string(line), header, i, start, s.ripgrep, output)
+				wrote, err := options.printMatches(ctx, s.patterns[0], string(line), header, i, start, s.ripgrep, offset <= len(text), output)
 				printed = printed || wrote
 				if err != nil {
 					return printed, true, err
@@ -252,7 +252,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				continue // GNU grep selects inverted lines without printing their text.
 			}
 			printed = true
-			if err := output(options.matchPrefix(header, i, -1, start) + string(line) + "\n"); err != nil {
+			if err := output(options.matchPrefix(header, i, -1, start) + options.lineBody(string(line), offset <= len(text), false) + "\n"); err != nil {
 				return printed, true, err
 			}
 		}

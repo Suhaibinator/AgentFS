@@ -11,6 +11,7 @@ import (
 // A huge -B value never causes a proportional allocation. The group marker
 // spans inputs, but the cursor and pending after-context belong to one file.
 type contextLines struct {
+	options           *textSearch
 	data              []byte
 	last, after       int
 	printed           *bool
@@ -28,7 +29,7 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 		prefix += strconv.Itoa(offset) + "-"
 	}
 	c.last = i
-	return c.output(prefix + string(b) + "\n")
+	return c.output(prefix + c.options.lineBody(string(b), offset+len(b) < len(c.data), true) + "\n")
 }
 
 func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
@@ -59,9 +60,9 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 	return nil
 }
 
-func (o textSearch) contextLines(data []byte, printed *bool, header string, output func(string) error) contextLines {
+func (o *textSearch) contextLines(data []byte, printed *bool, header string, output func(string) error) contextLines {
 	if header != "" {
 		header = strings.TrimSuffix(header, ":") + "-"
 	}
-	return contextLines{data: data, last: -1, printed: printed, header: header, separator: o.groupSeparator, numbers: o.flags['n'], offsets: o.flags['b'], output: output}
+	return contextLines{options: o, data: data, last: -1, printed: printed, header: header, separator: o.groupSeparator, numbers: o.flags['n'], offsets: o.flags['b'], output: output}
 }
