@@ -169,6 +169,12 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 	if len(paths) < 2 {
 		return usageErrorf("a source and destination are required")
 	}
+	for _, name := range paths {
+		if name == "" {
+			return usageErrorf("empty path")
+		}
+	}
+	mode := copyOptions{recursive: move || options['r'] || options['R'], move: move, force: options['f']}
 	destinationName := paths[len(paths)-1]
 	destination := c.FS.Abs(destinationName)
 	requireDirectory := strings.HasSuffix(destinationName, "/") || path.Base(destinationName) == "."
@@ -202,17 +208,20 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 				return fmt.Errorf("destination %q must be a directory", destinationName)
 			}
 			source := c.FS.Abs(name)
-			target := destination
-			if isDir && leaf != "." {
-				target = path.Join(destination, path.Base(source))
+			// Diagnostics use the caller's spelling, while all boundary
+			// checks compare canonical paths in the virtual workspace.
+			display := destinationName
+			if isDir {
+				display = strings.TrimSuffix(display, "/") + "/" + leaf
 			}
+			target := c.FS.Abs(display)
 			if source == target {
 				return fmt.Errorf("%q and %q are the same path", source, target)
 			}
 			if strings.HasPrefix(target+"/", strings.TrimSuffix(source, "/")+"/") {
 				return fmt.Errorf("cannot copy %q into %q", source, target)
 			}
-			if err := copyEntry(ctx, c, source, target, entry, move || options['r'] || options['R'], move); err != nil {
+			if err := mode.copyEntry(ctx, c, source, display, entry); err != nil {
 				return err
 			}
 			if move {
@@ -225,8 +234,13 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 	})
 }
 
-func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.Entry, recursive, move bool) (err error) {
-	if move {
+type copyOptions struct {
+	recursive, move, force bool
+}
+
+func (o copyOptions) copyEntry(ctx context.Context, c *Call, source, display string, entry scm.Entry) (err error) {
+	target := c.FS.Abs(display)
+	if o.move {
 		defer func() {
 			if err == nil {
 				c.FS.PreserveModTime(source, target)
@@ -241,15 +255,15 @@ func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.En
 	// Without -R, cp reads a character device such as /dev/null as a file
 	// and writes the data it reads, and it writes into an existing device
 	// as it does into an existing file.
-	contents := entry.Mode.IsRegular() || isCharDevice(entry.Mode) && !recursive
+	contents := entry.Mode.IsRegular() || isCharDevice(entry.Mode) && !o.recursive
 	if targetExists && existing.Mode.Type() != entry.Mode.Type() {
 		switch {
-		case contents && !move && (existing.Mode.IsRegular() || isCharDevice(existing.Mode)):
-		case move && entry.Mode.IsRegular() && existing.Mode.Type() == fs.ModeSymlink:
+		case contents && !o.move && (existing.Mode.IsRegular() || isCharDevice(existing.Mode)):
+		case o.move && entry.Mode.IsRegular() && existing.Mode.Type() == fs.ModeSymlink:
 			if err := c.FS.Remove(ctx, target, false); err != nil {
 				return err
 			}
-		case recursive && entry.Mode.Type() == fs.ModeSymlink && existing.Mode.IsRegular():
+		case o.recursive && entry.Mode.Type() == fs.ModeSymlink && existing.Mode.IsRegular():
 			// WriteLink replaces the target directory entry.
 		default:
 			return fmt.Errorf("cannot replace %q with a different file type", target)
@@ -261,23 +275,33 @@ func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.En
 		if err != nil {
 			return err
 		}
-		if targetExists && !move {
-			return c.FS.WriteFile(ctx, target, data)
+		if targetExists && !o.move {
+			// The session owns its files. An ordinary overwrite preserves
+			// the destination's mode, even with -f. Only an unsuccessful
+			// open causes -f to unlink and recreate the entry.
+			if !existing.Mode.IsRegular() || existing.Mode.Perm()&0200 != 0 {
+				return c.FS.WriteFile(ctx, target, data)
+			}
+			if !o.force {
+				return fmt.Errorf("cannot create regular file '%s': Permission denied", display)
+			}
+			if err := c.FS.Remove(ctx, target, false); err != nil {
+				return err
+			}
 		}
-		mode := entry.Mode
-		if !mode.IsRegular() {
-			// A new file takes the device's permissions less the 022 umask.
-			mode = mode.Perm() &^ 0o022
+		mode := entry.Mode.Perm()
+		if !o.move {
+			mode &^= 0o022 // default shell umask for newly created files
 		}
 		return c.FS.WriteFileMode(ctx, target, data, mode)
-	case entry.Mode.Type() == fs.ModeSymlink && recursive:
+	case entry.Mode.Type() == fs.ModeSymlink && o.recursive:
 		data, err := c.FS.ReadBlob(ctx, source)
 		if err != nil {
 			return err
 		}
 		return c.FS.WriteLink(ctx, target, data, entry.Mode)
-	case entry.Mode.IsDir() && recursive:
-		if targetExists && move {
+	case entry.Mode.IsDir() && o.recursive:
+		if targetExists && o.move {
 			children, err := c.FS.ReadDir(ctx, target)
 			if err != nil {
 				return err
@@ -296,7 +320,8 @@ func copyEntry(ctx context.Context, c *Call, source, target string, entry scm.En
 			return err
 		}
 		for _, child := range children {
-			if err := copyEntry(ctx, c, path.Join(source, child.Name), path.Join(target, child.Name), child, true, move); err != nil {
+			childTarget := strings.TrimSuffix(display, "/") + "/" + child.Name
+			if err := o.copyEntry(ctx, c, path.Join(source, child.Name), childTarget, child); err != nil {
 				return err
 			}
 		}

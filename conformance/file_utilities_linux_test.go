@@ -1,6 +1,9 @@
 package conformance
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestLinuxCacheFindUtilities(t *testing.T) {
 	for _, script := range []string{
@@ -43,6 +46,45 @@ func TestLinuxCacheMissingEditOperands(t *testing.T) {
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
+func TestLinuxCacheCopyModes(t *testing.T) {
+	for _, script := range []string{
+		"cp wide new", "cp -f wide new", "cp open-exe new",
+		"cp -r src copy", "cp -r src/. emptydir", "mv wide renamed",
+		"cp bin/exe wide", "cp -f bin/exe wide",
+		"mv bin/exe readonly", "cp readonly new",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script, files: []extraFile{
+				{name: "wide", mode: 0666, data: "editable\n"},
+				{name: "open-exe", mode: 0777, data: "run\n"},
+				{name: "src/child", mode: 0666, data: "child\n"},
+				{name: "readonly", mode: 0444, data: "old\n"},
+			}})
+		})
+	}
+}
+
+func TestLinuxCacheCopyReadOnly(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("copy permission oracle requires a non-root user")
+	}
+	for _, script := range []string{
+		"cp bin/exe readonly", "cp bin/exe ./readonly", "cp bin/exe dir",
+		"cp -f bin/exe readonly", "cp -f bin/exe dir", "cp -f wide readonly",
+		"cp -r bin/. dir", "cp -rf bin/. dir", "cp -r bin other", "cp -rf bin other",
+		"cp bin/exe readonly; cat readonly", "cp -f bin/exe readonly; cat readonly",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script, files: []extraFile{
+				{name: "wide", mode: 0666, data: "editable\n"},
+				{name: "readonly", mode: 0444, data: "old\n"},
+				{name: "dir/exe", mode: 0444, data: "old\n"},
+				{name: "other/bin/exe", mode: 0444, data: "old\n"},
+			}})
 		})
 	}
 }
