@@ -9,21 +9,26 @@ import (
 )
 
 type textSearch struct {
-	flags                   map[byte]bool
-	patterns                []string
-	paths                   []string
-	hidden                  bool
-	noIgnore                bool
-	help                    bool
-	countMatches            bool
-	includeZero             bool
-	before, after, maxCount int
-	showContext             bool
-	groupSeparator          string
+	files, typeList, reverse, binary     bool
+	noDot, noVCS, noParent, noRequireGit bool
+	unrestricted, maxDepth               int
+	globs                                fileRules
+	types                                []typeRule
+	flags                                map[byte]bool
+	patterns                             []string
+	paths                                []string
+	hidden                               bool
+	noIgnore                             bool
+	help                                 bool
+	countMatches                         bool
+	includeZero                          bool
+	before, after, maxCount              int
+	showContext                          bool
+	groupSeparator                       string
 }
 
 func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
-	options := textSearch{flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, groupSeparator: "--\n"}
+	options := textSearch{flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, maxDepth: -1, groupSeparator: "--\n"}
 	contextLines := -1
 	var operands []string
 	for len(args) > 0 {
@@ -34,7 +39,11 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			continue
 		}
 		long, value, attached := strings.Cut(arg, "=")
-		if flag := searchValueFlags[long]; flag != 0 {
+		flag := searchValueFlags[long]
+		if ripgrep && flag == 0 {
+			flag = ripgrepValueFlags[long]
+		}
+		if flag != 0 {
 			if !attached {
 				if len(args) == 0 {
 					return options, missingSearchValue(long, ripgrep)
@@ -62,6 +71,34 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 		if ripgrep {
 			switch arg {
+			case "--files":
+				options.files = true
+				continue
+			case "--type-list":
+				options.typeList = true
+				continue
+			case "--null":
+				arg = "-0"
+			case "--unrestricted":
+				arg = "-u"
+			case "--no-ignore-dot":
+				options.noDot = true
+				continue
+			case "--no-ignore-vcs":
+				options.noVCS = true
+				continue
+			case "--no-ignore-parent":
+				options.noParent = true
+				continue
+			case "--no-require-git":
+				options.noRequireGit = true
+				continue
+			case "--binary":
+				options.binary = true
+				continue
+			case "--no-binary":
+				options.binary = false
+				continue
 			case "--smart-case":
 				arg = "-S"
 			case "--no-line-number":
@@ -168,7 +205,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 		for i := 1; i < len(arg); i++ {
 			flag := arg[i]
-			if strings.IndexByte("eABCm", flag) >= 0 {
+			if strings.IndexByte("eABCm", flag) >= 0 || ripgrep && strings.IndexByte("gtTdj", flag) >= 0 {
 				name := "-" + string(flag)
 				value := arg[i+1:]
 				if value == "" {
@@ -184,7 +221,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			}
 			allowed := "aniFvclqHhxw"
 			if ripgrep {
-				allowed += "IsUSoN"
+				allowed += "IsUSoN0u."
 			} else {
 				allowed += "rREos"
 			}
@@ -205,6 +242,19 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			}
 			if ripgrep {
 				switch flag {
+				case '.':
+					options.hidden = true
+					continue
+				case 'u':
+					options.unrestricted++
+					options.noIgnore = true
+					if options.unrestricted >= 2 {
+						options.hidden = true
+					}
+					if options.unrestricted >= 3 {
+						options.binary = true
+					}
+					continue
 				case 'U':
 					return options, errors.New("multiline search is unsupported. Use multiple -e PATTERN options to search for alternatives on individual lines")
 				case 'h':
@@ -264,6 +314,10 @@ parsed:
 	if !ripgrep && options.flags['F'] && options.flags['E'] {
 		return options, errors.New("conflicting matcher options -F and -E. Use grep -F for fixed strings or grep -E for extended regular expressions")
 	}
+	if options.files || options.typeList {
+		options.paths = operands
+		return options, nil
+	}
 	if options.help {
 		return options, nil
 	}
@@ -315,6 +369,8 @@ func smartIgnoreCase(patterns []string, fixed bool) bool {
 
 var searchValueFlags = map[string]byte{"--regexp": 'e', "--before-context": 'B', "--after-context": 'A', "--context": 'C', "--max-count": 'm'}
 
+var ripgrepValueFlags = map[string]byte{"--glob": 'g', "--iglob": 'G', "--type": 't', "--type-not": 'T', "--max-depth": 'd', "--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K'}
+
 func missingSearchValue(name string, rg bool) error {
 	if rg {
 		return fmt.Errorf("missing value for flag %s: missing argument for option '%s'", name, name)
@@ -326,6 +382,24 @@ func missingSearchValue(name string, rg bool) error {
 }
 
 func (options *textSearch) setValue(flag byte, name, value string, rg bool, contextLines *int) error {
+	switch flag {
+	case 'g', 'G':
+		glob, negate := strings.CutPrefix(value, "!")
+		return options.globs.add(glob, !negate, flag == 'G')
+	case 't', 'T':
+		return options.addType(value, flag == 't')
+	case 'p', 'P':
+		if value != "path" && value != "none" {
+			return fmt.Errorf("unsupported sort key: %s", value)
+		}
+		options.reverse = flag == 'P' && value == "path"
+		return nil
+	case 'K':
+		if value != "auto" && value != "never" {
+			return fmt.Errorf("unsupported color mode: %s", value)
+		}
+		return nil
+	}
 	if flag == 'e' {
 		options.patterns = append(options.patterns, value)
 		return nil
@@ -349,6 +423,8 @@ func (options *textSearch) setValue(flag byte, name, value string, rg bool, cont
 		*contextLines = n
 	case 'm':
 		options.maxCount = n
+	case 'd':
+		options.maxDepth = n
 	}
 	return nil
 }

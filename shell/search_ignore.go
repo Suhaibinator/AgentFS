@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
@@ -91,11 +92,14 @@ func isIgnoreFile(entry scm.Entry) bool {
 // ripgrepIgnoreReadDir lists directories for a ripgrep traversal of target
 // and leaves out entries that ignore files in the directory or its parents
 // exclude. An explicit file argument never calls this reader.
-func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Context, string) ([]scm.Entry, error) {
+func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch) func(context.Context, string) ([]scm.Entry, error) {
 	gitDirs := make(map[string]bool)
 	type families [len(ignoreFileNames)][]ignoreRule
 	rules := make(map[string]families)
 	load := func(ctx context.Context, dir string, entries []scm.Entry) error {
+		if options.noIgnore {
+			return nil
+		}
 		_, _, mounted := filesystem.MountFor(dir)
 		byName := make(map[string]scm.Entry, len(entries))
 		for _, entry := range entries {
@@ -109,12 +113,15 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 			inherited = rules[path.Dir(dir)]
 		}
 		for index, name := range ignoreFileNames {
+			if name == ".gitignore" && options.noVCS || name != ".gitignore" && options.noDot {
+				continue
+			}
 			entry, ok := byName[name]
 			if !ok || !isIgnoreFile(entry) {
 				continue
 			}
 			if name == ".gitignore" {
-				isRepo := mounted
+				isRepo := mounted || options.noRequireGit
 				for parent := dir; !isRepo; parent = path.Dir(parent) {
 					isRepo = gitDirs[parent]
 					if parent == "/" {
@@ -143,7 +150,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 			return nil, err
 		}
 		abs := filesystem.Abs(dir)
-		if abs == root {
+		if abs == root && !options.noIgnore && !options.noParent {
 			// Ignore files in the parents of the search root also apply.
 			var ancestors []string
 			for parent := abs; parent != "/"; {
@@ -164,22 +171,15 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string) func(context.Contex
 			return nil, err
 		}
 		effective := rules[abs]
-		if !slices.ContainsFunc(effective[:], func(rules []ignoreRule) bool { return len(rules) > 0 }) {
-			return entries, nil
-		}
-		kept := make([]scm.Entry, 0, len(entries))
+		kept := entries[:0]
 		for _, entry := range entries {
 			name := path.Join(abs, entry.Name)
-			excluded := false
-			for _, family := range slices.Backward(effective[:]) {
-				if ignored, matched := ignoreDecision(family, name, entry.Mode.IsDir()); matched {
-					excluded = ignored
-					break
-				}
-			}
-			if !excluded {
+			if options.visible(filesystem.State.Cwd, name, entry.Mode.IsDir(), effective[:]) {
 				kept = append(kept, entry)
 			}
+		}
+		if options.reverse {
+			slices.Reverse(kept)
 		}
 		return kept, nil
 	}
@@ -283,9 +283,13 @@ func ignoreGlob(glob string) (string, error) {
 			i = end - 1
 		case c == '\\' && i+1 < len(glob):
 			i++
-			out.WriteString(regexp.QuoteMeta(string(glob[i])))
+			_, size := utf8.DecodeRuneInString(glob[i:])
+			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
+			i += size - 1
 		default:
-			out.WriteString(regexp.QuoteMeta(string(c)))
+			_, size := utf8.DecodeRuneInString(glob[i:])
+			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
+			i += size - 1
 		}
 	}
 	return out.String(), nil

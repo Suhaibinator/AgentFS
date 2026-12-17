@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"iter"
-	"path"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -70,6 +69,10 @@ func splitSearchLines(data []byte, terminators string) iter.Seq2[int, []byte] {
 const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
        rg [OPTIONS] -e PATTERN ... [PATH ...]
 
+      --files              List paths without searching their contents
+  -g, --glob GLOB          Include or exclude paths
+  -t, --type TYPE          Include a file type (-T to exclude)
+  -d, --max-depth N        Limit directory descent
   -e, --regexp PATTERN     Add a search pattern
   -F, --fixed-strings      Match literal strings
   -a, --text               Search text containing NUL bytes
@@ -128,12 +131,21 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if options.help {
 		return writeText(c.Stdout, rgUsage)
 	}
+	if options.typeList {
+		return writeText(c.Stdout, ripgrepTypes)
+	}
 	flags := options.flags
+	nameEnd := "\n"
+	if flags['0'] {
+		nameEnd = "\x00"
+	}
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
 	needPositions := (flags['o'] && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l']
 	var expressions []string
 	utf8Locale := true
-	if ripgrep {
+	if options.files {
+		// A file listing has no pattern and never reads candidate contents.
+	} else if ripgrep {
 		pattern, err := ripgrepPattern(options.patterns, flags['F'])
 		if err != nil {
 			return failure(err)
@@ -213,7 +225,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	// from its bytes. U+FFFD can match malformed UTF-8. An inverted
 	// search or --include-zero still needs to process a nonmatch.
 	var literal []byte
-	if ripgrep && !flags['v'] && !options.includeZero {
+	if ripgrep && !options.files && !flags['v'] && !options.includeZero {
 		prefix, _ := patterns[0].re.LiteralPrefix()
 		if !strings.ContainsRune(prefix, utf8.RuneError) {
 			literal = []byte(prefix)
@@ -221,7 +233,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	paths := options.paths
 	recursive := ripgrep || flags['r']
-	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin) {
+	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin || options.files) {
 		paths = []string{"."}
 	}
 	if len(paths) == 0 {
@@ -256,6 +268,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		header := ""
 		if !flags['h'] && (prefix || flags['H']) {
 			header = name + ":"
+			if flags['0'] {
+				header = name + nameEnd
+			}
 		}
 		// ripgrep sniffs a byte-order mark and drops a UTF-8 one before
 		// it searches, so line 1 starts after the mark. GNU grep keeps it.
@@ -279,7 +294,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				return true, stopTextSearch
 			}
 			if flags['l'] {
-				return true, output(name + "\n")
+				return true, output(name + nameEnd)
 			}
 			return false, nil
 		}
@@ -453,7 +468,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			return binaryAsText
 		case !ripgrep:
 			return binaryGrep
-		case explicit:
+		case explicit || options.binary:
 			return binaryConvert
 		}
 		return binaryQuit
@@ -494,13 +509,15 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 		return prepareSearch(ctx, name)
 	}
-	skipHidden := func(name string, depth int) bool {
-		return ripgrep && !options.hidden && depth > 0 && strings.HasPrefix(path.Base(name), ".")
-	}
-	checkIgnores := ripgrep && !options.noIgnore
 	for _, target := range paths {
 		var searchErr error
 		switch {
+		case target == "-" && options.files:
+			matched = true
+			if flags['q'] {
+				return nil
+			}
+			searchErr = output("<stdin>" + nameEnd)
 		case target == "-":
 			name := "(standard input)"
 			if ripgrep {
@@ -519,8 +536,8 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			searchErr = readFile(target, target, len(paths) > 1, true)
 		default:
 			readDir := c.FS.ReadDir
-			if checkIgnores {
-				readDir = ripgrepIgnoreReadDir(c.FS, target)
+			if ripgrep {
+				readDir = ripgrepIgnoreReadDir(c.FS, target, &options)
 			}
 			// ripgrep extends the operand as spelled. GNU grep walks with
 			// fts, which drops trailing slashes from "dir//" first.
@@ -529,13 +546,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				root = trimmed
 			}
 			searchErr = walkPathWithReadDir(ctx, c.FS, root, func(name string, entry scm.Entry, depth int) error {
-				if skipHidden(name, depth) {
-					if entry.Mode.IsDir() {
+				if entry.Mode.IsDir() {
+					if depth == options.maxDepth {
 						return fs.SkipDir
 					}
-					return nil
-				}
-				if entry.Mode.IsDir() {
 					return prepareDir(name)
 				}
 				if depth > 0 && !entry.Mode.IsRegular() {
@@ -546,6 +560,13 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				displayName := name
 				if len(options.paths) == 0 {
 					displayName = strings.TrimPrefix(name, "./")
+				}
+				if options.files {
+					matched = true
+					if flags['q'] {
+						return stopTextSearch
+					}
+					return output(displayName + nameEnd)
 				}
 				return readFile(name, displayName, len(paths) > 1 || depth > 0, depth == 0)
 			}, readDir)
@@ -571,7 +592,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if searchFailure != nil {
 		return searchFailure
 	}
-	if ripgrep && len(options.paths) == 0 && !searched {
+	if ripgrep && !options.files && len(options.paths) == 0 && !searched {
 		return failure(errors.New("No files were searched, which means ripgrep probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped."))
 	}
 	if !matched {
