@@ -19,6 +19,7 @@ func TestLinuxCacheStatistics(t *testing.T) {
 		"rg --stats --color=always --colors match:none -M2 --max-columns-preview a a.txt",
 		"rg --stats --color=always --colors match:none --vimgrep -M2 --max-columns-preview a a.txt",
 		"rg --stats --color=always --vimgrep -M2 --max-columns-preview a a.txt",
+		"rg --color=always --colors match:none --stats -U 'a\\nb' a.txt",
 		"rg --stats alpha a.txt", "rg --stats absent a.txt",
 		"rg --stats -n -o a a.txt", "rg --stats -v alpha a.txt",
 		"rg --stats -m1 -A1 . a.txt", "rg --stats --no-mmap -m1 alpha a.txt",

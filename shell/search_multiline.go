@@ -96,7 +96,10 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 		firstColumn := column
 		var colored highlightedLine
 		preview := s.needPositions && o.tooLong(string(line), offset <= len(data))
-		highlight := hit && !flags['v'] && !summary && !flags['o'] && (o.colorMatches() || preview)
+		// If the multiline printer has positions it styles every fragment,
+		// including reset-only highlights when the user cleared match colors.
+		style := o.color && (s.needPositions || stats != nil)
+		highlight := hit && !flags['v'] && !summary && !flags['o'] && (style || preview)
 		if highlight {
 			colored = o.highlight(string(line), offset <= len(data))
 		}
@@ -136,7 +139,7 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 				if flags['o'] && !summary {
 					lo, hi := max(start, pos), min(end, offset-1)
 					if hi > lo {
-						if err := output(o.matchPrefix(header, i, column, start) + o.matchBody(string(data[lo:hi])) + o.recordEnd); err != nil {
+						if err := output(o.matchPrefix(header, i, column, start) + o.matchBody(string(data[lo:hi]), true) + o.recordEnd); err != nil {
 							return false, err
 						}
 					}

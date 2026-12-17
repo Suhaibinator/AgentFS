@@ -69,7 +69,7 @@ func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text
 		}
 		body, pos := whole, offset
 		if o.flags['o'] {
-			body = o.matchBody(text[start:end])
+			body = o.matchBody(text[start:end], false)
 			pos += start
 		} else if perMatchPreview {
 			h := o.highlight(text, terminated)
@@ -160,14 +160,15 @@ func (o *textSearch) lineBody(text string, terminated, contextLine bool) string 
 	return o.omission(o.linePreview(text), contextLine, -1)
 }
 
-func (o *textSearch) matchBody(text string) string {
+func (o *textSearch) matchBody(text string, multiline bool) string {
 	if o.preview && o.tooLong(text, false) {
 		return o.omission(o.style(matchStyle, o.linePreview(text)), false, 0)
 	}
 	if o.tooLong(text, false) {
 		return o.omission("", false, -1)
 	}
-	if !o.colorMatches() {
+	// The multiline printer resets each fragment even with match:none.
+	if !multiline && !o.colorMatches() {
 		return text
 	}
 	return o.style(matchStyle, text)
