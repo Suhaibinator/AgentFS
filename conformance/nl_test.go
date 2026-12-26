@@ -26,6 +26,7 @@ func TestNLConformance(t *testing.T) {
 		"nl -bp'^alpha$' a.txt dir/link",
 		"printf 'first\\n' | nl missing - dir dir/dangling b.txt",
 		"nl -v9223372036854775807 a.txt",
+		"nl -ba '' /dev/null dir a.txt",
 		"cp b.txt ./-t; nl -- -t",
 	} {
 		t.Run(script, func(t *testing.T) {

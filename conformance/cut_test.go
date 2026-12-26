@@ -27,6 +27,7 @@ func TestCutConformance(t *testing.T) {
 		"printf 'abc\\n' | cut -b 1 - a.txt -",
 		"cp a.txt ./-n; cut -c1 -- -n",
 		"cut -c1 missing dir dir/link dir/dangling b.txt",
+		"cut -c1 '' /dev/null dir a.txt",
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{script: script, linuxMatrix: true, links: true})

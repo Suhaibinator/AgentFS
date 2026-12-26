@@ -12,6 +12,40 @@ import (
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
+func TestTextReadPermissions(t *testing.T) {
+	ctx := t.Context()
+	ws := syntaxWorkspace(t)
+	if err := ws.WriteFileMode(ctx, "unreadable", []byte("private\n"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.WriteLink(ctx, "alias", []byte("unreadable"), fs.ModeSymlink|0777); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"cat", "head", "tail", "wc -l", "cut -c1", "nl"} {
+		for _, path := range []string{"unreadable", "alias"} {
+			script := command + " " + path
+			var out, diag bytes.Buffer
+			status, err := New().Run(ctx, ws, script, &out, &diag)
+			if err != nil || status != 1 || out.Len() != 0 || !strings.Contains(diag.String(), path) ||
+				!strings.HasSuffix(diag.String(), ": Permission denied\n") {
+				t.Errorf("%s: status=%d err=%v stdout=%q stderr=%q", script, status, err, &out, &diag)
+			}
+		}
+	}
+	for _, tc := range []struct{ script, wantOut, wantDiag string }{
+		{"cut -c1 alias /dev/null dir '' a.txt", "a\n", "cut: alias: Permission denied\ncut: dir: Is a directory\ncut: '': No such file or directory\n"},
+		{"nl -ba -w1 -s: a.txt alias /dev/null dir/a.txt", "1:alpha\n2:inner\n", "nl: alias: Permission denied\n"},
+		{"cat ''", "", "cat: '': No such file or directory\n"},
+		{"wc -l ''", "", "wc: invalid zero-length file name\n"},
+	} {
+		var out, diag bytes.Buffer
+		status, err := New().Run(ctx, ws, tc.script, &out, &diag)
+		if err != nil || status != 1 || out.String() != tc.wantOut || diag.String() != tc.wantDiag {
+			t.Errorf("%s: status=%d err=%v stdout=%q stderr=%q", tc.script, status, err, &out, &diag)
+		}
+	}
+}
+
 func TestTextLinkBoundaries(t *testing.T) {
 	ctx := t.Context()
 	p := scm.NewMemory()
