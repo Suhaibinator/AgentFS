@@ -20,6 +20,7 @@ func editCommands() map[string]Command {
 		"cp":          copyCommand,
 		"mv":          moveCommand,
 		"sed":         sed,
+		"gofmt":       gofmtCommand,
 		"apply_patch": applyPatch,
 	}
 }

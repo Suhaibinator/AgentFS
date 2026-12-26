@@ -42,6 +42,7 @@ func TestLinuxCacheCommands(t *testing.T) {
 		"rm":       "rm -r dir; rm a.txt; ls -1",
 		"cp":       "cp -r dir copy; cat copy/a.txt",
 		"mv":       "mv a.txt moved; mv moved dir/moved; cat dir/moved",
+		"gofmt":    "echo 'package p;var x=1' >file.go; gofmt -l -w file.go; cat file.go",
 		"sed":      "sed -i 's/alpha/new/g' a.txt; rg -n new a.txt",
 		"git":      "git show HEAD:a.txt; echo new >a.txt; git add a.txt; git status --short",
 		"exit":     "echo done >saved; exit 7",

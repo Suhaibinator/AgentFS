@@ -53,6 +53,7 @@ var commandForms = map[string]string{
 	"cp":          "cp [-frR] SOURCE ... DEST",
 	"mv":          "mv [-f] SOURCE ... DEST",
 	"sed":         "sed [-nEi] [-e SCRIPT ...] [SCRIPT] [FILE ...] (p, d, or s/OLD/NEW/g)",
+	"gofmt":       "gofmt [-l] [-w] [-d] [--] [FILE|DIRECTORY ...]",
 	"apply_patch": "apply_patch < PATCH_FILE",
 	"git":         "git <status|diff|log|show|branch|tag|checkout|switch|add|commit|push> [ARG ...]",
 	"exit":        "exit [STATUS]",
