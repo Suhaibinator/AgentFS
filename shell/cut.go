@@ -149,6 +149,7 @@ func (o cutOptions) filter(ctx context.Context, r io.Reader, out *bufio.Writer, 
 	// If both delimiters are the same, each record is one field of a
 	// single row spanning this file (e.g. cut -d "$newline" -f 2).
 	wholeFile := o.fields && o.delim == o.terminator
+	keepDelim := len(o.outputDelim) == 1 && o.outputDelim[0] == o.delim
 	var position uint64
 	var emitted bool
 	remaining := o.ranges
@@ -163,11 +164,11 @@ func (o cutOptions) filter(ctx context.Context, r io.Reader, out *bufio.Writer, 
 		return err
 	}
 	field := func(data []byte) error {
-		for len(remaining) > 0 && position >= remaining[0].end {
-			remaining = remaining[1:]
-		}
 		selected := len(remaining) != 0 && position >= remaining[0].start
 		position++
+		if len(remaining) != 0 && position == remaining[0].end {
+			remaining = remaining[1:]
+		}
 		if selected {
 			return write(data)
 		}
@@ -213,6 +214,14 @@ func (o cutOptions) filter(ctx context.Context, r io.Reader, out *bufio.Writer, 
 			for len(remaining) > 0 {
 				if position%1024 == 0 && ctx.Err() != nil {
 					return ctx.Err()
+				}
+				// An open-ended selection with the original delimiter
+				// can copy the entire suffix, including empty fields.
+				if span := remaining[0]; keepDelim && span.end == math.MaxUint64 && position >= span.start {
+					if err := write(line); err != nil {
+						return err
+					}
+					break
 				}
 				part, rest, more := bytes.Cut(line, []byte{o.delim})
 				if err := field(part); err != nil {

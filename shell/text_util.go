@@ -2,6 +2,7 @@ package shell
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -69,6 +70,23 @@ func parseTextOptions(args []string, long map[string]string, valueOptions []stri
 // Only the host's standard input can supply an unbounded record. Virtual
 // files have finite contents, and the shell already limits pipes.
 func textRecords(ctx context.Context, r io.Reader, sep byte, external bool, visit func([]byte) error) error {
+	// Virtual file contents are already in memory. Borrow each record
+	// directly, avoiding a second growing copy of very long lines.
+	if file, ok := r.(*bytes.Buffer); ok && !external {
+		for file.Len() > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			end := bytes.IndexByte(file.Bytes(), sep) + 1
+			if end == 0 {
+				end = file.Len()
+			}
+			if err := visit(file.Next(end)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	in := bufio.NewReader(r)
 	var scratch []byte
 	for {

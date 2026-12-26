@@ -75,7 +75,7 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 			status = Exit(1)
 			continue
 		}
-		if err := read(name, bytes.NewReader(data)); err != nil {
+		if err := read(name, bytes.NewBuffer(data)); err != nil {
 			return err
 		}
 	}

@@ -20,6 +20,7 @@ func TestCutSelection(t *testing.T) {
 		{"byte positions", []string{"-nc1"}, "é\n\xff\n\n", "\xc3\n\xff\n\n"},
 		{"huge bounds", []string{"-b1,18446744073709551614-"}, "ab", "a\n"},
 		{"empty fields", []string{"-sd:", "-f1,3-", "--output-delimiter", "|"}, ":a::b:\nplain\n\nc:d\n", "||b|\nc\n"},
+		{"verbatim suffix", []string{"-sd:", "-f1,3-"}, ":a::b:\nplain\n\nc:d\n", "::b:\nc\n"},
 		{"no fields selected", []string{"-f1-", "--complement"}, "a\tb\nplain", "\nplain\n"},
 		{"NUL fields", []string{"--delimiter=", "--fields=1,3"}, "a\x00b\x00c", "a\x00c\n"},
 		{"NUL records", []string{"-zf2", "-d:"}, "a:b\nc\x00d:e", "b\nc\x00e\x00"},
@@ -34,6 +35,21 @@ func TestCutSelection(t *testing.T) {
 				t.Fatalf("cut %q = %q, %v; want %q", tc.args, out.String(), err, tc.want)
 			}
 		})
+	}
+}
+
+func TestCutLongVirtualRecords(t *testing.T) {
+	ws := syntaxWorkspace(t)
+	input := strings.Repeat("a\t", 65536) + "\n\nlast\tline"
+	if err := ws.WriteFile(t.Context(), "long", []byte(input)); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{"cut -f1- long", "nl -ba long | cut -f2-"} {
+		var out, diag bytes.Buffer
+		status, err := New().Run(t.Context(), ws, script, &out, &diag)
+		if err != nil || status != 0 || out.String() != input+"\n" || diag.Len() != 0 {
+			t.Fatalf("%s: status=%d err=%v wrote=%d stderr=%q", script, status, err, out.Len(), &diag)
+		}
 	}
 }
 
