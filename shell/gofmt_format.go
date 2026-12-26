@@ -5,12 +5,15 @@ import (
 	"context"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/printer"
 	"go/scanner"
 	"go/token"
 	"strings"
 )
+
+const maxGoTreeDepth = 1024
 
 // go/printer constructs its indented text before writing to the caller.
 // An output limit alone therefore can't bound deeply nested blocks. Use a
@@ -25,31 +28,62 @@ func checkGoSource(ctx context.Context, src []byte) (maxIndent int, err error) {
 	var scan scanner.Scanner
 	file := token.NewFileSet().AddFile("", -1, len(src))
 	scan.Init(file, src, func(token.Position, string) {}, scanner.ScanComments)
-	depth, indentWork, positions := 0, 0, 0
+	depth, indentWork, positions, buildBytes := 0, 0, 0, 0
 	for count := 0; ; count++ {
 		if count%1024 == 0 && ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
 		_, tok, literal := scan.Scan()
-		lines := 1
 		switch tok {
 		case token.EOF:
 			return min(maxDepth, (defaultIntermediateBytes-indentWork)/max(1, positions)), nil
 		case token.COMMENT:
-			// A block comment is a single token, but the printer can
-			// indent every line in it. Raw string contents stay verbatim.
-			lines += strings.Count(literal, "\n")
+			// Legacy build lines are joined into a single expression.
+			// Printing it can repeatedly copy the accumulated prefix.
+			if constraint.IsGoBuild(literal) || constraint.IsPlusBuild(literal) {
+				buildBytes += len(literal)
+				if buildBytes > 8<<10 {
+					return 0, fmt.Errorf("%w: excessive Go build constraints", ErrIntermediateLimit)
+				}
+			}
+			// A block comment is one token, but every line can be indented.
+			// Allow for continuations at each operator precedence level,
+			// a selector and a call between successive open delimiters.
+			extra := strings.Count(literal, "\n")
+			positions += extra
+			indentWork += (1 + extra) * min(maxGoTreeDepth, 8*(depth+1))
 		case token.LBRACE, token.LPAREN, token.LBRACK:
 			depth++
 		case token.RBRACE, token.RPAREN, token.RBRACK:
 			depth = max(0, depth-1)
 		}
-		positions += lines
-		indentWork += depth * lines
+		positions++
+		indentWork += depth
 		if count >= 1<<19 || depth > maxDepth || indentWork > defaultIntermediateBytes {
 			return 0, fmt.Errorf("%w: Go source too complex to format", ErrIntermediateLimit)
 		}
 	}
+}
+
+// A long chain of operators or selectors can nest without any additional
+// delimiters. The printer revisits earlier subexpressions to choose spacing
+// and can indent each operand on a separate line.
+func checkGoTree(ctx context.Context, file *ast.File) error {
+	remaining := 1 << 24
+	var err error
+	ast.PreorderStack(file, nil, func(_ ast.Node, stack []ast.Node) bool {
+		if err != nil {
+			return false
+		}
+		remaining -= len(stack)
+		if len(stack) > maxGoTreeDepth || remaining < 0 {
+			err = fmt.Errorf("%w: Go expression too complex to format", ErrIntermediateLimit)
+		} else {
+			err = ctx.Err()
+		}
+		return err == nil
+	})
+	return err
 }
 
 // ast.SortImports removes duplicates and blank lines by repeatedly shifting
@@ -104,10 +138,9 @@ func formatGoSource(ctx context.Context, name string, src []byte, stdin bool, li
 	if err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkGoTree(ctx, file); err != nil {
 		return nil, err
 	}
-
 	if err := sortGoImports(set, file); err != nil {
 		return nil, err
 	}

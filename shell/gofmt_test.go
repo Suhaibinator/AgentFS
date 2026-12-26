@@ -181,6 +181,23 @@ func TestGofmtImportLineWork(t *testing.T) {
 	}
 }
 
+func TestGofmtExpressionWork(t *testing.T) {
+	call := func(body string) string {
+		return "x:=" + strings.Repeat("a.\nF(\n", 48) + body + "y" + strings.Repeat(",\n)", 48)
+	}
+	for name, src := range map[string]string{
+		"binary":        "package p;var x=1" + strings.Repeat(" +\n1", maxGoTreeDepth),
+		"selector":      "package p;var x=v" + strings.Repeat(".\nfield", maxGoTreeDepth),
+		"build tag":     strings.Repeat("// +build linux\n", 1024) + "\npackage p\n",
+		"block comment": call("/*\n" + strings.Repeat("x\n", 30000) + "*/\n"),
+		"line comments": call(strings.Repeat("// x\n", 30000)),
+	} {
+		if _, err := formatGoSource(t.Context(), "input", []byte(src), true, defaultIntermediateBytes); !errors.Is(err, ErrIntermediateLimit) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestGofmtLinkedParent(t *testing.T) {
 	ctx := t.Context()
 	ws := syntaxWorkspace(t)

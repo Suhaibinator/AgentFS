@@ -281,7 +281,7 @@ Like AgentFS Git patches, `diff` uses a bounded line comparison. Repeated lines 
 
 Run `gofmt` without operands to format standard input, including Go snippets. Include the package declaration when formatting build constraints. Named files must be complete Go source files. Directory operands recursively select non-hidden `.go` files. The formatter uses the Go standard library bundled with the AgentFS build. It does not invoke a toolchain, resolve imports or run the code. Use `-l` to list files that would change, `-d` to print a unified diff and `-w` to update changed files. `-d` returns 1 when formatting differs. A malformed file remains unchanged and the command reports an error with status 2. Other files are processed independently.
 
-Both source and formatted text are limited to 8 MiB per file or the engine's intermediate limit, whichever is smaller. To bound parsing and indentation work, the formatter checks the line count, token count and nesting depth before printing. It refuses source nested more than 256 levels deep. Like redirection, `-w` preserves the file mode and refuses writes through links.
+Both source and formatted text are limited to 8 MiB per file or the engine's intermediate limit, whichever is smaller. Before printing, `gofmt` bounds parsing, import sorting and indentation work. It rejects files with more than 524,288 tokens, 256 nested delimiters, 1,024 syntax tree levels or 8 KiB of build constraints. Very large comment blocks, import groups or expression chains can also exceed the work limits. Like redirection, `-w` preserves the file mode and refuses writes through links.
 
 ### Repository changes
 
@@ -310,7 +310,7 @@ Run `git push` in a subsequent call when the host grants publication. Unstaged c
 
 ### Unix compatibility tests
 
-Run `go test -race -count=1 ./...` with Git, ripgrep, and tree available on `PATH`. The conformance suite runs reviewed commands in temporary directories using the native noninteractive shell. It compares command output, success or failure, diagnostics presence, the final working directory, file contents, types, permissions, and link targets. The same native observation checks a scratch workspace and a repository mount reopened from serialized state. Git tests use disposable local repositories and file-only pushes.
+Run `go test -race -count=1 ./...` with Git, ripgrep, tree, diff, xargs and the Go toolchain's `gofmt` available on `PATH`. The conformance suite runs reviewed commands in temporary directories using the native noninteractive shell. It compares command output, success or failure, diagnostics presence, the final working directory, file contents, types, permissions, and link targets. The same native observation checks a scratch workspace and a repository mount reopened from serialized state. Git tests use disposable local repositories and file-only pushes.
 
 The [Linux cache comparisons](.github/linux-reference/README.md) also check exact exit status and diagnostic text, with separate runs for disabled, cold, reopened and evicted disk snapshots. They exercise the default shell command set and check the working tree after restoring session state. See the [compatibility bug list](docs/linux-compatibility.md) for remaining differences from the pinned tools.
 
