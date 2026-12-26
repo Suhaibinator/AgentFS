@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -20,17 +21,20 @@ import (
 type gitDiffOptions struct {
 	cached, quiet, exitCode, nul bool
 	names                        string // --name-only or --name-status
+	contextLines                 int
+	literals                     map[string]bool // true if a file may match too
+	globs                        []gitPathspec
 }
 
-func (r gitRepo) diff(ctx context.Context, args []string) error {
-	var opts gitDiffOptions
-	for _, arg := range args {
+func (r gitRepo) parseDiff(ctx context.Context, args []string) (gitDiffOptions, error) {
+	opts := gitDiffOptions{contextLines: 3}
+	for i, arg := range args {
 		switch arg {
 		case "--cached", "--staged":
 			opts.cached = true
 		case "--name-only", "--name-status":
 			if opts.names != "" && opts.names != arg {
-				return r.fatal(128, "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together\n")
+				return opts, r.fatal(128, "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together\n")
 			}
 			opts.names = arg
 		case "-z":
@@ -39,23 +43,115 @@ func (r gitRepo) diff(ctx context.Context, args []string) error {
 			opts.quiet = true
 		case "--exit-code":
 			opts.exitCode = true
+		case "-U", "--unified":
+			// Without an attached count, leave the current context unchanged.
+		case "--":
+			opts.literals = make(map[string]bool)
+			for _, name := range args[i+1:] {
+				if err := ctx.Err(); err != nil {
+					return opts, err
+				}
+				if name == "" {
+					return opts, r.fatal(128, "fatal: empty string is not a valid pathspec. please use . instead if you meant to match all paths\n")
+				}
+				if strings.HasPrefix(name, ":") {
+					return opts, fmt.Errorf("unsupported git diff pathspec %q. Prefix a literal relative path with ./", name)
+				}
+				spec, err := r.pathspec(name)
+				if err != nil {
+					return opts, err
+				}
+				if spec.pattern != nil {
+					opts.globs = append(opts.globs, spec)
+					continue
+				}
+				opts.literals[spec.literal] = opts.literals[spec.literal] || !spec.directoryOnly
+			}
+			return opts, nil
 		default:
-			return gitArgumentError("diff", args, "git diff or git diff --cached --name-status")
+			value, ok := strings.CutPrefix(arg, "-U")
+			if !ok {
+				value, ok = strings.CutPrefix(arg, "--unified=")
+			}
+			if !ok {
+				return opts, gitArgumentError("diff", args, "git diff or git diff --cached --name-status [-- PATH ...]")
+			}
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 {
+				return opts, r.fatal(129, "error: --unified expects a numerical value\n")
+			}
+			opts.contextLines = n
 		}
 	}
+	return opts, nil
+}
 
+// Index literal pathspecs so a list of filenames from xargs doesn't require
+// comparing every changed path against every filename.
+func (opts gitDiffOptions) matchesLiteral(p string) bool {
+	if len(opts.literals) == 0 {
+		return false
+	}
+	if opts.literals[p] {
+		return true
+	}
+	for dir := path.Dir(p); ; dir = path.Dir(dir) {
+		if _, ok := opts.literals[dir]; ok {
+			return true
+		}
+		if dir == "/" || dir == "." {
+			return false
+		}
+	}
+}
+
+// Filter before sorting, reading file contents and detecting renames. When
+// only a rename's destination is selected, Git shows an addition.
+func (opts gitDiffOptions) filter(ctx context.Context, paths map[string]vfs.Node) error {
+	if len(opts.literals) == 0 && len(opts.globs) == 0 {
+		return nil
+	}
+candidates:
+	for p := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if opts.matchesLiteral(p) {
+			continue
+		}
+		for _, glob := range opts.globs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if glob.matches(p) {
+				continue candidates
+			}
+		}
+		delete(paths, p)
+	}
+	return nil
+}
+
+func (r gitRepo) diff(ctx context.Context, args []string) error {
+	opts, err := r.parseDiff(ctx, args)
+	if err != nil {
+		return err
+	}
 	var paths map[string]vfs.Node
 	if opts.cached {
 		paths = r.index()
 	} else {
 		paths = r.candidates(r.root)
 	}
+	if err := opts.filter(ctx, paths); err != nil {
+		return err
+	}
 	attrs := r.diffAttributes()
 	emit := func(delta gitDelta) error {
 		if opts.names != "" {
 			return opts.printName(r.call.Stdout, delta)
 		}
-		return attrs.patch(ctx, r.call.Stdout, delta)
+		return attrs.patch(ctx, r.call.Stdout, delta, opts.contextLines)
 	}
 	changed := false
 	var staged []gitDelta
@@ -520,7 +616,7 @@ func (r gitRepo) treeDeltas(ctx context.Context, parent, commit, dir string, del
 	return nil
 }
 
-func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitDelta) error {
+func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitDelta, contextLines int) error {
 	if delta.from == "" && gitChange(delta.old, delta.new) == ' ' {
 		return nil
 	}
@@ -535,7 +631,7 @@ func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitD
 			return err
 		}
 	}
-	return gitPatchDelta(ctx, out, delta, before, after)
+	return gitPatchDelta(ctx, out, delta, before, after, contextLines)
 }
 
 // printPatches prints the changes between two snapshots, given as deltas
@@ -543,7 +639,7 @@ func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitD
 func (r gitRepo) printPatches(ctx context.Context, out io.Writer, deltas []gitDelta) error {
 	attrs := r.diffAttributes()
 	return r.emitRenamed(ctx, deltas, func(delta gitDelta) error {
-		return attrs.patch(ctx, out, delta)
+		return attrs.patch(ctx, out, delta, 3)
 	})
 }
 
@@ -594,7 +690,7 @@ func gitPatchIndex(out io.Writer, parents []gitFile, result gitFile) {
 	fmt.Fprintln(out)
 }
 
-func gitPatchDelta(ctx context.Context, out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode) error {
+func gitPatchDelta(ctx context.Context, out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode, contextLines int) error {
 	p, old, new := delta.path, delta.old, delta.new
 	change := gitChange(old, new)
 	if delta.from != "" {
@@ -604,10 +700,10 @@ func gitPatchDelta(ctx context.Context, out io.Writer, delta gitDelta, oldMode, 
 		return nil
 	}
 	if change == 'T' {
-		if err := gitPatchDelta(ctx, out, gitDelta{path: p, old: old}, oldMode, newMode); err != nil {
+		if err := gitPatchDelta(ctx, out, gitDelta{path: p, old: old}, oldMode, newMode, contextLines); err != nil {
 			return err
 		}
-		return gitPatchDelta(ctx, out, gitDelta{path: p, new: new}, oldMode, newMode)
+		return gitPatchDelta(ctx, out, gitDelta{path: p, new: new}, oldMode, newMode, contextLines)
 	}
 	from := p
 	if delta.from != "" {
@@ -646,7 +742,7 @@ func gitPatchDelta(ctx context.Context, out io.Writer, delta gitDelta, oldMode, 
 	if err := writeText(out, header.String()); err != nil {
 		return err
 	}
-	return printUnifiedDiff(ctx, out, old.data, new.data, 3, diffGit)
+	return printUnifiedDiff(ctx, out, old.data, new.data, contextLines, diffGit)
 }
 
 type gitEdit struct {
