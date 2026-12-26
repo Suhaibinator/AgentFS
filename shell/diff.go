@@ -60,6 +60,9 @@ func (o *diffOptions) set(option, value string) error {
 }
 
 func diffCommand(ctx context.Context, c *Call) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	options := diffOptions{contextLines: -1}
 	names, err := parseTextOptions(c.Args, map[string]string{
 		"--unified": "-u", "--unified=": "-U", "--label": "-L", "--brief": "-q",
@@ -80,8 +83,7 @@ func diffCommand(ctx context.Context, c *Call) error {
 	binary := !options.text && (bytes.IndexByte(old[:min(4096, len(old))], 0) >= 0 ||
 		bytes.IndexByte(new[:min(4096, len(new))], 0) >= 0)
 	if options.stripCR && !binary {
-		old = bytes.ReplaceAll(old, []byte("\r\n"), []byte("\n"))
-		new = bytes.ReplaceAll(new, []byte("\r\n"), []byte("\n"))
+		old, new = stripDiffCR(old), stripDiffCR(new)
 	}
 	labels := [2]string{names[0], names[1]}
 	copy(labels[:], options.labels)
@@ -112,6 +114,13 @@ func diffCommand(ctx context.Context, c *Call) error {
 		return err
 	}
 	return Exit(1)
+}
+
+func stripDiffCR(data []byte) []byte {
+	if !bytes.Contains(data, []byte("\r\n")) {
+		return data
+	}
+	return bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 }
 
 func diffError(c *Call, err error) error {
@@ -173,8 +182,11 @@ func readDiffFiles(ctx context.Context, c *Call, names []string, newFile bool) (
 		}
 		status = Exit(2)
 	}
-	if status != nil || stdin < 0 || names[0] == names[1] || c.Stdin == nil {
+	if status != nil {
 		return files, status
+	}
+	if stdin < 0 || names[0] == names[1] || c.Stdin == nil {
+		return files, ctx.Err()
 	}
 	limit := defaultIntermediateBytes
 	if c.shell != nil && c.shell.limit > 0 {
@@ -205,6 +217,9 @@ func diffHeader(name string, stamp int64) string {
 }
 
 func printNormalDiff(ctx context.Context, out io.Writer, old, new []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	before, after := gitLines(old), gitLines(new)
 	edits, err := diffEdits(ctx, before, after)
 	if err != nil {

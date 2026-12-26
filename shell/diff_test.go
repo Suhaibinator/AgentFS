@@ -110,9 +110,14 @@ func TestDiffInputFailures(t *testing.T) {
 
 func TestDiffLimits(t *testing.T) {
 	ws := syntaxWorkspace(t)
-	data := bytes.Repeat([]byte{'\n'}, maxDiffLines+1)
-	if tooManyDiffLines(data[:maxDiffLines]) || !tooManyDiffLines(data) {
-		t.Fatal("incorrect line count at limit")
+	data := bytes.Repeat([]byte("x\n"), maxDiffLines+1)
+	for _, count := range []int{maxDiffLines, maxDiffLines + 1} {
+		full := data[:2*count]
+		unterminated := full[:len(full)-1]
+		over := count > maxDiffLines
+		if tooManyDiffLines(full) != over || tooManyDiffLines(unterminated) != over {
+			t.Fatalf("incorrect limit for %d lines", count)
+		}
 	}
 	if err := ws.WriteFile(t.Context(), "many", data); err != nil {
 		t.Fatal(err)
@@ -143,5 +148,19 @@ func TestDiffLimits(t *testing.T) {
 	status, err := engine.Run(t.Context(), ws, "diff - a.txt", io.Discard, &diag)
 	if err != nil || status != 2 || diag.String() != "diff: standard input exceeds 4 bytes\n" {
 		t.Fatalf("stdin limit: status %d error %v stderr %q", status, err, &diag)
+	}
+}
+
+func TestDiffLongLinePipeline(t *testing.T) {
+	ws := syntaxWorkspace(t)
+	if err := ws.WriteFile(t.Context(), "long", bytes.Repeat([]byte{'x'}, 512<<10)); err != nil {
+		t.Fatal(err)
+	}
+	engine := New()
+	engine.MaxIntermediateBytes = 128 << 10
+	var out, diag bytes.Buffer
+	status, err := engine.Run(t.Context(), ws, "set -o pipefail; diff .hidden long | head -n 1", &out, &diag)
+	if err != nil || status != 141 || out.String() != "0a1\n" || diag.Len() != 0 {
+		t.Fatalf("got status %d error %v stdout %.80q stderr %q", status, err, &out, &diag)
 	}
 }

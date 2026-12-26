@@ -1008,18 +1008,39 @@ func (format diffFormat) lineRange(start, end int) string {
 }
 
 func printDiffLines(ctx context.Context, out io.Writer, prefix string, lines []string) error {
+	if len(lines) == 0 {
+		return ctx.Err()
+	}
+	// Reuse one buffer for short lines. Split very long lines so a reader
+	// can stop the pipeline before the entire line is copied or written.
+	const chunkSize = 32 << 10
+	chunk := make([]byte, 0, min(chunkSize, len(prefix)+len(lines[0])))
 	for _, line := range lines {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := writeText(out, prefix+line); err != nil {
-			return err
+		chunk = append(chunk[:0], prefix...)
+		for rest := line; len(rest) > 0; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(chunkSize-len(chunk), len(rest))
+			chunk = append(chunk, rest[:n]...)
+			rest = rest[n:]
+			written, err := out.Write(chunk)
+			if err != nil {
+				return err
+			}
+			if written != len(chunk) {
+				return io.ErrShortWrite
+			}
+			chunk = chunk[:0]
 		}
 		if !strings.HasSuffix(line, "\n") {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := writeText(out, "\n\\ No newline at end of file\n"); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	return ctx.Err()
 }

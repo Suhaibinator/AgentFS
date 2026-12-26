@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -75,6 +76,39 @@ func TestUnifiedDiffStopsOnWriteErrorOrCancellation(t *testing.T) {
 		err := printUnifiedDiff(ctx, out, []byte("a\n"), []byte("b\n"), 3, diffUnified)
 		if !errors.Is(err, failure) || writes != 2 {
 			t.Fatalf("got %v after %d writes; want %v after 2", err, writes, failure)
+		}
+	}
+}
+
+func TestDiffLongLines(t *testing.T) {
+	long := strings.Repeat("wide", 1<<16)
+	lines := []string{"one\n", long + "\n", long}
+	var out bytes.Buffer
+	writer := seqTestWriter(func(p []byte) (int, error) {
+		if len(p) > 32<<10 {
+			t.Fatalf("oversized write of %d bytes", len(p))
+		}
+		return out.Write(p)
+	})
+	if err := printDiffLines(t.Context(), writer, "> ", lines); err != nil {
+		t.Fatal(err)
+	}
+	want := "> one\n> " + long + "\n> " + long + "\n\\ No newline at end of file\n"
+	if out.String() != want {
+		t.Fatalf("long line output mismatch (%d bytes, want %d)", out.Len(), len(want))
+	}
+	for _, line := range []string{long, "unterminated", "last\n"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		writes := 0
+		writer := seqTestWriter(func(p []byte) (int, error) {
+			writes++
+			cancel()
+			return len(p), nil
+		})
+		err := printDiffLines(ctx, writer, "+", []string{line})
+		cancel()
+		if !errors.Is(err, context.Canceled) || writes != 1 {
+			t.Fatalf("line length %d: got %v after %d writes", len(line), err, writes)
 		}
 	}
 }
