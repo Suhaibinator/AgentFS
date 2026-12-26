@@ -21,7 +21,6 @@ func TestUnsupportedShellCommands(t *testing.T) {
 	}{
 		{"argument expansion", "xargs cat", "xargs", "command not found"},
 		{"column processing", "awk '{print $1}' a.txt", "awk", "command not found"},
-		{"file comparison", "diff a.txt b.txt", "diff", "command not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireShellRejection(t, tc.script, 127, tc.reason, tc.alternative)
@@ -85,6 +84,7 @@ func TestUnsupportedCommandOptions(t *testing.T) {
 		{"cat a.txt --afs-unknown", "-n"},
 		{"head --afs-unknown a.txt", "-n"},
 		{"cut --afs-unknown a.txt", "-f"},
+		{"diff --afs-unknown a.txt b.txt", "-u"},
 		{"sort --afs-unknown a.txt", "-r"},
 		{"wc --afs-unknown a.txt", "-l"},
 		{"grep --afs-unknown alpha a.txt", "Usage: grep"},

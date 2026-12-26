@@ -32,6 +32,7 @@ var commandForms = map[string]string{
 	"grep":        "grep [-F|-E] [-airnovclqHhwx] [-e PATTERN ...] [PATTERN] [FILE ...]",
 	"rg":          "rg --help",
 	"cut":         "cut (-b LIST|-c LIST|-f LIST) [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [FILE ...]",
+	"diff":        "diff [-aqsN] [-u|-U N] [-L LABEL ...] [--strip-trailing-cr] [--] FILE1 FILE2",
 	"wc":          "wc [-lwcm] [FILE ...]",
 	"sort":        "sort [-rnu] [FILE ...]",
 	"uniq":        "uniq [-cdu] [FILE]",
@@ -116,8 +117,6 @@ func (e *Engine) commandHint(name string) string {
 		return "use explicit path arguments, or a pipeline for commands that read standard input"
 	case "awk":
 		return "use grep to select lines or cut to extract fields"
-	case "diff":
-		return "use git diff for repository changes or cat to inspect each file"
 	}
 	if _, ok := e.Commands["help"]; ok {
 		return "use help to list available commands"

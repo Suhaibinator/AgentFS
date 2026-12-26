@@ -200,6 +200,7 @@ AgentFS parses shell scripts with mvdan/sh v3.15.0 and validates the entire synt
 | `timeout` | `timeout 2s git status \| cat` gives `git status` two seconds. The reader can finish consuming its output. |
 | `pwd`, `cd`, `ls`, `tree`, `find` | `ls -la /backend`, `tree -L 2`, `find . -name '*.go'` |
 | `cat`, `head`, `tail`, `cut`, `grep`, `rg`, `wc`, `sort`, `uniq`, `seq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
+| `diff` | `diff -u before.go after.go`, `git show HEAD:main.go \| diff -U5 - main.go` |
 | `echo`, `true`, `false`, `exit`, `set`, `export` | Write text (`echo -e` interprets backslash escapes) and control execution. `exit [N]` stops the script. `set -e`, `set -u`, and `set -o pipefail` follow POSIX sh, and any other `set` usage stops the script with status 2. |
 | `test`, `[`, `printf`, `read`, `local` | Test values and virtual paths, write formatted text, read a line from standard input, and declare function-local variables. |
 | `:`, `break`, `continue`, `return`, `.`, `source` | `:` succeeds. `break [N]` and `continue [N]` control enclosing loops. `return [STATUS]` leaves the current function or sourced file. `. FILE [ARG ...]` and `source FILE [ARG ...]` run a workspace file in the current shell. |
@@ -249,7 +250,13 @@ Recursive `rg` reads ignore rules from the searched directories and their parent
 
 Use `rg -n TODO . | cut -d: -f1,2` to extract paths and line numbers from colon-delimited results. `cut -f` defaults to tab-separated fields. Use `-s` to skip undelimited lines, `--complement` to select the remaining fields and `-z` to read and write NUL-terminated records. As in GNU coreutils 9.7, `cut -b` and `cut -c` both count bytes.
 
-For common `awk` tasks, use `grep` or `rg` to filter lines and `cut` or `sed` to extract fields. Use `git diff` to review changes in a mounted repository. The shell rejects constructs outside its virtual execution policy, including arrays, backticks, standalone parenthesized groups, process substitution, and background jobs.
+For common `awk` tasks, use `grep` or `rg` to filter lines and `cut` or `sed` to extract fields.
+
+Use `diff` to compare two files anywhere in the workspace. Pass `-` for standard input. For a unified patch with stable headers, run `diff -u -L old -L new before.go after.go`. Without labels, headers use logical workspace times. Use `-U N` for N lines of context, `-q` for a brief comparison, `-s` to report identical files, `-N` to treat a missing file as empty, `-a` for binary input as text and `--strip-trailing-cr` to compare CRLF with LF. The exit status is 0 for identical inputs, 1 for differences and 2 for errors. Use `git diff` to review changes in a mounted repository.
+
+Like AgentFS Git patches, `diff` uses a bounded line comparison. Repeated lines can yield different hunks from GNU diff. A heavily rewritten span may appear as one replacement. When either text input exceeds 1,048,576 lines, use `-q` to compare without printing changes. Standard input is limited to 8 MiB or the engine's intermediate limit, whichever is smaller.
+
+The shell rejects constructs outside its virtual execution policy, including arrays, backticks, standalone parenthesized groups, process substitution, and background jobs.
 
 `git status` and `git add` honor `.gitignore` files in the mount's working tree, including nested files and negated patterns. Like Git, they skip a UTF-8 byte order mark at the start of a `.gitignore` file. Untracked ignored files are never staged, so `git add -A && git commit` leaves them out. Naming an ignored path in `git add` stages the other paths and exits with status 1. Quote a glob pathspec, as in `git add '*.txt'`, to let Git match paths across the repository. Tracked files stay tracked when a pattern matches them.
 
