@@ -16,7 +16,7 @@ import (
 // An output limit alone therefore can't bound deeply nested blocks. Use a
 // lexical pass to cap parser work, nesting and potential indentation without
 // counting brackets in strings or comments. Return the remaining allowance
-// for extra indentation on each token of a source fragment.
+// for extra indentation on each potential line of a source fragment.
 func checkGoSource(ctx context.Context, src []byte) (maxIndent int, err error) {
 	const maxDepth = 256
 	if tooManyDiffLines(src) {
@@ -25,21 +25,27 @@ func checkGoSource(ctx context.Context, src []byte) (maxIndent int, err error) {
 	var scan scanner.Scanner
 	file := token.NewFileSet().AddFile("", -1, len(src))
 	scan.Init(file, src, func(token.Position, string) {}, scanner.ScanComments)
-	depth, indentWork := 0, 0
+	depth, indentWork, positions := 0, 0, 0
 	for count := 0; ; count++ {
 		if count%1024 == 0 && ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		_, tok, _ := scan.Scan()
+		_, tok, literal := scan.Scan()
+		lines := 1
 		switch tok {
 		case token.EOF:
-			return min(maxDepth, (defaultIntermediateBytes-indentWork)/max(1, count)), nil
+			return min(maxDepth, (defaultIntermediateBytes-indentWork)/max(1, positions)), nil
+		case token.COMMENT:
+			// A block comment is a single token, but the printer can
+			// indent every line in it. Raw string contents stay verbatim.
+			lines += strings.Count(literal, "\n")
 		case token.LBRACE, token.LPAREN, token.LBRACK:
 			depth++
 		case token.RBRACE, token.RPAREN, token.RBRACK:
 			depth = max(0, depth-1)
 		}
-		indentWork += depth
+		positions += lines
+		indentWork += depth * lines
 		if count >= 1<<19 || depth > maxDepth || indentWork > defaultIntermediateBytes {
 			return 0, fmt.Errorf("%w: Go source too complex to format", ErrIntermediateLimit)
 		}

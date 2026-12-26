@@ -151,6 +151,26 @@ func TestGofmtBuildConstraints(t *testing.T) {
 	}
 }
 
+func TestGofmtBlockCommentIndentation(t *testing.T) {
+	// Check before printing, since a limit at the final writer is too late
+	// to protect go/printer's internal buffer.
+	const depth = 200
+	lines := strings.Repeat("x\n", 50000)
+	comment := "/*\n" + lines + "*/\n"
+	wrap := func(s string) []byte {
+		return []byte("package p;func f()" + strings.Repeat("{", depth) + "\n" + s + strings.Repeat("}", depth))
+	}
+	if _, err := checkGoSource(t.Context(), wrap(comment)); !errors.Is(err, ErrIntermediateLimit) {
+		t.Fatalf("nested block comment: %v", err)
+	}
+	if allowed, err := checkGoSource(t.Context(), []byte(comment)); err != nil || allowed >= depth {
+		t.Fatalf("fragment permits %d tabs per comment line: %v", allowed, err)
+	}
+	if _, err := checkGoSource(t.Context(), wrap("println(`"+lines+"`)\n")); err != nil {
+		t.Fatalf("literal newlines in a raw string: %v", err)
+	}
+}
+
 func TestGofmtLinkedParent(t *testing.T) {
 	ctx := t.Context()
 	ws := syntaxWorkspace(t)
