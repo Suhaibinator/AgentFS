@@ -228,7 +228,7 @@ The stages of a pipeline run together, as in a Unix shell, so a reader that has 
 
 `timeout [--] DURATION COMMAND [ARG...]` runs a registered utility with its own deadline. As in GNU `timeout`, the duration is a nonnegative number as C's `strtod` reads it, such as `2`, `.5`, `1e3`, `0x10`, or `inf`, in seconds or with the suffix `s`, `m`, `h`, or `d`. Zero disables the local timer. A duration that begins with `-`, such as `-0`, follows `--`. Lookup bypasses shell functions and shell-only builtins. The utility's exit status passes through on completion. Expiry returns 124 silently. Files the command wrote and output it passed on are kept, but a pipeline inside the timed command, such as one in a script that `find -exec .` runs, ends where it is: data in its pipes that the next stage has not had its turn to read is dropped. Invalid usage returns 125, an existing virtual path that cannot be invoked returns 126, and an unknown command returns 127. Registered Go commands observe the deadline through their context. The deadline bounds the timed command's own work, not time while another stage of the pipeline holds control: in `git log | timeout 2 head -n 100`, `head` ends with status 124 only when `git log` hands control back, after a page request that may take longer.
 
-Use `tee` to save a pipeline's output and keep reading it, as in `rg -n TODO . | tee /tmp/todos | wc -l`. Use `tee -a` to append. An unwritable destination gives status 1, and the other destinations still receive the input. As with redirection, writes stay in the virtual workspace, refuse symbolic links and respect the intermediate file size limit. Appending to existing content or repeating a destination requires a separate copy. Those copies together are limited to 32 MiB per invocation, or the engine's intermediate limit if larger.
+The shell rejects constructs outside its virtual execution policy, including arrays, backticks, standalone parenthesized groups, process substitution, and background jobs.
 
 The shell buffers output redirected from a compound command or function body until that body finishes. A command that reads the destination during the body can see the file before the buffer is written.
 
@@ -250,7 +250,21 @@ Recursive `rg` reads ignore rules from the searched directories and their parent
 
 `find` combines predicates with implicit AND, `-o`, `-not`, and parentheses. For example, `find . -name '*.go' -not -path './vendor/*'` excludes paths under `vendor` from the results. It supports name and path patterns, `-prune`, `-empty`, `-size`, `-newer`, `-print0`, `-exec`, and `-delete`. Pass parentheses and the `-exec` semicolon as quoted operands. `-exec` dispatches registered AgentFS commands.
 
-Use `xargs` to pass input to a registered utility in batches. For example, `rg -0 -l -tgo OldName . | xargs -0 -r sed -i 's/OldName/NewName/g' --` preserves spaces and newlines in paths and skips the edit if there are no matches. Without `-0`, whitespace, quotes and backslashes separate or protect arguments. An unexpected NUL is an error, so an edit cannot use a truncated filename. `-n N` limits input arguments per invocation and `-I TOKEN` substitutes each input line in the fixed arguments. Each batch is limited to 128 KiB including the command and terminators. The utility receives empty standard input. Arguments are passed directly without shell expansion or evaluation.
+### Review and edit code
+
+From the root of a mounted repository, inspect the paths, format modified Go files and review the resulting patch.
+
+```sh
+git diff --name-status -- '*.go'
+git diff --name-only -z --diff-filter=M -- '*.go' | xargs -0 -r gofmt -w --
+git diff -U5 -- '*.go'
+```
+
+The `M` filter skips deleted paths. Git prints paths relative to the repository root. Pair `-z` with `xargs -0` to preserve spaces and newlines. The final `--` protects filenames starting with a dash. Use `gofmt -d` in place of `gofmt -w` to preview the edits.
+
+Use `tee` to save a pipeline's output and keep reading it, as in `rg -n TODO . | tee /tmp/todos | wc -l`. Use `tee -a` to append. An unwritable destination gives status 1, and the other destinations still receive the input. As with redirection, writes stay in the virtual workspace, refuse symbolic links and respect the intermediate file size limit. Appending to existing content or repeating a destination requires a separate copy. Those copies together are limited to 32 MiB per invocation, or the engine's intermediate limit if larger.
+
+Use `xargs` to pass input to a registered utility in batches. For example, `rg -0 -l -tgo OldName . | xargs -0 -r sed -i 's/OldName/NewName/g' --` replaces text in matching Go files. With `-r` an empty list skips the command. Without `-0`, whitespace, quotes and backslashes separate or protect arguments. An unexpected NUL is an error, so an edit cannot use a truncated filename. `-n N` limits input arguments per invocation and `-I TOKEN` substitutes each input line in the fixed arguments. Each batch is limited to 128 KiB including the command and terminators. The utility receives empty standard input. Arguments are passed directly without shell expansion or evaluation.
 
 Use `nl -ba main.go | sed -n '40,60p'` to review a range with its original line numbers, including blank lines. By default `nl` numbers nonempty body lines. `-w3 -s: -v40` sets the width, separator and starting number. Use `-d ''` to disable logical page delimiters in source files.
 
@@ -262,11 +276,13 @@ Use `diff` to compare two files anywhere in the workspace. Pass `-` for standard
 
 Like AgentFS Git patches, `diff` uses a bounded line comparison. Repeated lines can yield different hunks from GNU diff. A heavily rewritten span may appear as one replacement. When either text input exceeds 1,048,576 lines, use `-q` to compare without printing changes. Standard input is limited to 8 MiB or the engine's intermediate limit, whichever is smaller.
 
-Run `gofmt` without operands to format standard input, including Go snippets. Named files must be complete Go source files. Directory operands recursively select non-hidden `.go` files. The formatter uses the Go standard library bundled with the AgentFS build. It does not invoke a toolchain, resolve imports or run the code. Use `-l` to list files that would change, `-d` to print a unified diff and `-w` to update changed files. `-d` returns 1 when formatting differs. A malformed file remains unchanged and the command reports an error with status 2. Other files are processed independently.
+Run `gofmt` without operands to format standard input, including Go snippets. Include the package declaration when formatting build constraints. Named files must be complete Go source files. Directory operands recursively select non-hidden `.go` files. The formatter uses the Go standard library bundled with the AgentFS build. It does not invoke a toolchain, resolve imports or run the code. Use `-l` to list files that would change, `-d` to print a unified diff and `-w` to update changed files. `-d` returns 1 when formatting differs. A malformed file remains unchanged and the command reports an error with status 2. Other files are processed independently.
 
 Both source and formatted text are limited to 8 MiB per file or the engine's intermediate limit, whichever is smaller. To bound parsing and indentation work, the formatter checks the line count, token count and nesting depth before printing. It refuses source nested more than 256 levels deep. Like redirection, `-w` preserves the file mode and refuses writes through links.
 
-The shell rejects constructs outside its virtual execution policy, including arrays, backticks, standalone parenthesized groups, process substitution, and background jobs.
+### Repository changes
+
+Use `git diff --name-only` for paths or `--name-status` for paths with change types. Add `--cached` or `--staged` to compare the index with HEAD. Use `--diff-filter=AM` to include additions and modifications or `--diff-filter=d` to exclude deletions. Pass files, directories and quoted globs after `--`. Use `-U0` for a patch without context lines. Both `--quiet` and `--exit-code` return 1 if the selected changes exist and 0 for a clean comparison. Only `--quiet` suppresses output.
 
 `git status` and `git add` honor `.gitignore` files in the mount's working tree, including nested files and negated patterns. Like Git, they skip a UTF-8 byte order mark at the start of a `.gitignore` file. Untracked ignored files are never staged, so `git add -A && git commit` leaves them out. Naming an ignored path in `git add` stages the other paths and exits with status 1. Quote a glob pathspec, as in `git add '*.txt'`, to let Git match paths across the repository. Tracked files stay tracked when a pattern matches them.
 
