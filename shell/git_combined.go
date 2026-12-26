@@ -97,7 +97,9 @@ func (r gitRepo) showCombined(ctx context.Context, parents []string, id string) 
 			return err
 		}
 		p.diffMode = mode
-		gitCombinedPatch(out, p)
+		if err := gitCombinedPatch(ctx, out, p); err != nil {
+			return err
+		}
 	}
 	_, err := r.call.Stdout.Write(out.Bytes())
 	return err
@@ -112,7 +114,7 @@ func gitCombinedMode(file gitFile) string {
 
 // gitCombinedPatch prints one path's combined diff, if it has hunks or its
 // mode differs from a parent's.
-func gitCombinedPatch(out io.Writer, p gitCombinedPath) {
+func gitCombinedPatch(ctx context.Context, out io.Writer, p gitCombinedPath) error {
 	n := len(p.parents)
 	modeDiffers := false
 	binary := p.diffMode.binary(p.result.data)
@@ -148,7 +150,7 @@ func gitCombinedPatch(out io.Writer, p gitCombinedPath) {
 	if binary {
 		header()
 		fmt.Fprintln(out, "Binary files differ")
-		return
+		return nil
 	}
 
 	result := gitLines(p.result.data)
@@ -169,10 +171,15 @@ func gitCombinedPatch(out io.Writer, p gitCombinedPath) {
 			gitReuseCombined(lines, i, j)
 			continue
 		}
-		gitCombineParent(lines, gitLines(parent.data), result, i)
+		before := gitLines(parent.data)
+		edits, err := diffEdits(ctx, before, result)
+		if err != nil {
+			return err
+		}
+		gitCombineParent(lines, before, edits, i)
 	}
 	if !gitCombinedHunks(lines, n) && !modeDiffers {
-		return
+		return nil
 	}
 	header()
 	from, to := gitQuotePath("a/"+p.path), gitQuotePath("b/"+p.path)
@@ -184,40 +191,23 @@ func gitCombinedPatch(out io.Writer, p gitCombinedPath) {
 	}
 	fmt.Fprintf(out, "--- %s\n+++ %s\n", from, to)
 	gitDumpCombined(out, lines, n)
+	return nil
 }
 
 // gitCombineParent records the differences between one parent and the result
 // in lines, as combine_diff does with a diff without context.
-func gitCombineParent(lines []gitCombinedLine, before, after []string, n int) {
+func gitCombineParent(lines []gitCombinedLine, before []string, edits []gitEdit, n int) {
 	mask := uint64(1) << n
-	cnt := len(after)
-	prefix, suffix := 0, 0
-	for prefix < len(before) && prefix < len(after) && before[prefix] == after[prefix] {
-		prefix++
-	}
-	for suffix < len(before)-prefix && suffix < len(after)-prefix && before[len(before)-1-suffix] == after[len(after)-1-suffix] {
-		suffix++
-	}
-	var edits []gitEdit
-	if prefix != len(before)-suffix || prefix != len(after)-suffix {
-		edits = gitEdits(before[prefix:len(before)-suffix], after[prefix:len(after)-suffix], prefix)
-	}
-	// Adjacent single-line edits form one hunk. Its removed lines hang on its
-	// first added line, or on the line after the removal.
-	for len(edits) > 0 {
-		end := 1
-		for end < len(edits) && edits[end].oldStart == edits[end-1].oldEnd && edits[end].newStart == edits[end-1].newEnd {
-			end++
-		}
-		first, last := edits[0], edits[end-1]
-		bucket := &lines[first.newStart]
-		for _, line := range before[first.oldStart:last.oldEnd] {
+	cnt := len(lines) - 2 // exclude the two sentinel entries
+	// Removed lines hang on the first added line or the line after the removal.
+	for _, edit := range edits {
+		bucket := &lines[edit.newStart]
+		for _, line := range before[edit.oldStart:edit.oldEnd] {
 			bucket.pending = append(bucket.pending, gitLostLine{strings.TrimSuffix(line, "\n"), mask})
 		}
-		for i := first.newStart; i < last.newEnd; i++ {
+		for i := edit.newStart; i < edit.newEnd; i++ {
 			lines[i].flag |= mask
 		}
-		edits = edits[end:]
 	}
 	parentLine := 1
 	for i := 0; i <= cnt; i++ {

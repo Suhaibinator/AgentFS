@@ -452,8 +452,7 @@ func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitD
 			return err
 		}
 	}
-	gitPatchDelta(out, delta, before, after)
-	return nil
+	return gitPatchDelta(ctx, out, delta, before, after)
 }
 
 // printPatches prints the changes between two snapshots, given as deltas
@@ -503,64 +502,59 @@ func gitPatchIndex(out io.Writer, parents []gitFile, result gitFile) {
 	fmt.Fprintln(out)
 }
 
-func gitPatchDelta(out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode) {
+func gitPatchDelta(ctx context.Context, out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode) error {
 	p, old, new := delta.path, delta.old, delta.new
 	change := gitChange(old, new)
 	if delta.from != "" {
 		change = 'R'
 	}
 	if change == ' ' {
-		return
+		return nil
 	}
 	if change == 'T' {
-		gitPatchDelta(out, gitDelta{path: p, old: old}, oldMode, newMode)
-		gitPatchDelta(out, gitDelta{path: p, new: new}, oldMode, newMode)
-		return
+		if err := gitPatchDelta(ctx, out, gitDelta{path: p, old: old}, oldMode, newMode); err != nil {
+			return err
+		}
+		return gitPatchDelta(ctx, out, gitDelta{path: p, new: new}, oldMode, newMode)
 	}
 	from := p
 	if delta.from != "" {
 		from = delta.from
 	}
 	a, b := gitQuotePath("a/"+from), gitQuotePath("b/"+p)
-	fmt.Fprintf(out, "diff --git %s %s\n", a, b)
+	var header strings.Builder
+	fmt.Fprintf(&header, "diff --git %s %s\n", a, b)
 	switch change {
 	case 'A':
-		fmt.Fprintf(out, "new file mode %s\n", gitMode(new.mode))
+		fmt.Fprintf(&header, "new file mode %s\n", gitMode(new.mode))
 		a = "/dev/null"
 	case 'D':
-		fmt.Fprintf(out, "deleted file mode %s\n", gitMode(old.mode))
+		fmt.Fprintf(&header, "deleted file mode %s\n", gitMode(old.mode))
 		b = "/dev/null"
 	case 'M', 'R':
 		if gitMode(old.mode) != gitMode(new.mode) {
-			fmt.Fprintf(out, "old mode %s\nnew mode %s\n", gitMode(old.mode), gitMode(new.mode))
+			fmt.Fprintf(&header, "old mode %s\nnew mode %s\n", gitMode(old.mode), gitMode(new.mode))
 		}
 	}
 	if change == 'R' {
-		fmt.Fprintf(out, "similarity index %d%%\nrename from %s\nrename to %s\n", delta.score*100/gitMaxScore, gitQuotePath(from), gitQuotePath(p))
+		fmt.Fprintf(&header, "similarity index %d%%\nrename from %s\nrename to %s\n", delta.score*100/gitMaxScore, gitQuotePath(from), gitQuotePath(p))
 	}
 	same := bytes.Equal(old.data, new.data)
 	if !same || old.found != new.found {
-		gitPatchIndex(out, []gitFile{old}, new)
+		gitPatchIndex(&header, []gitFile{old}, new)
 	}
 	if same {
-		return
+		return writeText(out, header.String())
 	}
 	if old.found && oldMode.binary(old.data) || new.found && newMode.binary(new.data) {
-		fmt.Fprintf(out, "Binary files %s and %s differ\n", a, b)
-		return
+		fmt.Fprintf(&header, "Binary files %s and %s differ\n", a, b)
+		return writeText(out, header.String())
 	}
-	fmt.Fprintf(out, "--- %s%s\n+++ %s%s\n", a, gitPathSeparator(a), b, gitPathSeparator(b))
-	before, after := gitLines(old.data), gitLines(new.data)
-	prefix, suffix := 0, 0
-	for prefix < len(before) && prefix < len(after) && before[prefix] == after[prefix] {
-		prefix++
+	fmt.Fprintf(&header, "--- %s%s\n+++ %s%s\n", a, gitPathSeparator(a), b, gitPathSeparator(b))
+	if err := writeText(out, header.String()); err != nil {
+		return err
 	}
-	for suffix < len(before)-prefix && suffix < len(after)-prefix && before[len(before)-1-suffix] == after[len(after)-1-suffix] {
-		suffix++
-	}
-	oldEnd, newEnd := len(before)-suffix, len(after)-suffix
-	edits := gitEdits(before[prefix:oldEnd], after[prefix:newEnd], prefix)
-	gitPrintHunks(out, before, after, edits)
+	return printUnifiedDiff(ctx, out, old.data, new.data, 3, diffGit)
 }
 
 type gitEdit struct {
@@ -568,16 +562,52 @@ type gitEdit struct {
 	newStart, newEnd int
 }
 
+// diffEdits skips the common prefix and suffix and coalesces consecutive
+// additions and deletions into a single change, in original line coordinates.
+func diffEdits(ctx context.Context, before, after []string) ([]gitEdit, error) {
+	prefix := 0
+	for prefix < len(before) && prefix < len(after) && before[prefix] == after[prefix] {
+		if prefix%4096 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		prefix++
+	}
+	if prefix == len(before) && prefix == len(after) {
+		return nil, ctx.Err()
+	}
+	oldEnd, newEnd := len(before), len(after)
+	for oldEnd > prefix && newEnd > prefix && before[oldEnd-1] == after[newEnd-1] {
+		if oldEnd%4096 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		oldEnd--
+		newEnd--
+	}
+	edits := gitEdits(ctx, before[prefix:oldEnd], after[prefix:newEnd], prefix)
+	grouped := edits[:0]
+	for _, edit := range edits {
+		if n := len(grouped); n > 0 && grouped[n-1].oldEnd == edit.oldStart && grouped[n-1].newEnd == edit.newStart {
+			grouped[n-1].oldEnd, grouped[n-1].newEnd = edit.oldEnd, edit.newEnd
+		} else {
+			grouped = append(grouped, edit)
+		}
+	}
+	return grouped, ctx.Err()
+}
+
 // gitEdits finds a shortest edit script using Myers' diagonal search.
 // Bound the search for heavily rewritten files and emit one replacement in
 // that case so patch size remains linear in the input size.
-func gitEdits(before, after []string, offset int) []gitEdit {
+func gitEdits(ctx context.Context, before, after []string, offset int) []gitEdit {
 	if len(before) == 0 || len(after) == 0 {
 		return []gitEdit{{offset, offset + len(before), offset, offset + len(after)}}
 	}
 	const maxDistance = 256
 	var trace [][]int
 	for distance := 0; distance <= min(maxDistance, len(before)+len(after)); distance++ {
+		if ctx.Err() != nil {
+			return nil
+		}
 		row := make([]int, distance+1)
 		for i := range row {
 			diagonal := 2*i - distance
@@ -592,6 +622,9 @@ func gitEdits(before, after []string, offset int) []gitEdit {
 			}
 			y := x - diagonal
 			for x < len(before) && y < len(after) && before[x] == after[y] {
+				if x%4096 == 0 && ctx.Err() != nil {
+					return nil
+				}
 				x++
 				y++
 			}
@@ -637,13 +670,35 @@ func gitHunkHeading(text string) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' || c == '$'
 }
 
-func gitPrintHunks(out io.Writer, before, after []string, edits []gitEdit) {
-	const contextLines = 3
+type diffFormat uint8
+
+const (
+	diffUnified diffFormat = iota
+	diffGit                // Include the nearest function heading.
+	diffGo                 // gofmt always prints both counts and separates touching hunks.
+)
+
+// printUnifiedDiff prints the hunks only. Callers choose their file labels
+// and binary detection before asking for a line comparison.
+func printUnifiedDiff(ctx context.Context, out io.Writer, old, new []byte, contextLines int, format diffFormat) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	before, after := gitLines(old), gitLines(new)
+	edits, err := diffEdits(ctx, before, after)
+	if err != nil {
+		return err
+	}
+	// Limit before doubling so even a very large -U count cannot overflow.
+	mergeGap := 2 * min(contextLines, max(len(before), len(after)))
+	if format == diffGo {
+		mergeGap--
+	}
 	var heading string
 	scanned := 0
 	for len(edits) != 0 {
 		end := 1
-		for end < len(edits) && edits[end].oldStart-edits[end-1].oldEnd <= 2*contextLines {
+		for end < len(edits) && edits[end].oldStart-edits[end-1].oldEnd <= mergeGap {
 			end++
 		}
 		first, last := edits[0], edits[end-1]
@@ -652,30 +707,38 @@ func gitPrintHunks(out io.Writer, before, after []string, edits []gitEdit) {
 		oldPos := first.oldStart - leading
 		// xdiff finds the nearest heading before the hunk in the old file.
 		// Retain it across hunks if no later heading supersedes it.
-		for i := oldPos - 1; i >= scanned; i-- {
-			if line := before[i]; gitHunkHeading(line) {
-				heading = " " + strings.TrimRight(line[:min(len(line), 80)], " \t\n\v\f\r")
-				break
+		if format == diffGit {
+			for i := oldPos - 1; i >= scanned; i-- {
+				if line := before[i]; gitHunkHeading(line) {
+					heading = " " + strings.TrimRight(line[:min(len(line), 80)], " \t\n\v\f\r")
+					break
+				}
 			}
+			scanned = oldPos
 		}
-		scanned = oldPos
-		fmt.Fprintf(out, "@@ -%s +%s @@%s\n", gitRange(oldPos, last.oldEnd+trailing), gitRange(first.newStart-leading, last.newEnd+trailing), heading)
-		for i := 0; i < end; {
-			start := edits[i]
-			gitPrintLines(out, ' ', before[oldPos:start.oldStart])
-			j := i + 1
-			for j < end && edits[j].oldStart == edits[j-1].oldEnd {
-				j++
+		oldRange := format.lineRange(oldPos, last.oldEnd+trailing)
+		newRange := format.lineRange(first.newStart-leading, last.newEnd+trailing)
+		if err := writeText(out, fmt.Sprintf("@@ -%s +%s @@%s\n", oldRange, newRange, heading)); err != nil {
+			return err
+		}
+		for _, edit := range edits[:end] {
+			if err := printDiffLines(ctx, out, " ", before[oldPos:edit.oldStart]); err != nil {
+				return err
 			}
-			finish := edits[j-1]
-			gitPrintLines(out, '-', before[start.oldStart:finish.oldEnd])
-			gitPrintLines(out, '+', after[start.newStart:finish.newEnd])
-			oldPos = finish.oldEnd
-			i = j
+			if err := printDiffLines(ctx, out, "-", before[edit.oldStart:edit.oldEnd]); err != nil {
+				return err
+			}
+			if err := printDiffLines(ctx, out, "+", after[edit.newStart:edit.newEnd]); err != nil {
+				return err
+			}
+			oldPos = edit.oldEnd
 		}
-		gitPrintLines(out, ' ', before[oldPos:last.oldEnd+trailing])
+		if err := printDiffLines(ctx, out, " ", before[oldPos:last.oldEnd+trailing]); err != nil {
+			return err
+		}
 		edits = edits[end:]
 	}
+	return nil
 }
 
 func gitPathSeparator(quotedPath string) string {
@@ -744,22 +807,31 @@ func gitLines(data []byte) []string {
 	return lines
 }
 
-func gitRange(start, end int) string {
+func (format diffFormat) lineRange(start, end int) string {
 	switch end - start {
 	case 0:
 		return fmt.Sprintf("%d,0", start)
 	case 1:
-		return fmt.Sprint(start + 1)
-	default:
-		return fmt.Sprintf("%d,%d", start+1, end-start)
-	}
-}
-
-func gitPrintLines(out io.Writer, prefix byte, lines []string) {
-	for _, line := range lines {
-		fmt.Fprintf(out, "%c%s", prefix, line)
-		if !strings.HasSuffix(line, "\n") {
-			fmt.Fprint(out, "\n\\ No newline at end of file\n")
+		if format != diffGo {
+			return fmt.Sprint(start + 1)
 		}
 	}
+	return fmt.Sprintf("%d,%d", start+1, end-start)
+}
+
+func printDiffLines(ctx context.Context, out io.Writer, prefix string, lines []string) error {
+	for _, line := range lines {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := writeText(out, prefix+line); err != nil {
+			return err
+		}
+		if !strings.HasSuffix(line, "\n") {
+			if err := writeText(out, "\n\\ No newline at end of file\n"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

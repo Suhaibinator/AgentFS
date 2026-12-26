@@ -132,6 +132,8 @@ func BenchmarkGitCombinedPatch(b *testing.B) {
 		parents: []gitFile{file("one"), file("two")}, added: []bool{false, false},
 	}
 	for b.Loop() {
-		gitCombinedPatch(io.Discard, change)
+		if err := gitCombinedPatch(b.Context(), io.Discard, change); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
