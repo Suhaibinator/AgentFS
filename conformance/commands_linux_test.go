@@ -35,6 +35,7 @@ func TestLinuxCacheCommands(t *testing.T) {
 		"local":    "f() { local x=inner; echo \"$x\"; }; x=outer; f; echo \"$x\"",
 		"mkdir":    "mkdir -p x/y; echo saved >x/y/z; cat x/y/z",
 		"touch":    "touch created; touch -c missing; ls -1",
+		"tee":      "cat a.txt | tee copy dir/copy | wc -l; echo end | tee -a copy; cat copy",
 		"rm":       "rm -r dir; rm a.txt; ls -1",
 		"cp":       "cp -r dir copy; cat copy/a.txt",
 		"mv":       "mv a.txt moved; mv moved dir/moved; cat dir/moved",

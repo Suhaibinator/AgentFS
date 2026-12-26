@@ -44,6 +44,7 @@ var commandForms = map[string]string{
 	"local":       "local [--] [NAME[=VALUE] ...]",
 	"mkdir":       "mkdir [-p] PATH ...",
 	"touch":       "touch [-c|--no-create] [--] FILE ...",
+	"tee":         "tee [-a|--append] [--] [FILE ...]",
 	"seq":         "seq [-w] [-s SEP] [FIRST [INCR]] LAST (integer operands)",
 	"rm":          "rm [-frR] PATH ...",
 	"cp":          "cp [-frR] SOURCE ... DEST",
