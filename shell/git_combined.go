@@ -153,6 +153,24 @@ func gitCombinedPatch(ctx context.Context, out io.Writer, p gitCombinedPath) err
 		return nil
 	}
 
+	// The result needs one line number per parent. Bound the total for
+	// octopus merges by the worst case for an ordinary two-parent merge.
+	const maxCombinedLines = 4 * maxDiffLines
+	resultCount := diffLineCount(p.result.data)
+	if resultCount > maxDiffLines {
+		return gitPatchLineLimit(p.path)
+	}
+	total := n * resultCount
+	for _, parent := range p.parents {
+		count := diffLineCount(parent.data)
+		if count > maxDiffLines {
+			return gitPatchLineLimit(p.path)
+		}
+		total += count
+	}
+	if total > maxCombinedLines {
+		return fmt.Errorf("combined patch for %q exceeds %d lines across parent comparisons. Use git show <commit>:<path> for file contents", p.path, maxCombinedLines)
+	}
 	result := gitLines(p.result.data)
 	cnt := len(result)
 	lines := make([]gitCombinedLine, cnt+2)
@@ -260,7 +278,9 @@ func gitCoalesceLost(base, lost []gitLostLine, mask uint64) []gitLostLine {
 	if len(base) == 0 {
 		return lost
 	}
-	if (len(base)+1)*(len(lost)+1) > gitCombinedCoalesceCells {
+	width := len(lost) + 1
+	// Check before multiplying, since a large table can overflow a 32-bit int.
+	if len(base)+1 > gitCombinedCoalesceCells/width {
 		return append(base, lost...)
 	}
 	const (
@@ -268,7 +288,6 @@ func gitCoalesceLost(base, lost []gitLostLine, mask uint64) []gitLostLine {
 		fromBase
 		fromNew
 	)
-	width := len(lost) + 1
 	directions := make([]byte, (len(base)+1)*width)
 	for i := range len(base) + 1 {
 		directions[i*width] = fromBase

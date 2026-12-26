@@ -23,9 +23,16 @@ type diffOptions struct {
 // when nearly every byte in a large file is a newline.
 const maxDiffLines = 1 << 20
 
-func tooManyDiffLines(data []byte) bool {
+func diffLineCount(data []byte) int {
+	if len(data) == 0 {
+		return 0
+	}
 	// A final newline terminates its line rather than adding an empty one.
-	return len(data) > maxDiffLines && bytes.Count(data[:len(data)-1], []byte{'\n'}) >= maxDiffLines
+	return 1 + bytes.Count(data[:len(data)-1], []byte{'\n'})
+}
+
+func tooManyDiffLines(data []byte) bool {
+	return len(data) > maxDiffLines && diffLineCount(data) > maxDiffLines
 }
 
 func (o *diffOptions) set(option, value string) error {

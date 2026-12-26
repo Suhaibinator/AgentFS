@@ -255,12 +255,15 @@ Recursive `rg` reads ignore rules from the searched directories and their parent
 From the root of a mounted repository, inspect the paths, format modified Go files and review the resulting patch.
 
 ```sh
-git diff --name-status -- '*.go'
-git diff --name-only -z --diff-filter=M -- '*.go' | xargs -0 -r gofmt -w --
+set -o pipefail
+git diff --name-status -- '*.go' &&
+git diff --name-only -z --diff-filter=M -- '*.go' | xargs -0 -r gofmt -w -- &&
 git diff -U5 -- '*.go'
 ```
 
-The `M` filter skips deleted paths. Git prints paths relative to the repository root. Pair `-z` with `xargs -0` to preserve spaces and newlines. The final `--` protects filenames starting with a dash. Use `gofmt -d` in place of `gofmt -w` to preview the edits.
+The `M` filter skips deleted paths. Git prints paths relative to the repository root. Pair `-z` with `xargs -0` to preserve spaces and newlines. The final `--` protects filenames starting with a dash. With `pipefail`, a Git error also fails the pipeline.
+
+To preview changes, use `gofmt -l` in the pipeline to list files or `gofmt -d` to print patches. A difference gives `gofmt -d` status 1, which `xargs` reports as 123. Check diagnostics because a command error can also produce 123.
 
 Use `tee` to save a pipeline's output and keep reading it, as in `rg -n TODO . | tee /tmp/todos | wc -l`. Use `tee -a` to append. An unwritable destination gives status 1, and the other destinations still receive the input. As with redirection, writes stay in the virtual workspace, refuse symbolic links and respect the intermediate file size limit. Appending to existing content or repeating a destination requires a separate copy. Those copies together are limited to 32 MiB per invocation, or the engine's intermediate limit if larger.
 
@@ -288,7 +291,7 @@ Use `git diff --name-only` for paths or `--name-status` for paths with change ty
 
 `git switch` and `git checkout` preserve ignored, untracked files when the target in the same repository leaves their paths free. A collision, a tracked edit, an ordinary untracked file, staged changes or unpublished commits still block the switch. The target must contain the working directory. Host calls to `shell.CheckoutBranch`, including `gh pr checkout`, retain the stricter clean-worktree requirement.
 
-Git patches show abbreviated SHA-1 blob IDs and hunk headings. Diff and show honor `diff`, `-diff`, `!diff` and the `binary` macro in working-tree and staged `.gitattributes` files. The embedded commands do not run external drivers.
+Git patches show abbreviated SHA-1 blob IDs and hunk headings. Diff and show honor `diff`, `-diff`, `!diff` and the `binary` macro in working-tree and staged `.gitattributes` files. The embedded commands do not run external drivers. Text patches are limited to 1,048,576 lines per input. Combined patches for merges also limit the sum of parent and result lines across comparisons to 4,194,304. Larger files can still be reviewed with `git diff --name-status` and `git show HEAD:path`.
 
 Checking out a tag or commit detaches HEAD. `git status` then reports `HEAD detached at v1.0`, and files can be read, edited, staged, and compared. A detached HEAD cannot hold commits in the workspace, so `git commit` and `git push` are refused there. Clear any edits and return with `git switch <branch>`. As in Git, checkout feedback such as `Switched to branch 'main'` goes to standard error, and the branch tracking sentence goes to standard output. Tags are read-only: the workspace lists and checks out existing tags but cannot create or delete them.
 

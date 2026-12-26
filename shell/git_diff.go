@@ -757,6 +757,10 @@ func gitPatchIndex(out io.Writer, parents []gitFile, result gitFile) {
 	fmt.Fprintln(out)
 }
 
+func gitPatchLineLimit(name string) error {
+	return fmt.Errorf("cannot show patch for %q: input exceeds %d lines. Use git diff --name-only for changed paths or git show <commit>:<path> for file contents", name, maxDiffLines)
+}
+
 func gitPatchDelta(ctx context.Context, out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode, contextLines int) error {
 	p, old, new := delta.path, delta.old, delta.new
 	change := gitChange(old, new)
@@ -767,10 +771,20 @@ func gitPatchDelta(ctx context.Context, out io.Writer, delta gitDelta, oldMode, 
 		return nil
 	}
 	if change == 'T' {
+		// A type change prints two patches. Check the addition before
+		// writing the deletion, which checks its own input below.
+		if !newMode.binary(new.data) && tooManyDiffLines(new.data) {
+			return gitPatchLineLimit(p)
+		}
 		if err := gitPatchDelta(ctx, out, gitDelta{path: p, old: old}, oldMode, newMode, contextLines); err != nil {
 			return err
 		}
 		return gitPatchDelta(ctx, out, gitDelta{path: p, new: new}, oldMode, newMode, contextLines)
+	}
+	same := bytes.Equal(old.data, new.data)
+	binary := old.found && oldMode.binary(old.data) || new.found && newMode.binary(new.data)
+	if !same && !binary && (tooManyDiffLines(old.data) || tooManyDiffLines(new.data)) {
+		return gitPatchLineLimit(p)
 	}
 	from := p
 	if delta.from != "" {
@@ -794,14 +808,13 @@ func gitPatchDelta(ctx context.Context, out io.Writer, delta gitDelta, oldMode, 
 	if change == 'R' {
 		fmt.Fprintf(&header, "similarity index %d%%\nrename from %s\nrename to %s\n", delta.score*100/gitMaxScore, gitQuotePath(from), gitQuotePath(p))
 	}
-	same := bytes.Equal(old.data, new.data)
 	if !same || old.found != new.found {
 		gitPatchIndex(&header, []gitFile{old}, new)
 	}
 	if same {
 		return writeText(out, header.String())
 	}
-	if old.found && oldMode.binary(old.data) || new.found && newMode.binary(new.data) {
+	if binary {
 		fmt.Fprintf(&header, "Binary files %s and %s differ\n", a, b)
 		return writeText(out, header.String())
 	}

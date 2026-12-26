@@ -1,13 +1,79 @@
 package shell
 
 import (
+	"bytes"
 	"context"
+	"io/fs"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
+
+func TestGitDiffLineLimit(t *testing.T) {
+	ws, _, _ := gitFixture(t)
+	ctx := t.Context()
+	if err := ws.WriteFile(ctx, "file.txt", bytes.Repeat([]byte{'\n'}, maxDiffLines+1)); err != nil {
+		t.Fatal(err)
+	}
+	checkLimit := func(script string) {
+		t.Helper()
+		status, out, diag := runScript(t, ws, script)
+		if status == 0 || strings.Contains(out, "diff --git") || !strings.Contains(diag, "file.txt") ||
+			!strings.Contains(diag, "1048576 lines") || !strings.Contains(diag, "git diff --name-only") {
+			t.Fatalf("%s: status %d stdout %.120q stderr %q", script, status, out, diag)
+		}
+	}
+	checkLimit("git diff")
+	if status, out, diag := runScript(t, ws, "git diff --quiet"); status != 1 || out != "" || diag != "" {
+		t.Fatalf("quiet: status %d stdout %.120q stderr %q", status, out, diag)
+	}
+	gitRun(t, ctx, ws, "add", "file.txt")
+	checkLimit("git diff --cached")
+	if got := gitRun(t, ctx, ws, "diff", "--cached", "--name-only"); got != "file.txt\n" {
+		t.Fatalf("name-only: %.120q", got)
+	}
+	gitRun(t, ctx, ws, "commit", "-m", "many lines")
+	checkLimit("git show HEAD")
+	if err := ws.WriteFile(ctx, "file.txt", []byte("short\n")); err != nil {
+		t.Fatal(err)
+	}
+	checkLimit("git diff")
+	if err := ws.WriteFile(ctx, ".gitattributes", []byte("file.txt -diff\n")); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitRun(t, ctx, ws, "diff"); !strings.Contains(got, "Binary files") {
+		t.Fatalf("binary: %.120q", got)
+	}
+}
+
+func TestGitDiffLineLimitBeforeTypeAndMergeHeaders(t *testing.T) {
+	large := gitFile{data: bytes.Repeat([]byte{'\n'}, maxDiffLines+1), mode: 0644, found: true}
+	small := gitFile{data: []byte("short\n"), mode: 0644, found: true}
+	link := gitFile{data: []byte("link"), mode: fs.ModeSymlink | 0777, found: true}
+	var out bytes.Buffer
+	if err := gitPatchDelta(t.Context(), &out, gitDelta{path: "file", old: link, new: large}, gitAutoDiff, gitAutoDiff, 3); err == nil || out.Len() != 0 {
+		t.Fatalf("type change: error %v stdout %.120q", err, &out)
+	}
+	full, half := large, large
+	full.data = large.data[:maxDiffLines]
+	half.data = large.data[:maxDiffLines/2]
+	for _, p := range []gitCombinedPath{
+		{path: "file", result: large, parents: []gitFile{small, small}},
+		{path: "file", result: small, parents: []gitFile{small, large}},
+		{path: "file", result: full, parents: []gitFile{half, half, half}},
+	} {
+		if err := gitCombinedPatch(t.Context(), &out, p); err == nil || out.Len() != 0 {
+			t.Fatalf("merge: error %v stdout %.120q", err, &out)
+		}
+	}
+	binary := gitCombinedPath{path: "file", result: large, parents: []gitFile{small, small}, diffMode: gitBinaryDiff}
+	if err := gitCombinedPatch(t.Context(), &out, binary); err != nil || !strings.Contains(out.String(), "Binary files differ") {
+		t.Fatalf("binary merge: error %v stdout %.120q", err, &out)
+	}
+}
 
 type gitDiffReads struct {
 	scm.Provider
