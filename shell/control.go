@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"strconv"
+	"strings"
 )
 
 // ErrExecutionLimit reports exhaustion of the script's step, time or nesting budget.
@@ -102,9 +104,35 @@ func (r *runner) subshell() (*runner, func()) {
 	return &child, func() { state.Cwd, state.Env, state.Functions = cwd, env, functions }
 }
 
+// checkUtility checks the target of timeout or xargs before invocation.
+// A lookup failure is distinct from a registered command exiting 126 or 127.
+// Some shell builtins (e.g. printf and test) also exist as utilities.
+func (c *Call) checkUtility(ctx context.Context, caller, name string) (int, error) {
+	switch name {
+	case "cd", "help", "local", "read", "source":
+	default:
+		if !specialBuiltins[name] && c.shell.engine.Commands[name] != nil {
+			return 0, nil
+		}
+	}
+	status, message := 127, fmt.Sprintf("command not found: %q", name)
+	if strings.Contains(name, "/") {
+		_, err := c.FS.Stat(ctx, name)
+		if err == nil {
+			status, message = 126, fmt.Sprintf("cannot execute virtual path %q", name)
+		} else if ctx.Err() != nil || isLimitError(err) {
+			return 1, err
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			status, message = 126, err.Error()
+		}
+	}
+	_, err := fmt.Fprintln(c.Stderr, caller+":", message)
+	return status, err
+}
+
 // invokeUtility runs an already expanded command in its own shell state,
 // sharing the script's filesystem, budgets and streams. Like an external
-// utility, find -exec and timeout look up the target without shell functions.
+// utility, find -exec, timeout and xargs bypass shell functions.
 func (c *Call) invokeUtility(ctx context.Context, args []string) (int, error) {
 	if err := c.shell.budget.take(ctx); err != nil {
 		return 1, err
