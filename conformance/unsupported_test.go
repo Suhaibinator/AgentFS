@@ -19,7 +19,6 @@ func TestUnsupportedShellCommands(t *testing.T) {
 	for _, tc := range []struct {
 		name, script, reason, alternative string
 	}{
-		{"argument expansion", "xargs cat", "xargs", "command not found"},
 		{"column processing", "awk '{print $1}' a.txt", "awk", "command not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -85,6 +84,7 @@ func TestUnsupportedCommandOptions(t *testing.T) {
 		{"head --afs-unknown a.txt", "-n"},
 		{"cut --afs-unknown a.txt", "-f"},
 		{"diff --afs-unknown a.txt b.txt", "-u"},
+		{"xargs --afs-unknown cat", "-n"},
 		{"sort --afs-unknown a.txt", "-r"},
 		{"wc --afs-unknown a.txt", "-l"},
 		{"grep --afs-unknown alpha a.txt", "Usage: grep"},
