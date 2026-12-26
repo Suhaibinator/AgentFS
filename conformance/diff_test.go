@@ -14,8 +14,10 @@ func TestDiffFiles(t *testing.T) {
 		"diff a.txt empty",
 		"diff -q a.txt 'two words'",
 		"echo first > old; echo second > new; diff old new",
-		"sed 's/beta/updated/' a.txt | diff a.txt -",
-		"cat a.txt | diff - a.txt",
+		// BSD diff can spool stdin outside the macOS oracle's writable
+		// directory. Keep both operands inside the fixture on that platform.
+		"sed 's/beta/updated/' a.txt > updated; diff a.txt updated",
+		"cat a.txt > copy; diff copy a.txt",
 	} {
 		t.Run(script, func(t *testing.T) { compareStatus(t, script) })
 	}
@@ -43,6 +45,8 @@ func TestLinuxCacheDiff(t *testing.T) {
 		"diff '' a.txt",
 		"diff -N '' a.txt",
 		"diff --strip-trailing-cr --report-identical-files crlf a.txt",
+		"sed 's/beta/updated/' a.txt | diff a.txt -",
+		"cat a.txt | diff - a.txt",
 		"printf 'beta\\ngamma' | diff -qs - b.txt",
 		"diff - - <a.txt",
 		"{ diff - -; cat; } <a.txt",

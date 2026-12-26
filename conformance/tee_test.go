@@ -10,7 +10,7 @@ import (
 func TestTee(t *testing.T) {
 	for _, script := range []string{
 		`printf 'raw\000bytes' | tee`,
-		`printf 'v1\n' | tee 'two words' a.txt bin/exe | wc -l; cat a.txt`,
+		`printf 'v1\n' | tee 'two words' a.txt bin/exe | sed 's/v1/v2/'; cat a.txt`,
 		`tee a.txt <a.txt; cat a.txt`,
 		`tee -a a.txt <b.txt; cat a.txt`,
 		`echo saved | tee dir missing/out valid`,
@@ -20,6 +20,7 @@ func TestTee(t *testing.T) {
 	}
 	if runtime.GOOS == "linux" {
 		for _, script := range []string{
+			`printf 'v1\n' | tee 'two words' a.txt bin/exe | wc -l; cat a.txt`,
 			`printf 'data' | tee --append a.txt ./a.txt b.txt; cat a.txt`,
 			`tee -- - -a /dev/null <a.txt; cat ./- ./-a`,
 			`printf test | tee dir partial missing/nested`,
