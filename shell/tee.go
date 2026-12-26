@@ -12,6 +12,8 @@ import (
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
+const teeBlockSize = 8192
+
 // Open destinations before reading, as for a shell redirect. Stream stdout
 // immediately, but keep just one bounded copy for all the files. Writing
 // each chunk back to the VFS would retain a blob for every growing prefix.
@@ -103,14 +105,16 @@ func teeCommand(ctx context.Context, c *Call) error {
 	if len(targets) != 0 {
 		writers = append(writers, input)
 	}
-	const blockSize = 8192
-	_, copyErr := io.CopyBuffer(io.MultiWriter(writers...), textContextReader{ctx, c.Stdin}, make([]byte, blockSize))
+	_, copyErr := io.CopyBuffer(io.MultiWriter(writers...), textContextReader{ctx, c.Stdin}, make([]byte, teeBlockSize))
 	if isLimitError(copyErr) || isContextInterruption(copyErr) {
 		return copyErr
 	}
 	// A downstream reader may have stopped early. Keep the blocks tee
 	// already forwarded, then propagate the broken pipe without diagnosing it.
 	if input.Len() > 0 {
+		// Appending to many distinct prefixes creates a separate blob for
+		// each destination. Bound the combined work as well as each file.
+		remaining := max(32<<20, r.limit)
 		for _, file := range targets {
 			data := input.Bytes()
 			if appendMode {
@@ -121,17 +125,10 @@ func teeCommand(ctx context.Context, c *Call) error {
 					}
 					continue
 				}
-				if len(data) > (r.limit-len(previous))/file.copies {
-					return fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, r.limit)
+				data, err = teeAppend(previous, data, file.copies, r.limit, &remaining)
+				if err != nil {
+					return err
 				}
-				// Repeated names append each input block once per operand.
-				joined := slices.Grow(previous, len(data)*file.copies)
-				for block := range slices.Chunk(data, blockSize) {
-					for range file.copies {
-						joined = append(joined, block...)
-					}
-				}
-				data = joined
 			}
 			if err := c.FS.WriteFile(ctx, file.path, data); err != nil {
 				if err := fail(file.name, err); err != nil {
@@ -146,6 +143,29 @@ func teeCommand(ctx context.Context, c *Call) error {
 		return copyErr
 	}
 	return Exit(status)
+}
+
+func teeAppend(previous, data []byte, copies, limit int, remaining *int) ([]byte, error) {
+	// Empty destinations can all share the original input blob.
+	if len(previous) == 0 && copies == 1 {
+		return data, nil
+	}
+	if len(data) > (limit-len(previous))/copies {
+		return nil, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, limit)
+	}
+	size := len(previous) + len(data)*copies
+	if size > *remaining {
+		return nil, fmt.Errorf("%w: combined tee append size", ErrIntermediateLimit)
+	}
+	*remaining -= size
+	// Repeated names append each input block once per operand.
+	joined := slices.Grow(previous, len(data)*copies)
+	for block := range slices.Chunk(data, teeBlockSize) {
+		for range copies {
+			joined = append(joined, block...)
+		}
+	}
+	return joined, nil
 }
 
 // A pipeline's last stage inherits the enclosing shell's redirects.

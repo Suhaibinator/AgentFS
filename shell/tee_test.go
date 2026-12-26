@@ -73,3 +73,22 @@ func TestTeeCancelsBeforeOpening(t *testing.T) {
 		t.Fatalf("after cancellation = %q, %v", data, err)
 	}
 }
+
+func TestTeeAppendBudget(t *testing.T) {
+	input := bytes.Repeat([]byte("A"), teeBlockSize)
+	input = append(input, 'B')
+	limit := 1 + len(input)*2
+	remaining := limit
+	got, err := teeAppend([]byte("x"), input, 2, limit, &remaining)
+	want := "x" + strings.Repeat("A", teeBlockSize*2) + "BB"
+	if err != nil || string(got) != want || remaining != 0 {
+		t.Fatalf("repeated destination: %d bytes, %d left, %v", len(got), remaining, err)
+	}
+	if _, err := teeAppend([]byte("y"), input, 1, limit, &remaining); !errors.Is(err, ErrIntermediateLimit) {
+		t.Fatalf("combined appends exceeded budget: %v", err)
+	}
+	got, err = teeAppend(nil, input, 1, limit, &remaining)
+	if err != nil || !bytes.Equal(got, input) || remaining != 0 {
+		t.Fatalf("shared input: %d bytes, %d left, %v", len(got), remaining, err)
+	}
+}
