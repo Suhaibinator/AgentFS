@@ -55,7 +55,9 @@ func TestXargsDispatch(t *testing.T) {
 		{"xargs source a.txt", "", "command not found", 127},
 		{"f() { echo hello; }; xargs f", "", "command not found", 127},
 		{"cat() { echo override; }; echo a.txt | xargs cat", "alpha\n", "", 0},
+		{"printf 'a.txt dir/a.txt' | xargs -n1 timeout 5 xargs cat", "alpha\ninner\n", "", 0},
 		{"set -o pipefail; seq 1 200000 | xargs -n1 echo | head -n1", "1\n", "", 141},
+		{"set -o pipefail; seq 1 200000 | xargs -n1 xargs echo | nl -ba | cut -f2- | head -n1", "1\n", "", 141},
 	} {
 		status, out, diag := runScript(t, syntaxWorkspace(t), tc.script)
 		if status != tc.status || out != tc.out || !strings.Contains(diag, tc.diagnostic) || tc.diagnostic == "" && diag != "" {
