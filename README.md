@@ -199,7 +199,7 @@ AgentFS parses shell scripts with mvdan/sh v3.15.0 and validates the entire synt
 | `help` | List registered commands. Use `help NAME` for a command's supported form or `help syntax` for control flow and execution limits. |
 | `timeout` | `timeout 2s git status \| cat` gives `git status` two seconds. The reader can finish consuming its output. |
 | `pwd`, `cd`, `ls`, `tree`, `find` | `ls -la /backend`, `tree -L 2`, `find . -name '*.go'` |
-| `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `sort`, `uniq`, `seq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
+| `cat`, `head`, `tail`, `cut`, `grep`, `rg`, `wc`, `sort`, `uniq`, `seq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
 | `echo`, `true`, `false`, `exit`, `set`, `export` | Write text (`echo -e` interprets backslash escapes) and control execution. `exit [N]` stops the script. `set -e`, `set -u`, and `set -o pipefail` follow POSIX sh, and any other `set` usage stops the script with status 2. |
 | `test`, `[`, `printf`, `read`, `local` | Test values and virtual paths, write formatted text, read a line from standard input, and declare function-local variables. |
 | `:`, `break`, `continue`, `return`, `.`, `source` | `:` succeeds. `break [N]` and `continue [N]` control enclosing loops. `return [STATUS]` leaves the current function or sourced file. `. FILE [ARG ...]` and `source FILE [ARG ...]` run a workspace file in the current shell. |
@@ -247,7 +247,9 @@ Recursive `rg` reads ignore rules from the searched directories and their parent
 
 `find` combines predicates with implicit AND, `-o`, `-not`, and parentheses. For example, `find . -name '*.go' -not -path './vendor/*'` excludes paths under `vendor` from the results. It supports name and path patterns, `-prune`, `-empty`, `-size`, `-newer`, `-print0`, `-exec`, and `-delete`. Pass parentheses and the `-exec` semicolon as quoted operands. `-exec` dispatches registered AgentFS commands.
 
-For common `awk` and `cut` tasks, use `grep` or `rg` to filter lines and `sed` substitutions to extract delimited fields. Use `git diff` to review changes in a mounted repository. The shell rejects constructs outside its virtual execution policy, including arrays, backticks, standalone parenthesized groups, process substitution, and background jobs.
+Use `rg -n TODO . | cut -d: -f1,2` to extract paths and line numbers from colon-delimited results. `cut -f` defaults to tab-separated fields. Use `-s` to skip undelimited lines, `--complement` to select the remaining fields and `-z` to read and write NUL-terminated records. As in GNU coreutils 9.7, `cut -b` and `cut -c` both count bytes.
+
+For common `awk` tasks, use `grep` or `rg` to filter lines and `cut` or `sed` to extract fields. Use `git diff` to review changes in a mounted repository. The shell rejects constructs outside its virtual execution policy, including arrays, backticks, standalone parenthesized groups, process substitution, and background jobs.
 
 `git status` and `git add` honor `.gitignore` files in the mount's working tree, including nested files and negated patterns. Like Git, they skip a UTF-8 byte order mark at the start of a `.gitignore` file. Untracked ignored files are never staged, so `git add -A && git commit` leaves them out. Naming an ignored path in `git add` stages the other paths and exits with status 1. Quote a glob pathspec, as in `git add '*.txt'`, to let Git match paths across the repository. Tracked files stay tracked when a pattern matches them.
 

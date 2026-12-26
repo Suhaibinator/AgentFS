@@ -31,6 +31,7 @@ var commandForms = map[string]string{
 	"tail":        "tail [-n COUNT] [FILE ...]",
 	"grep":        "grep [-F|-E] [-airnovclqHhwx] [-e PATTERN ...] [PATTERN] [FILE ...]",
 	"rg":          "rg --help",
+	"cut":         "cut (-b LIST|-c LIST|-f LIST) [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [FILE ...]",
 	"wc":          "wc [-lwcm] [FILE ...]",
 	"sort":        "sort [-rnu] [FILE ...]",
 	"uniq":        "uniq [-cdu] [FILE]",
@@ -114,9 +115,7 @@ func (e *Engine) commandHint(name string) string {
 	case "xargs":
 		return "use explicit path arguments, or a pipeline for commands that read standard input"
 	case "awk":
-		return "use grep to select lines or sed -E to extract fields"
-	case "cut":
-		return "use sed -E with a capture group to extract a field"
+		return "use grep to select lines or cut to extract fields"
 	case "diff":
 		return "use git diff for repository changes or cat to inspect each file"
 	}

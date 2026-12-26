@@ -3,6 +3,7 @@ package shell
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -65,7 +66,9 @@ func parseTextOptions(args []string, long map[string]string, valueOptions []stri
 
 // textRecords passes records, including any terminator, to visit. Ordinary
 // lines borrow the reader's buffer. Longer records reuse one scratch slice.
-func textRecords(ctx context.Context, r io.Reader, sep byte, visit func([]byte) error) error {
+// Only the host's standard input can supply an unbounded record. Virtual
+// files have finite contents, and the shell already limits pipes.
+func textRecords(ctx context.Context, r io.Reader, sep byte, external bool, visit func([]byte) error) error {
 	in := bufio.NewReader(r)
 	var scratch []byte
 	for {
@@ -74,6 +77,9 @@ func textRecords(ctx context.Context, r io.Reader, sep byte, visit func([]byte) 
 		}
 		record, err := in.ReadSlice(sep)
 		if err == bufio.ErrBufferFull || len(scratch) != 0 {
+			if external && len(scratch) > defaultIntermediateBytes-len(record) {
+				return fmt.Errorf("standard input record exceeds %d bytes", defaultIntermediateBytes)
+			}
 			scratch = append(scratch, record...)
 			if err == bufio.ErrBufferFull {
 				continue
