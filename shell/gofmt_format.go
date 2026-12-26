@@ -52,6 +52,31 @@ func checkGoSource(ctx context.Context, src []byte) (maxIndent int, err error) {
 	}
 }
 
+// ast.SortImports removes duplicates and blank lines by repeatedly shifting
+// the rest of the file's line table. Bound the possible number of entries
+// moved before calling it. Use physical lines, ignoring //line directives.
+func sortGoImports(set *token.FileSet, file *ast.File) error {
+	if len(file.Imports) == 0 {
+		return nil
+	}
+	const maxLineMoves = 1 << 28
+	remaining := maxLineMoves / set.File(file.Package).LineCount()
+	for _, decl := range file.Decls {
+		group, ok := decl.(*ast.GenDecl)
+		if !ok || group.Tok != token.IMPORT {
+			break
+		}
+		if group.Lparen.IsValid() && len(group.Specs) > 0 {
+			remaining -= set.PositionFor(group.Rparen, false).Line - set.PositionFor(group.Lparen, false).Line + 1
+			if remaining < 0 {
+				return fmt.Errorf("%w: Go import blocks too large to sort", ErrIntermediateLimit)
+			}
+		}
+	}
+	ast.SortImports(set, file)
+	return nil
+}
+
 // Only stdin accepts fragments. Parse them as declarations or statements
 // inside a temporary package, keeping the original line numbers. The parser
 // always gets virtual bytes, even for an empty file. A nil interface would
@@ -83,7 +108,12 @@ func formatGoSource(ctx context.Context, name string, src []byte, stdin bool, li
 		return nil, err
 	}
 
-	ast.SortImports(set, file)
+	if err := sortGoImports(set, file); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Match cmd/gofmt's number normalization. Calling go/format.Node on
 	// grouped imports first prints the entire file into an unbounded buffer.
 	const normalizeNumbers printer.Mode = 1 << 30

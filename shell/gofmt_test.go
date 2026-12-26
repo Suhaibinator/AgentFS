@@ -171,6 +171,16 @@ func TestGofmtBlockCommentIndentation(t *testing.T) {
 	}
 }
 
+func TestGofmtImportLineWork(t *testing.T) {
+	const n = 1 << 14
+	for _, block := range []string{strings.Repeat("\"fmt\"\n", n), "\"fmt\"\n" + strings.Repeat("\n", n)} {
+		src := "package p\nimport (\n" + block + ")\n" + strings.Repeat("var v int\n", n)
+		if _, err := formatGoSource(t.Context(), "input", []byte(src), false, defaultIntermediateBytes); !errors.Is(err, ErrIntermediateLimit) {
+			t.Fatalf("oversized import block: %v", err)
+		}
+	}
+}
+
 func TestGofmtLinkedParent(t *testing.T) {
 	ctx := t.Context()
 	ws := syntaxWorkspace(t)
