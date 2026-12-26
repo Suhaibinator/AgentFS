@@ -17,36 +17,119 @@ import (
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
-func (r gitRepo) diff(ctx context.Context, cached bool) error {
-	if cached {
-		index := r.index()
-		var deltas []gitDelta
-		for _, p := range gitPaths(index) {
-			base, err := r.base(ctx, p)
-			if err != nil {
-				return err
+type gitDiffOptions struct {
+	cached, quiet, exitCode, nul bool
+	names                        string // --name-only or --name-status
+}
+
+func (r gitRepo) diff(ctx context.Context, args []string) error {
+	var opts gitDiffOptions
+	for _, arg := range args {
+		switch arg {
+		case "--cached", "--staged":
+			opts.cached = true
+		case "--name-only", "--name-status":
+			if opts.names != "" && opts.names != arg {
+				return r.fatal(128, "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together\n")
 			}
-			staged, err := r.nodeFile(index[p])
-			if err != nil {
-				return err
-			}
-			deltas = append(deltas, gitDelta{path: r.relative(p), old: base, new: staged})
+			opts.names = arg
+		case "-z":
+			opts.nul = true
+		case "--quiet":
+			opts.quiet = true
+		case "--exit-code":
+			opts.exitCode = true
+		default:
+			return gitArgumentError("diff", args, "git diff or git diff --cached --name-status")
 		}
-		return r.printPatches(ctx, r.call.Stdout, deltas)
+	}
+
+	var paths map[string]vfs.Node
+	if opts.cached {
+		paths = r.index()
+	} else {
+		paths = r.candidates(r.root)
 	}
 	attrs := r.diffAttributes()
-	for _, p := range gitPaths(r.candidates(r.root)) {
-		_, index, work, err := r.files(ctx, p)
+	emit := func(delta gitDelta) error {
+		if opts.names != "" {
+			return opts.printName(r.call.Stdout, delta)
+		}
+		return attrs.patch(ctx, r.call.Stdout, delta)
+	}
+	changed := false
+	var staged []gitDelta
+	for _, p := range gitPaths(paths) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		delta, err := r.diffDelta(ctx, p, opts.cached)
 		if err != nil {
 			return err
 		}
-		if index.found {
-			if err := attrs.patch(ctx, r.call.Stdout, gitDelta{path: r.relative(p), old: index, new: work}); err != nil {
-				return err
-			}
+		if gitChange(delta.old, delta.new) == ' ' {
+			continue
+		}
+		if opts.quiet {
+			return Exit(1)
+		}
+		changed = true
+		// Staged deletions and additions can pair up as renames. Unstaged
+		// changes never include new files, so stream them as they are read.
+		if opts.cached {
+			staged = append(staged, delta)
+		} else if err := emit(delta); err != nil {
+			return err
 		}
 	}
+	if len(staged) != 0 {
+		if err := r.emitRenamed(ctx, staged, emit); err != nil {
+			return err
+		}
+	}
+	if opts.exitCode && changed {
+		return Exit(1)
+	}
 	return nil
+}
+
+// diffDelta reads just the two snapshots being compared. In particular,
+// checking unstaged edits to an indexed path needs no HEAD blob.
+func (r gitRepo) diffDelta(ctx context.Context, p string, cached bool) (gitDelta, error) {
+	delta := gitDelta{path: r.relative(p)}
+	node, staged := r.call.FS.State.Index[p]
+	var err error
+	if cached || !staged {
+		delta.old, err = r.base(ctx, p)
+	} else {
+		delta.old, err = r.nodeFile(node)
+	}
+	if err != nil {
+		return gitDelta{}, err
+	}
+	if cached {
+		delta.new, err = r.nodeFile(node)
+	} else if delta.old.found {
+		delta.new, err = r.work(ctx, p)
+	}
+	return delta, err
+}
+
+func (opts gitDiffOptions) printName(out io.Writer, delta gitDelta) error {
+	sep, end := "\t", "\n"
+	name := gitQuotePath
+	if opts.nul {
+		sep, end = "\x00", "\x00"
+		name = func(s string) string { return s }
+	}
+	if opts.names == "--name-only" {
+		return writeText(out, name(delta.path)+end)
+	}
+	if delta.from != "" {
+		status := fmt.Sprintf("R%03d", delta.score*100/gitMaxScore)
+		return writeText(out, status+sep+name(delta.from)+sep+name(delta.path)+end)
+	}
+	return writeText(out, string(gitChange(delta.old, delta.new))+sep+name(delta.path)+end)
 }
 
 // Unlike checkout, show prefers a tag when a branch has the same name.
@@ -458,13 +541,22 @@ func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitD
 // printPatches prints the changes between two snapshots, given as deltas
 // ordered by repository-relative path, with git's default rename detection.
 func (r gitRepo) printPatches(ctx context.Context, out io.Writer, deltas []gitDelta) error {
+	attrs := r.diffAttributes()
+	return r.emitRenamed(ctx, deltas, func(delta gitDelta) error {
+		return attrs.patch(ctx, out, delta)
+	})
+}
+
+func (r gitRepo) emitRenamed(ctx context.Context, deltas []gitDelta, emit func(gitDelta) error) error {
 	deltas, err := r.renames(ctx, deltas)
 	if err != nil {
 		return err
 	}
-	attrs := r.diffAttributes()
 	for _, delta := range deltas {
-		if err := attrs.patch(ctx, out, delta); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := emit(delta); err != nil {
 			return err
 		}
 	}

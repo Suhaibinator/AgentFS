@@ -67,10 +67,7 @@ func runGit(ctx context.Context, call *Call) error {
 		}
 		return r.status(ctx, format)
 	case "diff":
-		if len(args) > 1 || (len(args) == 1 && args[0] != "--cached" && args[0] != "--staged") {
-			return gitArgumentError(subcommand, args, "git diff or git diff --cached")
-		}
-		return r.diff(ctx, len(args) > 0)
+		return r.diff(ctx, args)
 	case "log":
 		return r.log(ctx, args)
 	case "show":
