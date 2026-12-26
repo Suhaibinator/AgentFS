@@ -129,4 +129,10 @@ func TestGitCoalesceLost(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("coalesced = %v, want %v", got, want)
 	}
+	// The unbounded table here would have 2^32 cells. Even on 32-bit
+	// builds the fallback must list the two inputs separately.
+	many := make([]gitLostLine, 1<<16-1)
+	if got := gitCoalesceLost(many, many, 2); len(got) != 2*len(many) {
+		t.Fatalf("large merge: got %d lines", len(got))
+	}
 }

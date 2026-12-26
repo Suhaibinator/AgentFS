@@ -11,42 +11,282 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
-func (r gitRepo) diff(ctx context.Context, cached bool) error {
-	if cached {
-		index := r.index()
-		var deltas []gitDelta
-		for _, p := range gitPaths(index) {
-			base, err := r.base(ctx, p)
-			if err != nil {
-				return err
-			}
-			staged, err := r.nodeFile(index[p])
-			if err != nil {
-				return err
-			}
-			deltas = append(deltas, gitDelta{path: r.relative(p), old: base, new: staged})
-		}
-		return r.printPatches(ctx, r.call.Stdout, deltas)
-	}
-	attrs := r.diffAttributes()
-	for _, p := range gitPaths(r.candidates(r.root)) {
-		_, index, work, err := r.files(ctx, p)
-		if err != nil {
-			return err
-		}
-		if index.found {
-			if err := attrs.patch(ctx, r.call.Stdout, gitDelta{path: r.relative(p), old: index, new: work}); err != nil {
-				return err
-			}
+type gitDiffOptions struct {
+	cached, quiet, exitCode, nul bool
+	names                        string // --name-only or --name-status
+	contextLines                 int
+	literals                     map[string]bool // true if a file may match too
+	globs                        []gitPathspec
+	statusFilter                 gitDiffFilter
+}
+
+// Git combines repeated filters. Uppercase classes select changes, lowercase
+// classes remove them, and '*' makes the selection all-or-none.
+type gitDiffFilter struct {
+	include, exclude uint32
+	all              bool
+}
+
+func (f *gitDiffFilter) add(value string) error {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case c == '*':
+			f.all = true
+		case strings.IndexByte("ACDMRTUXB", c) >= 0:
+			f.include |= 1 << (c - 'A')
+		case strings.IndexByte("acdmrtuxb", c) >= 0:
+			f.exclude |= 1 << (c - 'a')
+		default:
+			return fmt.Errorf("unknown change class '%s' in --diff-filter=%s", value[i:i+1], value)
 		}
 	}
 	return nil
+}
+
+func (f gitDiffFilter) matches(delta gitDelta) bool {
+	if f == (gitDiffFilter{}) {
+		return true
+	}
+	change := byte('R')
+	if delta.from == "" {
+		change = gitChange(delta.old, delta.new)
+	}
+	class := uint32(1) << (change - 'A')
+	if f.include == 0 && !f.all {
+		return f.exclude&class == 0
+	}
+	// A zero mask after subtraction (e.g. "Mm") disables Git's filter.
+	mask := f.include &^ f.exclude
+	return mask == 0 && !f.all || mask&class != 0
+}
+
+func (r gitRepo) parseDiff(ctx context.Context, args []string) (gitDiffOptions, error) {
+	opts := gitDiffOptions{contextLines: 3}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "--cached", "--staged":
+			opts.cached = true
+		case "--name-only", "--name-status":
+			if opts.names != "" && opts.names != arg {
+				return opts, r.fatal(128, "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together\n")
+			}
+			opts.names = arg
+		case "-z":
+			opts.nul = true
+		case "--quiet":
+			opts.quiet = true
+		case "--exit-code":
+			opts.exitCode = true
+		case "-U", "--unified":
+			// Without an attached count, leave the current context unchanged.
+		case "--":
+			opts.literals = make(map[string]bool)
+			for _, name := range args[i+1:] {
+				if err := ctx.Err(); err != nil {
+					return opts, err
+				}
+				if name == "" {
+					return opts, r.fatal(128, "fatal: empty string is not a valid pathspec. please use . instead if you meant to match all paths\n")
+				}
+				if strings.HasPrefix(name, ":") {
+					return opts, fmt.Errorf("unsupported git diff pathspec %q. Prefix a literal relative path with ./", name)
+				}
+				spec, err := r.pathspec(name)
+				if err != nil {
+					return opts, err
+				}
+				if spec.pattern != nil {
+					opts.globs = append(opts.globs, spec)
+					continue
+				}
+				opts.literals[spec.literal] = opts.literals[spec.literal] || !spec.directoryOnly
+			}
+			return opts, nil
+		default:
+			if value, attached := strings.CutPrefix(arg, "--diff-filter="); attached || arg == "--diff-filter" {
+				if !attached {
+					i++
+					if i == len(args) {
+						return opts, r.fatal(129, "error: option `diff-filter' requires a value\n")
+					}
+					value = args[i]
+				}
+				if err := opts.statusFilter.add(value); err != nil {
+					return opts, r.fatal(129, "error: %v\n", err)
+				}
+				continue
+			}
+			value, ok := strings.CutPrefix(arg, "-U")
+			if !ok {
+				value, ok = strings.CutPrefix(arg, "--unified=")
+			}
+			if !ok {
+				return opts, gitArgumentError("diff", args, gitDiffForm)
+			}
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 {
+				return opts, r.fatal(129, "error: --unified expects a numerical value\n")
+			}
+			opts.contextLines = n
+		}
+	}
+	return opts, nil
+}
+
+// Index literal pathspecs so a list of filenames from xargs doesn't require
+// comparing every changed path against every filename.
+func (opts gitDiffOptions) matchesLiteral(p string) bool {
+	if len(opts.literals) == 0 {
+		return false
+	}
+	if opts.literals[p] {
+		return true
+	}
+	for dir := path.Dir(p); ; dir = path.Dir(dir) {
+		if _, ok := opts.literals[dir]; ok {
+			return true
+		}
+		if dir == "/" || dir == "." {
+			return false
+		}
+	}
+}
+
+// Filter before sorting, reading file contents and detecting renames. When
+// only a rename's destination is selected, Git shows an addition.
+func (opts gitDiffOptions) filter(ctx context.Context, paths map[string]vfs.Node) error {
+	if len(opts.literals) == 0 && len(opts.globs) == 0 {
+		return nil
+	}
+candidates:
+	for p := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if opts.matchesLiteral(p) {
+			continue
+		}
+		for _, glob := range opts.globs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if glob.matches(p) {
+				continue candidates
+			}
+		}
+		delete(paths, p)
+	}
+	return nil
+}
+
+func (r gitRepo) diff(ctx context.Context, args []string) error {
+	opts, err := r.parseDiff(ctx, args)
+	if err != nil {
+		return err
+	}
+	var paths map[string]vfs.Node
+	if opts.cached {
+		paths = r.index()
+	} else {
+		paths = r.candidates(r.root)
+	}
+	if err := opts.filter(ctx, paths); err != nil {
+		return err
+	}
+	changed := false
+	attrs := r.diffAttributes()
+	emit := func(delta gitDelta) error {
+		if opts.quiet {
+			return Exit(1)
+		}
+		changed = true
+		if opts.names != "" {
+			return opts.printName(r.call.Stdout, delta)
+		}
+		return attrs.patch(ctx, r.call.Stdout, delta, opts.contextLines)
+	}
+	var pending []gitDelta
+	for _, p := range gitPaths(paths) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		delta, err := r.diffDelta(ctx, p, opts.cached)
+		if err != nil {
+			return err
+		}
+		if gitChange(delta.old, delta.new) == ' ' {
+			continue
+		}
+		if opts.quiet && opts.statusFilter == (gitDiffFilter{}) {
+			return Exit(1)
+		}
+		// Rename detection and all-or-none output need the entire set.
+		// Otherwise stream unstaged changes as they are read.
+		if opts.cached || opts.statusFilter.all && !opts.quiet {
+			pending = append(pending, delta)
+		} else if opts.statusFilter.matches(delta) {
+			if err := emit(delta); err != nil {
+				return err
+			}
+		}
+	}
+	if len(pending) != 0 {
+		if err := r.emitRenamed(ctx, pending, opts.statusFilter, emit); err != nil {
+			return err
+		}
+	}
+	if opts.exitCode && changed {
+		return Exit(1)
+	}
+	return nil
+}
+
+// diffDelta reads just the two snapshots being compared. In particular,
+// checking unstaged edits to an indexed path needs no HEAD blob.
+func (r gitRepo) diffDelta(ctx context.Context, p string, cached bool) (gitDelta, error) {
+	delta := gitDelta{path: r.relative(p)}
+	node, staged := r.call.FS.State.Index[p]
+	var err error
+	if cached || !staged {
+		delta.old, err = r.base(ctx, p)
+	} else {
+		delta.old, err = r.nodeFile(node)
+	}
+	if err != nil {
+		return gitDelta{}, err
+	}
+	if cached {
+		delta.new, err = r.nodeFile(node)
+	} else if delta.old.found {
+		delta.new, err = r.work(ctx, p)
+	}
+	return delta, err
+}
+
+func (opts gitDiffOptions) printName(out io.Writer, delta gitDelta) error {
+	sep, end := "\t", "\n"
+	name := gitQuotePath
+	if opts.nul {
+		sep, end = "\x00", "\x00"
+		name = func(s string) string { return s }
+	}
+	if opts.names == "--name-only" {
+		return writeText(out, name(delta.path)+end)
+	}
+	if delta.from != "" {
+		status := fmt.Sprintf("R%03d", delta.score*100/gitMaxScore)
+		return writeText(out, status+sep+name(delta.from)+sep+name(delta.path)+end)
+	}
+	return writeText(out, string(gitChange(delta.old, delta.new))+sep+name(delta.path)+end)
 }
 
 // Unlike checkout, show prefers a tag when a branch has the same name.
@@ -437,7 +677,7 @@ func (r gitRepo) treeDeltas(ctx context.Context, parent, commit, dir string, del
 	return nil
 }
 
-func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitDelta) error {
+func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitDelta, contextLines int) error {
 	if delta.from == "" && gitChange(delta.old, delta.new) == ' ' {
 		return nil
 	}
@@ -452,20 +692,34 @@ func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitD
 			return err
 		}
 	}
-	gitPatchDelta(out, delta, before, after)
-	return nil
+	return gitPatchDelta(ctx, out, delta, before, after, contextLines)
 }
 
 // printPatches prints the changes between two snapshots, given as deltas
 // ordered by repository-relative path, with git's default rename detection.
 func (r gitRepo) printPatches(ctx context.Context, out io.Writer, deltas []gitDelta) error {
+	attrs := r.diffAttributes()
+	return r.emitRenamed(ctx, deltas, gitDiffFilter{}, func(delta gitDelta) error {
+		return attrs.patch(ctx, out, delta, 3)
+	})
+}
+
+func (r gitRepo) emitRenamed(ctx context.Context, deltas []gitDelta, filter gitDiffFilter, emit func(gitDelta) error) error {
 	deltas, err := r.renames(ctx, deltas)
 	if err != nil {
 		return err
 	}
-	attrs := r.diffAttributes()
+	if filter.all && !slices.ContainsFunc(deltas, filter.matches) {
+		return ctx.Err()
+	}
 	for _, delta := range deltas {
-		if err := attrs.patch(ctx, out, delta); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !filter.all && !filter.matches(delta) {
+			continue
+		}
+		if err := emit(delta); err != nil {
 			return err
 		}
 	}
@@ -503,64 +757,72 @@ func gitPatchIndex(out io.Writer, parents []gitFile, result gitFile) {
 	fmt.Fprintln(out)
 }
 
-func gitPatchDelta(out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode) {
+func gitPatchLineLimit(name string) error {
+	return fmt.Errorf("cannot show patch for %q: input exceeds %d lines. Use git diff --name-only for changed paths or git show <commit>:<path> for file contents", name, maxDiffLines)
+}
+
+func gitPatchDelta(ctx context.Context, out io.Writer, delta gitDelta, oldMode, newMode gitDiffMode, contextLines int) error {
 	p, old, new := delta.path, delta.old, delta.new
 	change := gitChange(old, new)
 	if delta.from != "" {
 		change = 'R'
 	}
 	if change == ' ' {
-		return
+		return nil
 	}
 	if change == 'T' {
-		gitPatchDelta(out, gitDelta{path: p, old: old}, oldMode, newMode)
-		gitPatchDelta(out, gitDelta{path: p, new: new}, oldMode, newMode)
-		return
+		// A type change prints two patches. Check the addition before
+		// writing the deletion, which checks its own input below.
+		if !newMode.binary(new.data) && tooManyDiffLines(new.data) {
+			return gitPatchLineLimit(p)
+		}
+		if err := gitPatchDelta(ctx, out, gitDelta{path: p, old: old}, oldMode, newMode, contextLines); err != nil {
+			return err
+		}
+		return gitPatchDelta(ctx, out, gitDelta{path: p, new: new}, oldMode, newMode, contextLines)
+	}
+	same := bytes.Equal(old.data, new.data)
+	binary := old.found && oldMode.binary(old.data) || new.found && newMode.binary(new.data)
+	if !same && !binary && (tooManyDiffLines(old.data) || tooManyDiffLines(new.data)) {
+		return gitPatchLineLimit(p)
 	}
 	from := p
 	if delta.from != "" {
 		from = delta.from
 	}
 	a, b := gitQuotePath("a/"+from), gitQuotePath("b/"+p)
-	fmt.Fprintf(out, "diff --git %s %s\n", a, b)
+	var header strings.Builder
+	fmt.Fprintf(&header, "diff --git %s %s\n", a, b)
 	switch change {
 	case 'A':
-		fmt.Fprintf(out, "new file mode %s\n", gitMode(new.mode))
+		fmt.Fprintf(&header, "new file mode %s\n", gitMode(new.mode))
 		a = "/dev/null"
 	case 'D':
-		fmt.Fprintf(out, "deleted file mode %s\n", gitMode(old.mode))
+		fmt.Fprintf(&header, "deleted file mode %s\n", gitMode(old.mode))
 		b = "/dev/null"
 	case 'M', 'R':
 		if gitMode(old.mode) != gitMode(new.mode) {
-			fmt.Fprintf(out, "old mode %s\nnew mode %s\n", gitMode(old.mode), gitMode(new.mode))
+			fmt.Fprintf(&header, "old mode %s\nnew mode %s\n", gitMode(old.mode), gitMode(new.mode))
 		}
 	}
 	if change == 'R' {
-		fmt.Fprintf(out, "similarity index %d%%\nrename from %s\nrename to %s\n", delta.score*100/gitMaxScore, gitQuotePath(from), gitQuotePath(p))
+		fmt.Fprintf(&header, "similarity index %d%%\nrename from %s\nrename to %s\n", delta.score*100/gitMaxScore, gitQuotePath(from), gitQuotePath(p))
 	}
-	same := bytes.Equal(old.data, new.data)
 	if !same || old.found != new.found {
-		gitPatchIndex(out, []gitFile{old}, new)
+		gitPatchIndex(&header, []gitFile{old}, new)
 	}
 	if same {
-		return
+		return writeText(out, header.String())
 	}
-	if old.found && oldMode.binary(old.data) || new.found && newMode.binary(new.data) {
-		fmt.Fprintf(out, "Binary files %s and %s differ\n", a, b)
-		return
+	if binary {
+		fmt.Fprintf(&header, "Binary files %s and %s differ\n", a, b)
+		return writeText(out, header.String())
 	}
-	fmt.Fprintf(out, "--- %s%s\n+++ %s%s\n", a, gitPathSeparator(a), b, gitPathSeparator(b))
-	before, after := gitLines(old.data), gitLines(new.data)
-	prefix, suffix := 0, 0
-	for prefix < len(before) && prefix < len(after) && before[prefix] == after[prefix] {
-		prefix++
+	fmt.Fprintf(&header, "--- %s%s\n+++ %s%s\n", a, gitPathSeparator(a), b, gitPathSeparator(b))
+	if err := writeText(out, header.String()); err != nil {
+		return err
 	}
-	for suffix < len(before)-prefix && suffix < len(after)-prefix && before[len(before)-1-suffix] == after[len(after)-1-suffix] {
-		suffix++
-	}
-	oldEnd, newEnd := len(before)-suffix, len(after)-suffix
-	edits := gitEdits(before[prefix:oldEnd], after[prefix:newEnd], prefix)
-	gitPrintHunks(out, before, after, edits)
+	return printUnifiedDiff(ctx, out, old.data, new.data, contextLines, diffGit)
 }
 
 type gitEdit struct {
@@ -568,16 +830,52 @@ type gitEdit struct {
 	newStart, newEnd int
 }
 
+// diffEdits skips the common prefix and suffix and coalesces consecutive
+// additions and deletions into a single change, in original line coordinates.
+func diffEdits(ctx context.Context, before, after []string) ([]gitEdit, error) {
+	prefix := 0
+	for prefix < len(before) && prefix < len(after) && before[prefix] == after[prefix] {
+		if prefix%4096 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		prefix++
+	}
+	if prefix == len(before) && prefix == len(after) {
+		return nil, ctx.Err()
+	}
+	oldEnd, newEnd := len(before), len(after)
+	for oldEnd > prefix && newEnd > prefix && before[oldEnd-1] == after[newEnd-1] {
+		if oldEnd%4096 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		oldEnd--
+		newEnd--
+	}
+	edits := gitEdits(ctx, before[prefix:oldEnd], after[prefix:newEnd], prefix)
+	grouped := edits[:0]
+	for _, edit := range edits {
+		if n := len(grouped); n > 0 && grouped[n-1].oldEnd == edit.oldStart && grouped[n-1].newEnd == edit.newStart {
+			grouped[n-1].oldEnd, grouped[n-1].newEnd = edit.oldEnd, edit.newEnd
+		} else {
+			grouped = append(grouped, edit)
+		}
+	}
+	return grouped, ctx.Err()
+}
+
 // gitEdits finds a shortest edit script using Myers' diagonal search.
 // Bound the search for heavily rewritten files and emit one replacement in
 // that case so patch size remains linear in the input size.
-func gitEdits(before, after []string, offset int) []gitEdit {
+func gitEdits(ctx context.Context, before, after []string, offset int) []gitEdit {
 	if len(before) == 0 || len(after) == 0 {
 		return []gitEdit{{offset, offset + len(before), offset, offset + len(after)}}
 	}
 	const maxDistance = 256
 	var trace [][]int
 	for distance := 0; distance <= min(maxDistance, len(before)+len(after)); distance++ {
+		if ctx.Err() != nil {
+			return nil
+		}
 		row := make([]int, distance+1)
 		for i := range row {
 			diagonal := 2*i - distance
@@ -592,6 +890,9 @@ func gitEdits(before, after []string, offset int) []gitEdit {
 			}
 			y := x - diagonal
 			for x < len(before) && y < len(after) && before[x] == after[y] {
+				if x%4096 == 0 && ctx.Err() != nil {
+					return nil
+				}
 				x++
 				y++
 			}
@@ -637,13 +938,35 @@ func gitHunkHeading(text string) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' || c == '$'
 }
 
-func gitPrintHunks(out io.Writer, before, after []string, edits []gitEdit) {
-	const contextLines = 3
+type diffFormat uint8
+
+const (
+	diffUnified diffFormat = iota
+	diffGit                // Include the nearest function heading.
+	diffGo                 // gofmt always prints both counts and separates touching hunks.
+)
+
+// printUnifiedDiff prints the hunks only. Callers choose their file labels
+// and binary detection before asking for a line comparison.
+func printUnifiedDiff(ctx context.Context, out io.Writer, old, new []byte, contextLines int, format diffFormat) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	before, after := gitLines(old), gitLines(new)
+	edits, err := diffEdits(ctx, before, after)
+	if err != nil {
+		return err
+	}
+	// Limit before doubling so even a very large -U count cannot overflow.
+	mergeGap := 2 * min(contextLines, max(len(before), len(after)))
+	if format == diffGo {
+		mergeGap--
+	}
 	var heading string
 	scanned := 0
 	for len(edits) != 0 {
 		end := 1
-		for end < len(edits) && edits[end].oldStart-edits[end-1].oldEnd <= 2*contextLines {
+		for end < len(edits) && edits[end].oldStart-edits[end-1].oldEnd <= mergeGap {
 			end++
 		}
 		first, last := edits[0], edits[end-1]
@@ -652,30 +975,38 @@ func gitPrintHunks(out io.Writer, before, after []string, edits []gitEdit) {
 		oldPos := first.oldStart - leading
 		// xdiff finds the nearest heading before the hunk in the old file.
 		// Retain it across hunks if no later heading supersedes it.
-		for i := oldPos - 1; i >= scanned; i-- {
-			if line := before[i]; gitHunkHeading(line) {
-				heading = " " + strings.TrimRight(line[:min(len(line), 80)], " \t\n\v\f\r")
-				break
+		if format == diffGit {
+			for i := oldPos - 1; i >= scanned; i-- {
+				if line := before[i]; gitHunkHeading(line) {
+					heading = " " + strings.TrimRight(line[:min(len(line), 80)], " \t\n\v\f\r")
+					break
+				}
 			}
+			scanned = oldPos
 		}
-		scanned = oldPos
-		fmt.Fprintf(out, "@@ -%s +%s @@%s\n", gitRange(oldPos, last.oldEnd+trailing), gitRange(first.newStart-leading, last.newEnd+trailing), heading)
-		for i := 0; i < end; {
-			start := edits[i]
-			gitPrintLines(out, ' ', before[oldPos:start.oldStart])
-			j := i + 1
-			for j < end && edits[j].oldStart == edits[j-1].oldEnd {
-				j++
+		oldRange := format.lineRange(oldPos, last.oldEnd+trailing)
+		newRange := format.lineRange(first.newStart-leading, last.newEnd+trailing)
+		if err := writeText(out, fmt.Sprintf("@@ -%s +%s @@%s\n", oldRange, newRange, heading)); err != nil {
+			return err
+		}
+		for _, edit := range edits[:end] {
+			if err := printDiffLines(ctx, out, " ", before[oldPos:edit.oldStart]); err != nil {
+				return err
 			}
-			finish := edits[j-1]
-			gitPrintLines(out, '-', before[start.oldStart:finish.oldEnd])
-			gitPrintLines(out, '+', after[start.newStart:finish.newEnd])
-			oldPos = finish.oldEnd
-			i = j
+			if err := printDiffLines(ctx, out, "-", before[edit.oldStart:edit.oldEnd]); err != nil {
+				return err
+			}
+			if err := printDiffLines(ctx, out, "+", after[edit.newStart:edit.newEnd]); err != nil {
+				return err
+			}
+			oldPos = edit.oldEnd
 		}
-		gitPrintLines(out, ' ', before[oldPos:last.oldEnd+trailing])
+		if err := printDiffLines(ctx, out, " ", before[oldPos:last.oldEnd+trailing]); err != nil {
+			return err
+		}
 		edits = edits[end:]
 	}
+	return nil
 }
 
 func gitPathSeparator(quotedPath string) string {
@@ -744,22 +1075,52 @@ func gitLines(data []byte) []string {
 	return lines
 }
 
-func gitRange(start, end int) string {
+func (format diffFormat) lineRange(start, end int) string {
 	switch end - start {
 	case 0:
 		return fmt.Sprintf("%d,0", start)
 	case 1:
-		return fmt.Sprint(start + 1)
-	default:
-		return fmt.Sprintf("%d,%d", start+1, end-start)
-	}
-}
-
-func gitPrintLines(out io.Writer, prefix byte, lines []string) {
-	for _, line := range lines {
-		fmt.Fprintf(out, "%c%s", prefix, line)
-		if !strings.HasSuffix(line, "\n") {
-			fmt.Fprint(out, "\n\\ No newline at end of file\n")
+		if format != diffGo {
+			return fmt.Sprint(start + 1)
 		}
 	}
+	return fmt.Sprintf("%d,%d", start+1, end-start)
+}
+
+func printDiffLines(ctx context.Context, out io.Writer, prefix string, lines []string) error {
+	if len(lines) == 0 {
+		return ctx.Err()
+	}
+	// Reuse one buffer for short lines. Split very long lines so a reader
+	// can stop the pipeline before the entire line is copied or written.
+	const chunkSize = 32 << 10
+	chunk := make([]byte, 0, min(chunkSize, len(prefix)+len(lines[0])))
+	for _, line := range lines {
+		chunk = append(chunk[:0], prefix...)
+		for rest := line; len(rest) > 0; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(chunkSize-len(chunk), len(rest))
+			chunk = append(chunk, rest[:n]...)
+			rest = rest[n:]
+			written, err := out.Write(chunk)
+			if err != nil {
+				return err
+			}
+			if written != len(chunk) {
+				return io.ErrShortWrite
+			}
+			chunk = chunk[:0]
+		}
+		if !strings.HasSuffix(line, "\n") {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := writeText(out, "\n\\ No newline at end of file\n"); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
 }

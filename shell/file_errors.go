@@ -36,6 +36,14 @@ func fileDiagnostic(command, name string, err error) error {
 		return fmt.Errorf("cannot access '%s': %s", name, reason)
 	case "head", "tail":
 		return fmt.Errorf("cannot open '%s' for reading: %s", name, reason)
+	case "cat", "cut", "nl":
+		if name == "" {
+			name = "''"
+		}
+	case "wc":
+		if name == "" {
+			return errors.New("invalid zero-length file name")
+		}
 	}
 	return fmt.Errorf("%s: %s", name, reason)
 }

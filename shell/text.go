@@ -21,8 +21,9 @@ import (
 
 func textCommands() map[string]Command {
 	return map[string]Command{
-		"cat": catCommand, "head": headCommand, "tail": tailCommand,
-		"grep": grepCommand, "rg": rgCommand, "wc": wcCommand,
+		"cat": catCommand, "head": headCommand, "tail": tailCommand, "cut": cutCommand,
+		"grep": grepCommand, "rg": rgCommand, "wc": wcCommand, "diff": diffCommand,
+		"nl": nlCommand, "xargs": xargsCommand,
 		"sort": sortCommand, "uniq": uniqCommand, "echo": echoCommand, "seq": seqCommand,
 		"true":  func(context.Context, *Call) error { return nil },
 		"false": func(context.Context, *Call) error { return Exit(1) },
@@ -74,7 +75,7 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 			status = Exit(1)
 			continue
 		}
-		if err := read(name, bytes.NewReader(data)); err != nil {
+		if err := read(name, bytes.NewBuffer(data)); err != nil {
 			return err
 		}
 	}

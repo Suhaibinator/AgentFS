@@ -298,7 +298,7 @@ func TestGitRejectsUnsupportedArgumentsWithUsage(t *testing.T) {
 		{[]string{"--no-pager", "status"}, "--no-pager", "git status --short"},
 		{[]string{"reset", "--hard"}, "reset", "git status --short"},
 		{[]string{"status", "--ignored"}, "--ignored", "git status --short"},
-		{[]string{"diff", "--name-only"}, "--name-only", "git diff --cached"},
+		{[]string{"diff", "--external-diff"}, "--external-diff", "git diff [--cached"},
 		{[]string{"log", "--all"}, "--all", "git log --oneline -n 5"},
 		{[]string{"show", "--stat"}, "--stat", "git show HEAD"},
 		{[]string{"show", ":file.txt"}, ":file.txt", "git diff --cached"},

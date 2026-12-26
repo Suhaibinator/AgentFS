@@ -111,9 +111,20 @@ func resolveReadPath(ctx context.Context, filesystem *vfs.FS, name string, follo
 }
 
 func readTextFile(ctx context.Context, filesystem *vfs.FS, name string) ([]byte, error) {
-	resolved, _, err := resolveTextPath(ctx, filesystem, name)
+	if name == "" {
+		return nil, fs.ErrNotExist
+	}
+	resolved, entry, err := resolveTextPath(ctx, filesystem, name)
 	if err != nil {
 		return nil, err
+	}
+	if entry.Mode.IsDir() {
+		return nil, syscall.EISDIR
+	}
+	// Match input redirection's owner permission check on the resolved
+	// regular file. Device reads such as /dev/null stay with the VFS.
+	if entry.Mode.IsRegular() && entry.Mode.Perm()&0400 == 0 {
+		return nil, fs.ErrPermission
 	}
 	return filesystem.ReadFile(ctx, resolved)
 }

@@ -18,6 +18,8 @@ func usageErrorf(format string, args ...any) error {
 	return usageError{message: fmt.Sprintf(format, args...)}
 }
 
+const gitDiffForm = "git diff [--cached|--staged] [--name-only|--name-status] [-z] [--diff-filter=STATUS...] [-U<N>] [--quiet|--exit-code] [-- PATH ...]"
+
 var commandForms = map[string]string{
 	"help":        "help [COMMAND|syntax]",
 	"timeout":     "timeout [--] DURATION COMMAND [ARG...]",
@@ -31,6 +33,10 @@ var commandForms = map[string]string{
 	"tail":        "tail [-n COUNT] [FILE ...]",
 	"grep":        "grep [-F|-E] [-airnovclqHhwx] [-e PATTERN ...] [PATTERN] [FILE ...]",
 	"rg":          "rg --help",
+	"xargs":       "xargs [-0r] [-n MAX-ARGS | -I REPLACE] [--] [COMMAND [ARG ...]]",
+	"nl":          "nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-p] [-l COUNT] [-n ln|rn|rz] [-w WIDTH] [-s SEP] [-v START] [-i INCR] [FILE ...] (STYLE: a, t, n or pBRE)",
+	"cut":         "cut (-b LIST|-c LIST|-f LIST) [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [FILE ...]",
+	"diff":        "diff [-aqsN] [-u|-U N] [-L LABEL ...] [--strip-trailing-cr] [--] FILE1 FILE2",
 	"wc":          "wc [-lwcm] [FILE ...]",
 	"sort":        "sort [-rnu] [FILE ...]",
 	"uniq":        "uniq [-cdu] [FILE]",
@@ -44,13 +50,15 @@ var commandForms = map[string]string{
 	"local":       "local [--] [NAME[=VALUE] ...]",
 	"mkdir":       "mkdir [-p] PATH ...",
 	"touch":       "touch [-c|--no-create] [--] FILE ...",
+	"tee":         "tee [-a|--append] [--] [FILE ...]",
 	"seq":         "seq [-w] [-s SEP] [FIRST [INCR]] LAST (integer operands)",
 	"rm":          "rm [-frR] PATH ...",
 	"cp":          "cp [-frR] SOURCE ... DEST",
 	"mv":          "mv [-f] SOURCE ... DEST",
 	"sed":         "sed [-nEi] [-e SCRIPT ...] [SCRIPT] [FILE ...] (p, d, or s/OLD/NEW/g)",
+	"gofmt":       "gofmt [-l] [-w] [-d] [--] [FILE|DIRECTORY ...]",
 	"apply_patch": "apply_patch < PATCH_FILE",
-	"git":         "git <status|diff|log|show|branch|tag|checkout|switch|add|commit|push> [ARG ...]",
+	"git":         "git <status|diff|log|show|branch|tag|checkout|switch|add|commit|push> [ARG ...]\n" + gitDiffForm,
 	"exit":        "exit [STATUS]",
 	"set":         "set [-eu] [+eu] [-o errexit|nounset|pipefail] [+o OPTION] [--]",
 	"export":      "export [NAME[=VALUE] ...]",
@@ -110,14 +118,8 @@ func (e *Engine) form(name string) string {
 
 func (e *Engine) commandHint(name string) string {
 	switch name {
-	case "xargs":
-		return "use explicit path arguments, or a pipeline for commands that read standard input"
 	case "awk":
-		return "use grep to select lines or sed -E to extract fields"
-	case "cut":
-		return "use sed -E with a capture group to extract a field"
-	case "diff":
-		return "use git diff for repository changes or cat to inspect each file"
+		return "use grep to select lines or cut to extract fields"
 	}
 	if _, ok := e.Commands["help"]; ok {
 		return "use help to list available commands"

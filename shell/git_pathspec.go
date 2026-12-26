@@ -13,49 +13,58 @@ import (
 	"mvdan.cc/sh/v3/pattern"
 )
 
-type gitAddGlob struct {
+// An ordinary pathspec selects a literal file or subtree. A nonempty
+// scope is the directory where a wildcard can start matching.
+type gitPathspec struct {
 	argument, literal, scope string
 	directoryOnly            bool
 	pattern                  *regexp.Regexp
 }
 
-func (r gitRepo) addGlob(arg, literal string, directoryOnly bool) (*gitAddGlob, error) {
+func (r gitRepo) pathspec(arg string) (gitPathspec, error) {
+	spec := gitPathspec{
+		argument: arg, literal: r.call.FS.Abs(arg),
+		directoryOnly: strings.HasSuffix(arg, "/") || strings.HasSuffix(arg, "/."),
+	}
+	if !r.owns(spec.literal) {
+		return spec, fmt.Errorf("path outside Git mount: %s", arg)
+	}
 	clean := path.Clean(arg)
 	scope := r.call.FS.State.Cwd
 	if path.IsAbs(clean) {
-		scope, clean = r.root, r.relative(literal)
+		scope, clean = r.root, r.relative(spec.literal)
 	}
 	meta := strings.IndexAny(clean, `\*?[`)
 	if meta < 0 {
-		return nil, nil
+		return spec, nil
 	}
 	if slash := strings.LastIndexByte(clean[:meta], '/'); slash >= 0 {
 		scope, clean = path.Join(scope, clean[:slash]), clean[slash+1:]
 	}
 	if !r.owns(scope) {
-		return nil, fmt.Errorf("path outside Git mount: %s", arg)
+		return spec, fmt.Errorf("path outside Git mount: %s", arg)
 	}
-	glob := &gitAddGlob{argument: arg, literal: literal, scope: scope, directoryOnly: directoryOnly}
+	spec.scope = scope
 	// Wildcards in ordinary Git pathspecs span separators. A pathspec ending
 	// in a slash can only match an actual directory of that literal spelling.
-	if !directoryOnly {
+	if !spec.directoryOnly {
 		expr, err := pattern.Regexp(patternBytes(clean), pattern.EntireString|pattern.NoGlobStar)
 		if err == nil {
-			glob.pattern, err = regexp.Compile(expr)
+			spec.pattern, err = regexp.Compile(expr)
 			if err != nil {
-				return nil, fmt.Errorf("invalid git add pathspec %q: %w", arg, err)
+				return spec, fmt.Errorf("invalid Git pathspec %q: %w", arg, err)
 			}
 		}
 		// Even a malformed wildcard can match its exact literal spelling.
 	}
-	return glob, nil
+	return spec, nil
 }
 
-func (g gitAddGlob) matches(p string) bool {
+func (g gitPathspec) matches(p string) bool {
 	if gitWithin(p, g.literal) {
 		return p != g.literal || !g.directoryOnly
 	}
-	if g.pattern == nil || p == g.scope {
+	if g.pattern == nil || p == g.scope || !gitWithin(p, g.scope) {
 		return false
 	}
 	suffix := strings.TrimPrefix(strings.TrimPrefix(p, g.scope), "/")
@@ -71,7 +80,7 @@ func (r gitRepo) addAncestors(paths map[string]vfs.Node, p string) {
 	}
 }
 
-func (r gitRepo) addGlobPaths(ctx context.Context, glob gitAddGlob, paths map[string]vfs.Node, ignores *gitIgnores) error {
+func (r gitRepo) addGlobPaths(ctx context.Context, glob gitPathspec, paths map[string]vfs.Node, ignores *gitIgnores) error {
 	entry, err := r.call.FS.Stat(ctx, glob.literal)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -141,7 +150,7 @@ func (r gitRepo) addGlobFile(ctx context.Context, p string) (working, tracked bo
 	return working, err == nil && !entry.Mode.IsDir(), err
 }
 
-func (r gitRepo) hasUnchangedGlobMatch(ctx context.Context, glob gitAddGlob, checked map[string]vfs.Node) (bool, error) {
+func (r gitRepo) hasUnchangedGlobMatch(ctx context.Context, glob gitPathspec, checked map[string]vfs.Node) (bool, error) {
 	entry, err := r.call.FS.Stat(ctx, glob.scope)
 	if errors.Is(err, fs.ErrNotExist) || (err == nil && !entry.Mode.IsDir()) {
 		return false, nil

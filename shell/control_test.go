@@ -21,6 +21,8 @@ func TestNestedShellLimits(t *testing.T) {
 		{"timeout nesting", strings.Repeat("timeout 0 ", maxEvaluatorDepth+1) + "true || echo escaped", "nesting", 1000, 0, ErrExecutionLimit},
 		{"timeout steps", "timeout 20 timeout 10 true || echo escaped", "step", 2, 0, ErrExecutionLimit},
 		{"timeout buffer", "timeout 10 echo abcde | cat || echo escaped", "4 bytes", 0, 4, ErrIntermediateLimit},
+		{"xargs nesting", strings.Repeat("xargs ", maxEvaluatorDepth+1) + "true || echo escaped", "nesting", 1000, 0, ErrExecutionLimit},
+		{"xargs buffer", "xargs xargs echo abcde | cat || echo escaped", "4 bytes", 0, 4, ErrIntermediateLimit},
 		{"substitution", `echo "$(echo "$(until false; do :; done)")" || echo escaped`, "step", 12, 0, ErrExecutionLimit},
 		{"combined step count", `f() { echo "$(echo kept)"; }; f | cat || echo escaped`, "step", 6, 0, ErrExecutionLimit},
 		{"substitution buffer", `echo "$(echo abcde)" || echo escaped`, "4 bytes", 0, 4, ErrIntermediateLimit},

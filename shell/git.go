@@ -67,10 +67,7 @@ func runGit(ctx context.Context, call *Call) error {
 		}
 		return r.status(ctx, format)
 	case "diff":
-		if len(args) > 1 || (len(args) == 1 && args[0] != "--cached" && args[0] != "--staged") {
-			return gitArgumentError(subcommand, args, "git diff or git diff --cached")
-		}
-		return r.diff(ctx, len(args) > 0)
+		return r.diff(ctx, args)
 	case "log":
 		return r.log(ctx, args)
 	case "show":
@@ -489,7 +486,7 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 		return fmt.Errorf("missing git add path. %s", gitAddUsage)
 	}
 	scopes := make([]string, 0, len(args))
-	var globs []gitAddGlob
+	var globs []gitPathspec
 	directoryOnly := make(map[string]bool)
 	literal, all := false, false
 	for _, arg := range args {
@@ -510,19 +507,15 @@ func (r gitRepo) add(ctx context.Context, args []string) error {
 		if strings.HasPrefix(arg, ":") {
 			return fmt.Errorf("unsupported git add pathspec %q. %s (prefix a literal relative path with ./)", arg, gitAddUsage)
 		}
-		p := r.call.FS.Abs(arg)
-		if !r.owns(p) {
-			return fmt.Errorf("path outside Git mount: %s", arg)
-		}
-		needsDirectory := strings.HasSuffix(arg, "/") || strings.HasSuffix(arg, "/.")
-		glob, err := r.addGlob(arg, p, needsDirectory)
+		spec, err := r.pathspec(arg)
 		if err != nil {
 			return err
 		}
-		if glob != nil {
-			globs = append(globs, *glob)
+		if spec.scope != "" {
+			globs = append(globs, spec)
 			continue
 		}
+		p, needsDirectory := spec.literal, spec.directoryOnly
 		if previous, ok := directoryOnly[p]; ok {
 			directoryOnly[p] = previous || needsDirectory
 			continue

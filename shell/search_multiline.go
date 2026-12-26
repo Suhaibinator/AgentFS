@@ -47,7 +47,7 @@ func (m *lineRegexp) excludedLines(ctx context.Context, text string, separator b
 		for pos := 0; pos < len(input) && ctx.Err() == nil; {
 			var match []int
 			if useVM {
-				match = m.exec(input[pos:], 0, true)
+				match = m.exec(ctx, input[pos:], 0, true)
 			} else {
 				match = m.re.FindStringIndex(input[pos:])
 			}

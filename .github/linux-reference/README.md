@@ -6,7 +6,8 @@ for the disk cache comparisons. The image supplies the native test oracles.
 AgentFS does not start these programs at runtime.
 
 The pinned Debian trixie image on x86-64 supplies Bash 5.2.37, GNU grep 3.11,
-coreutils 9.7, sed 4.9, findutils 4.10.0 and Git 2.47.3. The Dockerfile
+coreutils 9.7, diffutils 3.10, sed 4.9, findutils 4.10.0 and Git 2.47.3.
+Go formatting comparisons use the image's own `gofmt`. The Dockerfile
 adds tree 2.2.1 and ripgrep 14.1.1 with PCRE2 10.43 and JIT. Searches use
 ripgrep's default regex engine unless a test explicitly selects another.
 

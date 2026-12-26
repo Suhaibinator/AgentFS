@@ -199,11 +199,14 @@ AgentFS parses shell scripts with mvdan/sh v3.15.0 and validates the entire synt
 | `help` | List registered commands. Use `help NAME` for a command's supported form or `help syntax` for control flow and execution limits. |
 | `timeout` | `timeout 2s git status \| cat` gives `git status` two seconds. The reader can finish consuming its output. |
 | `pwd`, `cd`, `ls`, `tree`, `find` | `ls -la /backend`, `tree -L 2`, `find . -name '*.go'` |
-| `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `sort`, `uniq`, `seq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
+| `cat`, `head`, `tail`, `nl`, `cut`, `grep`, `rg`, `wc`, `sort`, `uniq`, `seq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
+| `xargs` | `rg -0 -l TODO . \| xargs -0 -r wc -l` |
+| `diff` | `diff -u before.go after.go`, `git show HEAD:main.go \| diff -U5 - main.go` |
 | `echo`, `true`, `false`, `exit`, `set`, `export` | Write text (`echo -e` interprets backslash escapes) and control execution. `exit [N]` stops the script. `set -e`, `set -u`, and `set -o pipefail` follow POSIX sh, and any other `set` usage stops the script with status 2. |
 | `test`, `[`, `printf`, `read`, `local` | Test values and virtual paths, write formatted text, read a line from standard input, and declare function-local variables. |
 | `:`, `break`, `continue`, `return`, `.`, `source` | `:` succeeds. `break [N]` and `continue [N]` control enclosing loops. `return [STATUS]` leaves the current function or sourced file. `. FILE [ARG ...]` and `source FILE [ARG ...]` run a workspace file in the current shell. |
-| `mkdir`, `touch`, `rm`, `cp`, `mv`, `sed`, `apply_patch` | `mkdir -p /scratch`, `sed -i 's/old/new/g' file.txt`, `apply_patch < /scratch/edit.patch` |
+| `mkdir`, `touch`, `tee`, `rm`, `cp`, `mv`, `sed`, `apply_patch` | `mkdir -p /scratch`, `sed -i 's/old/new/g' file.txt`, `apply_patch < /scratch/edit.patch` |
+| `gofmt` | `gofmt -d main.go` previews formatting. `gofmt -l -w ./pkg` formats Go files under `pkg` and lists changed paths. |
 | `git status`, `git diff`, `git log`, `git show`, `git branch`, `git tag` | Inspect the mount from any directory within it. `git diff` compares the working tree with the index. `git diff --cached` compares the index with HEAD. `git log --oneline -n 5` includes pending commits. `git show HEAD:path/to/file` reads the committed version. `git tag -l 'v1.*' --sort=-v:refname` lists matching tags, newest version first. Output follows Git's defaults: renames are detected, an untracked directory is listed once, `git log` shows each commit's author and date, and a merge commit names its parents. `git show` prints a merge as Git's combined diff (`--cc`), which is empty for a merge without conflict resolutions. |
 | `git checkout`, `git switch`, `git add`, `git commit`, `git push` | Check out a branch with `git switch main`, or a tag or commit with `git checkout v1.0` or `git switch --detach 3f2a9c1`, from a clean workspace. Stage snapshots with `git add <path>` or `git add -A`. Save staged content locally with `git commit -m 'Update docs'`, which cleans up whitespace in the message as Git does. Publish pending commits to the checked-out branch with `git push`. |
 
@@ -225,6 +228,8 @@ The stages of a pipeline run together, as in a Unix shell, so a reader that has 
 
 `timeout [--] DURATION COMMAND [ARG...]` runs a registered utility with its own deadline. As in GNU `timeout`, the duration is a nonnegative number as C's `strtod` reads it, such as `2`, `.5`, `1e3`, `0x10`, or `inf`, in seconds or with the suffix `s`, `m`, `h`, or `d`. Zero disables the local timer. A duration that begins with `-`, such as `-0`, follows `--`. Lookup bypasses shell functions and shell-only builtins. The utility's exit status passes through on completion. Expiry returns 124 silently. Files the command wrote and output it passed on are kept, but a pipeline inside the timed command, such as one in a script that `find -exec .` runs, ends where it is: data in its pipes that the next stage has not had its turn to read is dropped. Invalid usage returns 125, an existing virtual path that cannot be invoked returns 126, and an unknown command returns 127. Registered Go commands observe the deadline through their context. The deadline bounds the timed command's own work, not time while another stage of the pipeline holds control: in `git log | timeout 2 head -n 100`, `head` ends with status 124 only when `git log` hands control back, after a page request that may take longer.
 
+The shell rejects constructs outside its virtual execution policy, including arrays, backticks, standalone parenthesized groups, process substitution, and background jobs.
+
 The shell buffers output redirected from a compound command or function body until that body finishes. A command that reads the destination during the body can see the file before the buffer is written.
 
 Each command implements a subset of the corresponding Unix utility's options. See the [Linux reference](.github/linux-reference/README.md) and [open compatibility bugs](docs/linux-compatibility.md).
@@ -245,13 +250,48 @@ Recursive `rg` reads ignore rules from the searched directories and their parent
 
 `find` combines predicates with implicit AND, `-o`, `-not`, and parentheses. For example, `find . -name '*.go' -not -path './vendor/*'` excludes paths under `vendor` from the results. It supports name and path patterns, `-prune`, `-empty`, `-size`, `-newer`, `-print0`, `-exec`, and `-delete`. Pass parentheses and the `-exec` semicolon as quoted operands. `-exec` dispatches registered AgentFS commands.
 
-For common `awk` and `cut` tasks, use `grep` or `rg` to filter lines and `sed` substitutions to extract delimited fields. Use `git diff` to review changes in a mounted repository. The shell rejects constructs outside its virtual execution policy, including arrays, backticks, standalone parenthesized groups, process substitution, and background jobs.
+### Review and edit code
+
+From the root of a mounted repository, inspect the paths, format modified Go files and review the resulting patch.
+
+```sh
+set -o pipefail
+git diff --name-status -- '*.go' &&
+git diff --name-only -z --diff-filter=M -- '*.go' | xargs -0 -r gofmt -w -- &&
+git diff -U5 -- '*.go'
+```
+
+The `M` filter skips deleted paths. Git prints paths relative to the repository root. Pair `-z` with `xargs -0` to preserve spaces and newlines. The final `--` protects filenames starting with a dash. With `pipefail`, a Git error also fails the pipeline.
+
+To preview changes, use `gofmt -l` in the pipeline to list files or `gofmt -d` to print patches. A difference gives `gofmt -d` status 1, which `xargs` reports as 123. Check diagnostics because a command error can also produce 123.
+
+Use `tee` to save a pipeline's output and keep reading it, as in `rg -n TODO . | tee /tmp/todos | wc -l`. Use `tee -a` to append. An unwritable destination gives status 1, and the other destinations still receive the input. As with redirection, writes stay in the virtual workspace, refuse symbolic links and respect the intermediate file size limit. Appending to existing content or repeating a destination requires a separate copy. Those copies together are limited to 32 MiB per invocation, or the engine's intermediate limit if larger.
+
+Use `xargs` to pass input to a registered utility in batches. For example, `rg -0 -l -tgo OldName . | xargs -0 -r sed -i 's/OldName/NewName/g' --` replaces text in matching Go files. With `-r` an empty list skips the command. Without `-0`, whitespace, quotes and backslashes separate or protect arguments. An unexpected NUL is an error, so an edit cannot use a truncated filename. `-n N` limits input arguments per invocation and `-I TOKEN` substitutes each input line in the fixed arguments. Each batch is limited to 128 KiB including the command and terminators. The utility receives empty standard input. Arguments are passed directly without shell expansion or evaluation.
+
+Use `nl -ba main.go | sed -n '40,60p'` to review a range with its original line numbers, including blank lines. By default `nl` numbers nonempty body lines. `-w3 -s: -v40` sets the width, separator and starting number. Use `-d ''` to disable logical page delimiters in source files.
+
+Use `rg -n TODO . | cut -d: -f1,2` to extract paths and line numbers from colon-delimited results. `cut -f` defaults to tab-separated fields. Use `-s` to skip undelimited lines, `--complement` to select the remaining fields and `-z` to read and write NUL-terminated records. As in GNU coreutils 9.7, `cut -b` and `cut -c` both count bytes.
+
+For common `awk` tasks, use `grep` or `rg` to filter lines and `cut` or `sed` to extract fields.
+
+Use `diff` to compare two files anywhere in the workspace. Pass `-` for standard input. For a unified patch with stable headers, run `diff -u -L old -L new before.go after.go`. Without labels, headers use logical workspace times. Use `-U N` for N lines of context, `-q` for a brief comparison, `-s` to report identical files, `-N` to treat a missing file as empty, `-a` for binary input as text and `--strip-trailing-cr` to compare CRLF with LF. The exit status is 0 for identical inputs, 1 for differences and 2 for errors. Use `git diff` to review changes in a mounted repository.
+
+Like AgentFS Git patches, `diff` uses a bounded line comparison. Repeated lines can yield different hunks from GNU diff. A heavily rewritten span may appear as one replacement. When either text input exceeds 1,048,576 lines, use `-q` to compare without printing changes. Standard input is limited to 8 MiB or the engine's intermediate limit, whichever is smaller.
+
+Run `gofmt` without operands to format standard input, including Go snippets. Include the package declaration when formatting build constraints. Named files must be complete Go source files. Directory operands recursively select non-hidden `.go` files. The formatter uses the Go standard library bundled with the AgentFS build. It does not invoke a toolchain, resolve imports or run the code. Use `-l` to list files that would change, `-d` to print a unified diff and `-w` to update changed files. `-d` returns 1 when formatting differs. A malformed file remains unchanged and the command reports an error with status 2. Other files are processed independently.
+
+Both source and formatted text are limited to 8 MiB per file or the engine's intermediate limit, whichever is smaller. Before printing, `gofmt` bounds parsing, import sorting and indentation work. It rejects files with more than 524,288 tokens, 256 nested delimiters, 1,024 syntax tree levels or 8 KiB of build constraints. Very large comment blocks, import groups or expression chains can also exceed the work limits. Like redirection, `-w` preserves the file mode and refuses writes through links.
+
+### Repository changes
+
+Use `git diff --name-only` for paths or `--name-status` for paths with change types. Add `--cached` or `--staged` to compare the index with HEAD. Use `--diff-filter=AM` to include additions and modifications or `--diff-filter=d` to exclude deletions. Pass files, directories and quoted globs after `--`. Use `-U0` for a patch without context lines. Both `--quiet` and `--exit-code` return 1 if the selected changes exist and 0 for a clean comparison. Only `--quiet` suppresses output.
 
 `git status` and `git add` honor `.gitignore` files in the mount's working tree, including nested files and negated patterns. Like Git, they skip a UTF-8 byte order mark at the start of a `.gitignore` file. Untracked ignored files are never staged, so `git add -A && git commit` leaves them out. Naming an ignored path in `git add` stages the other paths and exits with status 1. Quote a glob pathspec, as in `git add '*.txt'`, to let Git match paths across the repository. Tracked files stay tracked when a pattern matches them.
 
 `git switch` and `git checkout` preserve ignored, untracked files when the target in the same repository leaves their paths free. A collision, a tracked edit, an ordinary untracked file, staged changes or unpublished commits still block the switch. The target must contain the working directory. Host calls to `shell.CheckoutBranch`, including `gh pr checkout`, retain the stricter clean-worktree requirement.
 
-Git patches show abbreviated SHA-1 blob IDs and hunk headings. Diff and show honor `diff`, `-diff`, `!diff` and the `binary` macro in working-tree and staged `.gitattributes` files. The embedded commands do not run external drivers.
+Git patches show abbreviated SHA-1 blob IDs and hunk headings. Diff and show honor `diff`, `-diff`, `!diff` and the `binary` macro in working-tree and staged `.gitattributes` files. The embedded commands do not run external drivers. Text patches are limited to 1,048,576 lines per input. Combined patches for merges also limit the sum of parent and result lines across comparisons to 4,194,304. Larger files can still be reviewed with `git diff --name-status` and `git show HEAD:path`.
 
 Checking out a tag or commit detaches HEAD. `git status` then reports `HEAD detached at v1.0`, and files can be read, edited, staged, and compared. A detached HEAD cannot hold commits in the workspace, so `git commit` and `git push` are refused there. Clear any edits and return with `git switch <branch>`. As in Git, checkout feedback such as `Switched to branch 'main'` goes to standard error, and the branch tracking sentence goes to standard output. Tags are read-only: the workspace lists and checks out existing tags but cannot create or delete them.
 
@@ -270,7 +310,7 @@ Run `git push` in a subsequent call when the host grants publication. Unstaged c
 
 ### Unix compatibility tests
 
-Run `go test -race -count=1 ./...` with Git, ripgrep, and tree available on `PATH`. The conformance suite runs reviewed commands in temporary directories using the native noninteractive shell. It compares command output, success or failure, diagnostics presence, the final working directory, file contents, types, permissions, and link targets. The same native observation checks a scratch workspace and a repository mount reopened from serialized state. Git tests use disposable local repositories and file-only pushes.
+Run `go test -race -count=1 ./...` with Git, ripgrep, tree, diff, xargs and the Go toolchain's `gofmt` available on `PATH`. The conformance suite runs reviewed commands in temporary directories using the native noninteractive shell. It compares command output, success or failure, diagnostics presence, the final working directory, file contents, types, permissions, and link targets. The same native observation checks a scratch workspace and a repository mount reopened from serialized state. Git tests use disposable local repositories and file-only pushes.
 
 The [Linux cache comparisons](.github/linux-reference/README.md) also check exact exit status and diagnostic text, with separate runs for disabled, cold, reopened and evicted disk snapshots. They exercise the default shell command set and check the working tree after restoring session state. See the [compatibility bug list](docs/linux-compatibility.md) for remaining differences from the pinned tools.
 

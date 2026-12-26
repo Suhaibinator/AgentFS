@@ -15,10 +15,12 @@ func editCommands() map[string]Command {
 	return map[string]Command{
 		"mkdir":       mkdir,
 		"touch":       touch,
+		"tee":         teeCommand,
 		"rm":          remove,
 		"cp":          copyCommand,
 		"mv":          moveCommand,
 		"sed":         sed,
+		"gofmt":       gofmtCommand,
 		"apply_patch": applyPatch,
 	}
 }

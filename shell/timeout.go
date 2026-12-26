@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
 	"math/big"
 	"strings"
@@ -71,7 +70,10 @@ func timeoutCommand(parent context.Context, c *Call) error {
 		*active = ctx
 		defer func() { *active = previous }()
 	}
-	status, err := timeoutTarget(ctx, c, args[1:])
+	status, err := c.checkUtility(ctx, "timeout", args[1])
+	if status == 0 && err == nil {
+		status, err = c.invokeUtility(ctx, args[1:])
+	}
 	if parent.Err() != nil {
 		return parent.Err()
 	}
@@ -82,32 +84,6 @@ func timeoutCommand(parent context.Context, c *Call) error {
 		return err
 	}
 	return Exit(status)
-}
-
-func timeoutTarget(ctx context.Context, c *Call, args []string) (int, error) {
-	name := args[0]
-	// Some shell builtins (e.g. printf and test) also exist as utilities.
-	// The shell-only names have no executable counterpart in AgentFS.
-	switch name {
-	case "cd", "help", "local", "read", "source":
-	default:
-		if !specialBuiltins[name] && c.shell.engine.Commands[name] != nil {
-			return c.invokeUtility(ctx, args)
-		}
-	}
-	status, message := 127, fmt.Sprintf("command not found: %q", name)
-	if strings.Contains(name, "/") {
-		_, err := c.FS.Stat(ctx, name)
-		if err == nil {
-			status, message = 126, fmt.Sprintf("cannot execute virtual path %q", name)
-		} else if ctx.Err() != nil || isLimitError(err) {
-			return 1, err
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			status, message = 126, err.Error()
-		}
-	}
-	_, err := fmt.Fprintln(c.Stderr, "timeout:", message)
-	return status, err
 }
 
 func timeoutUsage(c *Call, message string) error {
