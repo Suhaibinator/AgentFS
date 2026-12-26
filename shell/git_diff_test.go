@@ -45,6 +45,8 @@ func TestGitDiffReadsOnlyNeededFiles(t *testing.T) {
 	}
 	check("echo untracked >new; git diff --quiet", 0, "")
 	check("echo one >file.txt; echo two >dir/file.txt; git diff --quiet", 1, "", "dir/file.txt")
+	check("git diff --quiet --diff-filter=M", 1, "", "dir/file.txt")
+	check("git diff --exit-code --diff-filter=D", 0, "", "dir/file.txt", "file.txt")
 	check("git diff --cached --name-only", 0, "")
 	check("git diff --name-status", 0, "M\tdir/file.txt\nM\tfile.txt\n", "dir/file.txt", "file.txt")
 	check("git diff --quiet -- missing", 0, "")
@@ -58,9 +60,28 @@ func TestGitDiffReadsOnlyNeededFiles(t *testing.T) {
 	check("git diff --cached --quiet", 1, "", "dir/file.txt")
 	check("git diff --cached --name-only", 0, "dir/file.txt\nfile.txt\nnew\n", "dir/file.txt", "file.txt")
 	check("git diff --cached --name-status -- file.txt new", 0, "M\tfile.txt\nA\tnew\n", "file.txt")
+	check("git diff --cached --diff-filter=m --name-status --exit-code", 1, "A\tnew\n", "dir/file.txt", "file.txt")
 	check("git diff --staged --quiet -- file.txt", 1, "", "file.txt")
 	check("echo three >file.txt; git diff --name-only --exit-code", 1, "file.txt\n")
 	check("git diff --quiet --name-status", 1, "")
+}
+
+func TestGitDiffFilterFormatsOnlyModifiedGoFiles(t *testing.T) {
+	ws, _, _ := gitFixture(t)
+	const script = `
+echo 'package main' > 'two words.go'
+echo 'package main' > removed.go
+git add -A
+echo 'package   main' > 'two words.go'
+echo 'package   main' > untracked.go
+rm removed.go
+git diff --name-only -z --diff-filter=M -- '*.go' | xargs -0 -r gofmt -w -- || exit 2
+cat 'two words.go' untracked.go
+`
+	status, out, diag := runScript(t, ws, script)
+	if status != 0 || out != "package main\npackage   main\n" || diag != "" {
+		t.Fatalf("got status %d stdout %q stderr %q", status, out, diag)
+	}
 }
 
 func TestGitDiffUnsupportedForms(t *testing.T) {
@@ -70,6 +91,7 @@ func TestGitDiffUnsupportedForms(t *testing.T) {
 	}
 	for _, script := range []string{
 		"git diff -U-1", "git diff -Ubad", "git diff -U 1", "git diff --unified=x",
+		"git diff --diff-filter", "git diff --diff-filter=MZ",
 		"git diff -- ../outside", "git diff -- file.txt /outside", "git diff -- ''",
 		"git diff -- ':(exclude)file.txt'", "git diff file.txt",
 	} {

@@ -18,6 +18,8 @@ func usageErrorf(format string, args ...any) error {
 	return usageError{message: fmt.Sprintf(format, args...)}
 }
 
+const gitDiffForm = "git diff [--cached|--staged] [--name-only|--name-status] [-z] [--diff-filter=STATUS...] [-U<N>] [--quiet|--exit-code] [-- PATH ...]"
+
 var commandForms = map[string]string{
 	"help":        "help [COMMAND|syntax]",
 	"timeout":     "timeout [--] DURATION COMMAND [ARG...]",
@@ -56,7 +58,7 @@ var commandForms = map[string]string{
 	"sed":         "sed [-nEi] [-e SCRIPT ...] [SCRIPT] [FILE ...] (p, d, or s/OLD/NEW/g)",
 	"gofmt":       "gofmt [-l] [-w] [-d] [--] [FILE|DIRECTORY ...]",
 	"apply_patch": "apply_patch < PATCH_FILE",
-	"git":         "git <status|diff|log|show|branch|tag|checkout|switch|add|commit|push> [ARG ...]",
+	"git":         "git <status|diff|log|show|branch|tag|checkout|switch|add|commit|push> [ARG ...]\n" + gitDiffForm,
 	"exit":        "exit [STATUS]",
 	"set":         "set [-eu] [+eu] [-o errexit|nounset|pipefail] [+o OPTION] [--]",
 	"export":      "export [NAME[=VALUE] ...]",

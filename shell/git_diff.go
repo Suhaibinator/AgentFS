@@ -24,11 +24,54 @@ type gitDiffOptions struct {
 	contextLines                 int
 	literals                     map[string]bool // true if a file may match too
 	globs                        []gitPathspec
+	statusFilter                 gitDiffFilter
+}
+
+// Git combines repeated filters. Uppercase classes select changes, lowercase
+// classes remove them, and '*' makes the selection all-or-none.
+type gitDiffFilter struct {
+	include, exclude uint32
+	all              bool
+}
+
+func (f *gitDiffFilter) add(value string) error {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case c == '*':
+			f.all = true
+		case strings.IndexByte("ACDMRTUXB", c) >= 0:
+			f.include |= 1 << (c - 'A')
+		case strings.IndexByte("acdmrtuxb", c) >= 0:
+			f.exclude |= 1 << (c - 'a')
+		default:
+			return fmt.Errorf("unknown change class '%s' in --diff-filter=%s", value[i:i+1], value)
+		}
+	}
+	return nil
+}
+
+func (f gitDiffFilter) matches(delta gitDelta) bool {
+	if f == (gitDiffFilter{}) {
+		return true
+	}
+	change := byte('R')
+	if delta.from == "" {
+		change = gitChange(delta.old, delta.new)
+	}
+	class := uint32(1) << (change - 'A')
+	if f.include == 0 && !f.all {
+		return f.exclude&class == 0
+	}
+	// A zero mask after subtraction (e.g. "Mm") disables Git's filter.
+	mask := f.include &^ f.exclude
+	return mask == 0 && !f.all || mask&class != 0
 }
 
 func (r gitRepo) parseDiff(ctx context.Context, args []string) (gitDiffOptions, error) {
 	opts := gitDiffOptions{contextLines: 3}
-	for i, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		switch arg {
 		case "--cached", "--staged":
 			opts.cached = true
@@ -69,12 +112,25 @@ func (r gitRepo) parseDiff(ctx context.Context, args []string) (gitDiffOptions, 
 			}
 			return opts, nil
 		default:
+			if value, attached := strings.CutPrefix(arg, "--diff-filter="); attached || arg == "--diff-filter" {
+				if !attached {
+					i++
+					if i == len(args) {
+						return opts, r.fatal(129, "error: option `diff-filter' requires a value\n")
+					}
+					value = args[i]
+				}
+				if err := opts.statusFilter.add(value); err != nil {
+					return opts, r.fatal(129, "error: %v\n", err)
+				}
+				continue
+			}
 			value, ok := strings.CutPrefix(arg, "-U")
 			if !ok {
 				value, ok = strings.CutPrefix(arg, "--unified=")
 			}
 			if !ok {
-				return opts, gitArgumentError("diff", args, "git diff or git diff --cached --name-status [-- PATH ...]")
+				return opts, gitArgumentError("diff", args, gitDiffForm)
 			}
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 0 {
@@ -146,15 +202,19 @@ func (r gitRepo) diff(ctx context.Context, args []string) error {
 	if err := opts.filter(ctx, paths); err != nil {
 		return err
 	}
+	changed := false
 	attrs := r.diffAttributes()
 	emit := func(delta gitDelta) error {
+		if opts.quiet {
+			return Exit(1)
+		}
+		changed = true
 		if opts.names != "" {
 			return opts.printName(r.call.Stdout, delta)
 		}
 		return attrs.patch(ctx, r.call.Stdout, delta, opts.contextLines)
 	}
-	changed := false
-	var staged []gitDelta
+	var pending []gitDelta
 	for _, p := range gitPaths(paths) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -166,20 +226,21 @@ func (r gitRepo) diff(ctx context.Context, args []string) error {
 		if gitChange(delta.old, delta.new) == ' ' {
 			continue
 		}
-		if opts.quiet {
+		if opts.quiet && opts.statusFilter == (gitDiffFilter{}) {
 			return Exit(1)
 		}
-		changed = true
-		// Staged deletions and additions can pair up as renames. Unstaged
-		// changes never include new files, so stream them as they are read.
-		if opts.cached {
-			staged = append(staged, delta)
-		} else if err := emit(delta); err != nil {
-			return err
+		// Rename detection and all-or-none output need the entire set.
+		// Otherwise stream unstaged changes as they are read.
+		if opts.cached || opts.statusFilter.all && !opts.quiet {
+			pending = append(pending, delta)
+		} else if opts.statusFilter.matches(delta) {
+			if err := emit(delta); err != nil {
+				return err
+			}
 		}
 	}
-	if len(staged) != 0 {
-		if err := r.emitRenamed(ctx, staged, emit); err != nil {
+	if len(pending) != 0 {
+		if err := r.emitRenamed(ctx, pending, opts.statusFilter, emit); err != nil {
 			return err
 		}
 	}
@@ -638,19 +699,25 @@ func (a *gitDiffAttributes) patch(ctx context.Context, out io.Writer, delta gitD
 // ordered by repository-relative path, with git's default rename detection.
 func (r gitRepo) printPatches(ctx context.Context, out io.Writer, deltas []gitDelta) error {
 	attrs := r.diffAttributes()
-	return r.emitRenamed(ctx, deltas, func(delta gitDelta) error {
+	return r.emitRenamed(ctx, deltas, gitDiffFilter{}, func(delta gitDelta) error {
 		return attrs.patch(ctx, out, delta, 3)
 	})
 }
 
-func (r gitRepo) emitRenamed(ctx context.Context, deltas []gitDelta, emit func(gitDelta) error) error {
+func (r gitRepo) emitRenamed(ctx context.Context, deltas []gitDelta, filter gitDiffFilter, emit func(gitDelta) error) error {
 	deltas, err := r.renames(ctx, deltas)
 	if err != nil {
 		return err
 	}
+	if filter.all && !slices.ContainsFunc(deltas, filter.matches) {
+		return ctx.Err()
+	}
 	for _, delta := range deltas {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if !filter.all && !filter.matches(delta) {
+			continue
 		}
 		if err := emit(delta); err != nil {
 			return err

@@ -39,6 +39,15 @@ func TestGitDiffReviewModes(t *testing.T) {
 		{"--cached", "--name-status", "--", "tool"}, {"--cached", "--name-status", "--", "copy"},
 		{"--cached", "--name-status", "--", "copy", "tool"},
 		{"--cached", "-U0", "--", "group/item"}, {"--unified=1", "--", "two words"},
+		{"--name-only", "-z", "--diff-filter=M"}, {"--name-status", "--diff-filter", "d"},
+		{"--exit-code", "--diff-filter=A"}, {"--quiet", "--diff-filter=D"}, {"--quiet", "--diff-filter=m", "--", "group"},
+		{"--cached", "--name-status", "--diff-filter=R"}, {"--cached", "--name-only", "-z", "--diff-filter=Ar"},
+		{"--cached", "--quiet", "--diff-filter=R"}, {"--cached", "--exit-code", "--diff-filter=D"},
+		{"--cached", "--name-only", "--diff-filter=R", "--", "copy"},
+		{"--cached", "--name-status", "--diff-filter=AD", "--", "copy"},
+		{"--cached", "--name-status", "--diff-filter=AMR", "--diff-filter=m"},
+		{"--name-status", "--diff-filter=M*"}, {"--cached", "--name-status", "--diff-filter=R*"},
+		{"--cached", "--name-status", "--exit-code", "--diff-filter=D*"},
 	} {
 		compare(args...)
 	}
@@ -75,6 +84,10 @@ func TestLinuxCacheGitDiffReview(t *testing.T) {
 		"mv a.txt dir/renamed; git add -A; git diff --cached --name-status -- dir",
 		"mv a.txt dir/renamed; git add -A; git diff --cached --name-status -- a.txt dir",
 		"mv a.txt dir/renamed; git add -A; git diff --cached -U0 -- dir",
+		"rm b.txt; echo changed >>a.txt; git diff --diff-filter=M --name-only -z -- '*.txt'",
+		"mv a.txt renamed; git add -A; git diff --cached --diff-filter=R",
+		"git diff --diff-filter=MZ",
+		"git diff --diff-filter",
 		"git diff -- ''",
 	} {
 		t.Run(script, func(t *testing.T) {
