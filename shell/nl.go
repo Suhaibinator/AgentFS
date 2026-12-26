@@ -159,7 +159,10 @@ func nlCommand(ctx context.Context, c *Call) error {
 		case 't':
 			numbered = len(line) != 0
 		case 'p':
-			numbered = style.pattern.Match(line)
+			numbered = style.pattern.matchContext(ctx, line)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		field := empty
 		if numbered {

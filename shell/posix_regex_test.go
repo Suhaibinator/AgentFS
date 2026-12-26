@@ -86,6 +86,28 @@ func TestTranslatePOSIX(t *testing.T) {
 	}
 }
 
+func TestLineRegexpCancellationWithinLine(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Cancel from the first word assertion so the VM has already
+	// started searching. Count visits instead of relying on a timeout.
+	visits := 0
+	matcher, err := compileLineRegexp(wordMarker(wordBoundaryAssertion, 0)+"target", func(r rune) bool {
+		visits++
+		if visits == 1 {
+			cancel()
+		}
+		return asciiWordRune(r)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := []byte(strings.Repeat("x", 65536) + " target")
+	if matcher.matchContext(ctx, line) || visits == 0 || visits >= len(line) {
+		t.Fatalf("canceled search visited %d word characters on a %d-byte line", visits, len(line))
+	}
+}
+
 func TestLineRegexpWordAssertionSubmatches(t *testing.T) {
 	translated, err := translatePOSIX(`\<\(a\|b\)\([a-z]*\)\>`, posixDialect{sed: true})
 	if err != nil {

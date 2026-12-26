@@ -216,20 +216,28 @@ func (m *lineRegexp) useVM(input string) bool {
 }
 
 func (m *lineRegexp) MatchString(s string) bool {
+	return m.matchString(context.Background(), s)
+}
+
+func (m *lineRegexp) matchString(ctx context.Context, s string) bool {
 	if m.byteMode {
 		s, _ = encodeByteInput(s, false, m.byteBias)
 	}
 	if m.useVM(s) {
-		return m.exec(s, 0, false) != nil
+		return m.exec(ctx, s, 0, false) != nil
 	}
 	return m.re.MatchString(s)
 }
 
 func (m *lineRegexp) Match(b []byte) bool {
+	return m.matchContext(context.Background(), b)
+}
+
+func (m *lineRegexp) matchContext(ctx context.Context, b []byte) bool {
 	if !m.byteMode && !m.hasAssertions && !m.crlf && (!m.rejectInvalid || utf8.Valid(b)) {
 		return m.re.Match(b)
 	}
-	return m.MatchString(string(b))
+	return m.matchString(ctx, string(b))
 }
 
 // matchOffsets streams non-overlapping matches using offsets in the original
@@ -263,7 +271,7 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 			}
 			var match []int
 			if useVM {
-				match = m.exec(input, pos, true)
+				match = m.exec(ctx, input, pos, true)
 			} else {
 				if captures {
 					match = m.re.FindStringSubmatchIndex(input[pos:])
@@ -337,7 +345,7 @@ func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
 func (m *lineRegexp) findVMSubmatches(input string, n int) [][]int {
 	var all [][]int
 	for pos, prevEnd := 0, -1; (n < 0 || len(all) < n) && pos <= len(input); {
-		caps := m.exec(input, pos, true)
+		caps := m.exec(context.Background(), input, pos, true)
 		if caps == nil {
 			break
 		}
@@ -497,8 +505,8 @@ func (m *lineRegexp) add(q *vmQueue, pc uint32, at vmPosition, caps []int) {
 }
 
 // exec returns the internal capture positions of the first match at or
-// after start, or nil.
-func (m *lineRegexp) exec(input string, start int, captures bool) []int {
+// after start, or nil if there is no match or ctx was canceled.
+func (m *lineRegexp) exec(ctx context.Context, input string, start int, captures bool) []int {
 	ncap := 2
 	if captures {
 		ncap = max(2*(len(m.assert)), 2)
@@ -507,12 +515,17 @@ func (m *lineRegexp) exec(input string, start int, captures bool) []int {
 	nlist := &vmQueue{seen: make([]bool, len(m.prog.Inst))}
 	var matched []int
 	at := m.runeContext(input, start)
-	for {
+	// add copies captures into each queued thread, so all starting
+	// positions can share this seed instead of allocating one per rune.
+	caps := make([]int, ncap)
+	for i := range caps {
+		caps[i] = -1
+	}
+	for step := 0; ; step++ {
+		if step%1024 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		if matched == nil {
-			caps := make([]int, ncap)
-			for i := range caps {
-				caps[i] = -1
-			}
 			caps[0] = at.pos
 			m.add(clist, uint32(m.prog.Start), at, caps)
 		}
