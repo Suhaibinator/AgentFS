@@ -150,6 +150,7 @@ func (o cutOptions) filter(ctx context.Context, r io.Reader, out *bufio.Writer, 
 	// single row spanning this file (e.g. cut -d "$newline" -f 2).
 	wholeFile := o.fields && o.delim == o.terminator
 	keepDelim := len(o.outputDelim) == 1 && o.outputDelim[0] == o.delim
+	selectFirst := len(o.ranges) != 0 && o.ranges[0].start == 0
 	var position uint64
 	var emitted bool
 	remaining := o.ranges
@@ -211,6 +212,11 @@ func (o cutOptions) filter(ctx context.Context, r io.Reader, out *bufio.Writer, 
 				return err
 			}
 		default:
+			// GNU cut buffers the first field when it needs a delimiter
+			// to decide whether to print it. In -z mode, if EOF follows
+			// that first delimiter immediately, it omits the final NUL.
+			omitNUL := !terminated && o.terminator == 0 && selectFirst == o.suppress &&
+				bytes.IndexByte(line, o.delim) == len(line)-1
 			for len(remaining) > 0 {
 				if position%1024 == 0 && ctx.Err() != nil {
 					return ctx.Err()
@@ -231,6 +237,9 @@ func (o cutOptions) filter(ctx context.Context, r io.Reader, out *bufio.Writer, 
 					break
 				}
 				line = rest
+			}
+			if omitNUL {
+				return out.Flush()
 			}
 		}
 		return finish()

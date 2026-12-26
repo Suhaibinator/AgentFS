@@ -24,6 +24,8 @@ func TestCutSelection(t *testing.T) {
 		{"no fields selected", []string{"-f1-", "--complement"}, "a\tb\nplain", "\nplain\n"},
 		{"NUL fields", []string{"--delimiter=", "--fields=1,3"}, "a\x00b\x00c", "a\x00c\n"},
 		{"NUL records", []string{"-zf2", "-d:"}, "a:b\nc\x00d:e", "b\nc\x00e\x00"},
+		{"NUL final empty second field", []string{"-zf2", "-d:"}, "a:\x00b::\x00c:", "\x00\x00"},
+		{"NUL final buffered first field", []string{"-zsf1-", "-d:"}, "a:\x00b::\x00c:", "a:\x00b::\x00c:"},
 		{"newline fields", []string{"-f2,4", "-d\n", "--output-delimiter= "}, "a\nb\nc\nd\n", "b d\n"},
 		{"long field", []string{"-f2"}, strings.Repeat("a", 131072) + "\tb\nc\td", "b\nd\n"},
 		{"full final buffer", []string{"-c4096"}, strings.Repeat("a", 4096), "a\n"},
