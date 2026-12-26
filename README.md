@@ -199,7 +199,7 @@ AgentFS parses shell scripts with mvdan/sh v3.15.0 and validates the entire synt
 | `help` | List registered commands. Use `help NAME` for a command's supported form or `help syntax` for control flow and execution limits. |
 | `timeout` | `timeout 2s git status \| cat` gives `git status` two seconds. The reader can finish consuming its output. |
 | `pwd`, `cd`, `ls`, `tree`, `find` | `ls -la /backend`, `tree -L 2`, `find . -name '*.go'` |
-| `cat`, `head`, `tail`, `cut`, `grep`, `rg`, `wc`, `sort`, `uniq`, `seq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
+| `cat`, `head`, `tail`, `nl`, `cut`, `grep`, `rg`, `wc`, `sort`, `uniq`, `seq` | `rg --no-ignore -n 'TODO' .`, `cat go.mod \| grep -F postgres`, `find . -name '*.go' \| wc -l` |
 | `diff` | `diff -u before.go after.go`, `git show HEAD:main.go \| diff -U5 - main.go` |
 | `echo`, `true`, `false`, `exit`, `set`, `export` | Write text (`echo -e` interprets backslash escapes) and control execution. `exit [N]` stops the script. `set -e`, `set -u`, and `set -o pipefail` follow POSIX sh, and any other `set` usage stops the script with status 2. |
 | `test`, `[`, `printf`, `read`, `local` | Test values and virtual paths, write formatted text, read a line from standard input, and declare function-local variables. |
@@ -247,6 +247,8 @@ Use `rg --files` to list candidate paths, `-g` or `--iglob` for path overrides, 
 Recursive `rg` reads ignore rules from the searched directories and their parents. `.rgignore` takes precedence over `.ignore`, which takes precedence over `.gitignore` in a Git repository. As in ripgrep 15, a UTF-8 byte order mark at the start of an ignore file is skipped. Repository rules override `.git/info/exclude` and files passed with `--ignore-file`. Paths named on the command line are always searched. Use `rg --no-ignore -n TODO .` to disable automatic rules. Add `--no-ignore-files` to disable explicit ignore files as well. Use `rg -L` or `grep -R` to follow symbolic links during traversal. These searches detect directory cycles and refuse to cross virtual mounts through a link. Ripgrep reads symlinked ignore files within the same mount. Recursive searches skip hidden paths unless you pass `--hidden`. When an implicit search finds no eligible files, `rg` reports that it searched nothing. The `/dev` directory is reserved for the virtual `/dev/null`.
 
 `find` combines predicates with implicit AND, `-o`, `-not`, and parentheses. For example, `find . -name '*.go' -not -path './vendor/*'` excludes paths under `vendor` from the results. It supports name and path patterns, `-prune`, `-empty`, `-size`, `-newer`, `-print0`, `-exec`, and `-delete`. Pass parentheses and the `-exec` semicolon as quoted operands. `-exec` dispatches registered AgentFS commands.
+
+Use `nl -ba main.go | sed -n '40,60p'` to review a range with its original line numbers, including blank lines. By default `nl` numbers nonempty body lines. `-w3 -s: -v40` sets the width, separator and starting number. Use `-d ''` to disable logical page delimiters in source files.
 
 Use `rg -n TODO . | cut -d: -f1,2` to extract paths and line numbers from colon-delimited results. `cut -f` defaults to tab-separated fields. Use `-s` to skip undelimited lines, `--complement` to select the remaining fields and `-z` to read and write NUL-terminated records. As in GNU coreutils 9.7, `cut -b` and `cut -c` both count bytes.
 

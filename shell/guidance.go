@@ -31,6 +31,7 @@ var commandForms = map[string]string{
 	"tail":        "tail [-n COUNT] [FILE ...]",
 	"grep":        "grep [-F|-E] [-airnovclqHhwx] [-e PATTERN ...] [PATTERN] [FILE ...]",
 	"rg":          "rg --help",
+	"nl":          "nl [-b STYLE] [-h STYLE] [-f STYLE] [-d CC] [-p] [-l COUNT] [-n ln|rn|rz] [-w WIDTH] [-s SEP] [-v START] [-i INCR] [FILE ...] (STYLE: a, t, n or pBRE)",
 	"cut":         "cut (-b LIST|-c LIST|-f LIST) [-d DELIM] [-s] [--complement] [--output-delimiter=STRING] [-z] [FILE ...]",
 	"diff":        "diff [-aqsN] [-u|-U N] [-L LABEL ...] [--strip-trailing-cr] [--] FILE1 FILE2",
 	"wc":          "wc [-lwcm] [FILE ...]",

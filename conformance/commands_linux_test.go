@@ -19,6 +19,7 @@ func TestLinuxCacheCommands(t *testing.T) {
 		"cat":      "cat a.txt b.txt",
 		"head":     "head -n 2 a.txt",
 		"tail":     "tail -n 2 b.txt",
+		"nl":       "nl -ba -w3 -s: a.txt b.txt",
 		"cut":      "grep -n alpha a.txt | cut -d: -f1",
 		"diff":     "diff -u -L old -L new a.txt dir/a.txt",
 		"grep":     "set -o pipefail; grep -rn alpha . | sort",
