@@ -399,9 +399,10 @@ func lineFileHeader(c *Call, name string, paths []string, index int) error {
 type lineReadMode int
 
 const (
-	readLines     lineReadMode = iota
-	openOnly                   // head -n 0 prints headers without reading.
-	copyFromStart              // tail -n +0 and +1 fail immediately on a read error.
+	readLines      lineReadMode = iota
+	readHeadBlocks              // head can read its own output on subsequent reads.
+	openOnly                    // head -n 0 prints headers without reading.
+	copyFromStart               // tail -n +0 and +1 fail immediately on a read error.
 )
 
 // A directory operand opens successfully but fails when read, so it gets a
@@ -410,6 +411,7 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
+	output := outputRedirect(c.Stdout)
 	var status error
 	index := 0
 	for _, name := range paths {
@@ -418,8 +420,11 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 		}
 		input := c.Stdin
 		_, directory := input.(directoryInput)
+		var path string
+		var data []byte
 		if name != "-" {
-			data, err := readTextFile(ctx, c.FS, name)
+			var err error
+			path, data, err = readResolvedTextFile(ctx, c.FS, name)
 			directory = errors.Is(err, syscall.EISDIR)
 			if err != nil && !directory {
 				if ctx.Err() != nil {
@@ -431,7 +436,6 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 				status = Exit(1)
 				continue
 			}
-			input = bytes.NewReader(data)
 		} else if input == nil {
 			input = strings.NewReader("")
 		}
@@ -455,6 +459,26 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 			}
 			continue
 		}
+		if output != nil && path != "" && path == output.file.path {
+			// The header may just have flushed a block to this file.
+			// A named head operand can also read subsequent writes,
+			// at an offset independent of any redirected stdin.
+			if output.file.dirty {
+				data = output.file.data
+			}
+			if mode == readHeadBlocks {
+				file := output.file.openInput(data)
+				err := read(file)
+				c.shell.files.closeInput(file)
+				if err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if name != "-" {
+			input = bytes.NewReader(data)
+		}
 		if mode == copyFromStart {
 			if _, err := io.Copy(c.Stdout, textContextReader{ctx, input}); err != nil {
 				return err
@@ -471,18 +495,44 @@ const (
 	headReadSize   = 8 << 10
 )
 
+// GNU head passes each read to fwrite. Its first write and writes that
+// overflow the stdio buffer publish whole blocks, keeping any trailing
+// bytes private. A later write that just fills the buffer stays pending.
+func writeHeadBlock(w io.Writer, block []byte, first bool) error {
+	if out, ok := w.(*bufferedFileOutput); ok && (first || len(block) > out.Available()) {
+		n := len(block) - (out.Buffered()+len(block))%out.Size()
+		if n > 0 {
+			if _, err := out.Write(block[:n]); err != nil {
+				return err
+			}
+			if err := out.Flush(); err != nil {
+				return err
+			}
+			block = block[n:]
+		}
+	}
+	if len(block) == 0 {
+		return nil
+	}
+	n, err := w.Write(block)
+	if err == nil && n != len(block) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
 func headCommand(ctx context.Context, c *Call) error {
 	count, fromStart, paths, err := lineCountArgs(c.Args, false)
 	if err != nil {
 		return err
 	}
-	if !fromStart {
+	if !fromStart && count > 0 {
 		return lineInputs(ctx, c, paths, "head", readLines, func(r io.Reader) error {
 			last := lineWindow{limit: count}
 			var omitted int64
 			printed := false
 			input := r
-			if file, ok := r.(*fileInput); ok && file.Size() > linuxFileBlock {
+			if file, ok := r.(*fileInput); ok {
 				// GNU head locates the suffix in the original file before
 				// copying the prefix, even if stdout appends to that file.
 				input = io.LimitReader(file, int64(file.Len()))
@@ -510,31 +560,49 @@ func headCommand(ctx context.Context, c *Call) error {
 			return nil
 		})
 	}
-	if count == 0 {
+	if fromStart && count == 0 {
 		return lineInputs(ctx, c, paths, "head", openOnly, nil)
 	}
-	done := errors.New("line limit reached")
-	return lineInputs(ctx, c, paths, "head", readLines, func(r io.Reader) error {
+	first := len(paths) <= 1 // Multiple files start with a header.
+	var buf [headReadSize]byte
+	return lineInputs(ctx, c, paths, "head", readHeadBlocks, func(r io.Reader) error {
 		remaining := count
-		// GNU head reads 8 KiB at a time. On a pipe those extra bytes
-		// stay consumed when the line limit is reached.
-		input := bufio.NewReaderSize(r, headReadSize)
-		err := textLines(ctx, input, func(line string) error {
-			if err := writeText(c.Stdout, line); err != nil {
+		if !fromStart {
+			// With -n -0, head copies small inputs as it reads. Above a
+			// filesystem block it copies only the initial file contents.
+			remaining = math.MaxInt
+			if file, ok := r.(*fileInput); ok && file.Size() > linuxFileBlock {
+				r = io.LimitReader(file, int64(file.Len()))
+			}
+		}
+		input := textContextReader{ctx, r}
+		for {
+			n, err := input.Read(buf[:])
+			block := buf[:n]
+			for i, b := range block {
+				if b != '\n' {
+					continue
+				}
+				remaining--
+				if remaining == 0 {
+					block = block[:i+1]
+					// Repeated "-" operands share this offset. Pipes
+					// cannot return the unprinted suffix.
+					restoreReadAhead(r, int64(n-len(block)))
+					break
+				}
+			}
+			if err := writeHeadBlock(c.Stdout, block, first); err != nil {
 				return err
 			}
-			remaining--
-			if remaining == 0 {
-				return done
+			first = false
+			if remaining == 0 || err == io.EOF {
+				return nil
 			}
-			return nil
-		})
-		if err == done {
-			// A repeated "-" shares the position left by this operand.
-			restoreReadAhead(r, int64(input.Buffered()))
-			return nil
+			if err != nil {
+				return err
+			}
 		}
-		return err
 	})
 }
 
