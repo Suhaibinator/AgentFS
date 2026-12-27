@@ -44,6 +44,14 @@ func (c *Call) statEditPath(ctx context.Context, name string) (scm.Entry, error)
 	return entry, err
 }
 
+func (c *Call) editPathError(action, name string, err error) error {
+	if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) && !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	reason, _ := linuxError(err)
+	return fmt.Errorf("%s %s: %s", action, c.quotePath(name), reason)
+}
+
 // Coreutils quotes operands as shell words. Control bytes and bytes
 // outside the current character set use shell escapes in diagnostics.
 func (c *Call) quotePath(name string) string {

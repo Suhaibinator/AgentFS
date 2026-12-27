@@ -112,6 +112,29 @@ func TestLinuxCacheMoveWorkingDirectory(t *testing.T) {
 	})
 }
 
+func TestLinuxCacheTransferOperands(t *testing.T) {
+	for _, script := range []string{
+		"cp missing saved", "cp ./missing .", "cp -f missing/../a.txt b.txt",
+		"cp a.txt/ copied", "cp dir/a.txt/child root", "cp -r dir/nonexistent/. saved",
+		"cp '' b.txt", "cp a.txt ''", "cp '' ''", "cp 'first\nsecond' out",
+		"cp a.txt ./a.txt", "cp ./a.txt .", "cp -r dir/sub dir", "cp -r dir/. dir",
+		"cp a.txt missing/", "cp a.txt missing/child", "cp a.txt missing/../b.txt",
+		"cp a.txt a.txt/child", "cp a.txt dir/a.txt/", "cp a.txt a.txt/child/ghost",
+		"cp dir saved", "cp dir a.txt", "cp -r dir/ a.txt", "cp -r dir missing/child",
+		"cp a.txt b.txt missing", "cp a.txt b.txt a.txt", "mkdir d; mkdir d/a.txt; cp a.txt d",
+		"mv missing new", "mv '' new", "mv dir ''", "mv a.txt ''", "mv a.txt .",
+		"mv a.txt/ b.txt", "mv a.txt missing/", "mv a.txt missing/foo", "mv a.txt a.txt/child",
+		"mv a.txt missing/../b.txt", "mv dir dir/sub", "mv dir ./dir", "mv dir a.txt",
+		"mv dir/. new", "mv dir/sub/.. emptydir", "mv dir/. b.txt",
+		"mv a.txt b.txt missing", "mv a.txt b.txt a.txt", "mkdir d; mkdir d/a.txt; mv a.txt d",
+		"mkdir d; mkdir d/dir; touch d/dir/b; mv dir d",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheCopyModes(t *testing.T) {
 	for _, script := range []string{
 		"cp wide new", "cp -f wide new", "cp open-exe new",

@@ -121,8 +121,7 @@ func remove(ctx context.Context, c *Call) error {
 				if options['f'] {
 					continue
 				}
-				reason, _ := linuxError(err)
-				return fmt.Errorf("cannot remove %s: %s", c.quotePath(name), reason)
+				return c.editPathError("cannot remove", name, err)
 			}
 			if err != nil {
 				return err
@@ -176,66 +175,65 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 	if len(paths) < 2 {
 		return usageErrorf("a source and destination are required")
 	}
-	for _, name := range paths {
-		if name == "" {
-			return usageErrorf("empty path")
-		}
-	}
 	mode := copyOptions{recursive: move || options['r'] || options['R'], move: move, force: options['f']}
 	destinationName := paths[len(paths)-1]
 	destination := c.FS.Abs(destinationName)
-	requireDirectory := strings.HasSuffix(destinationName, "/") || path.Base(destinationName) == "."
 	sources := paths[:len(paths)-1]
 	oldCwd := c.FS.State.Cwd
 	moved := make(directoryMoves)
 	err = atomicEdit(c, func() error {
-		entry, err := c.FS.Stat(ctx, destinationName)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+		dest, destErr := c.statEditPath(ctx, destinationName)
+		isDir := destErr == nil && dest.Mode.IsDir()
+		if !isDir && len(sources) > 1 {
+			if destErr == nil {
+				destErr = syscall.ENOTDIR
+			}
+			return c.editPathError("target", destinationName, destErr)
 		}
-		if err != nil {
-			if parent, _ := path.Split(strings.TrimRight(destinationName, "/")); parent != "" {
-				if _, err := c.FS.Stat(ctx, parent); err != nil {
+		for _, name := range sources {
+			entry, err := c.statEditPath(ctx, name)
+			if err != nil {
+				return c.editPathError("cannot stat", name, err)
+			}
+			if destErr != nil && !errors.Is(destErr, fs.ErrNotExist) {
+				return c.editPathError("cannot stat", destinationName, destErr)
+			}
+			if !mode.recursive && entry.Mode.IsDir() {
+				return fmt.Errorf("-r not specified; omitting directory %s", c.quotePath(name))
+			}
+			if destErr != nil {
+				if err := mode.checkNewDestination(ctx, c, name, destinationName, entry); err != nil {
 					return err
 				}
 			}
-		}
-		isDir := err == nil && entry.Mode.IsDir()
-		if !isDir && len(sources) > 1 {
-			return fmt.Errorf("destination %q must be a directory", destination)
-		}
-		for _, name := range sources {
 			leaf := path.Base(name)
-			if (leaf == ".." && (isDir || move)) || (leaf == "." && move) {
-				return fmt.Errorf("cannot transfer %q", name)
-			}
-			entry, err := c.FS.Stat(ctx, name)
-			if err != nil {
-				return err
-			}
-			if !isDir && requireDirectory && !entry.Mode.IsDir() {
-				return fmt.Errorf("destination %q must be a directory", destinationName)
-			}
 			source := c.FS.Abs(name)
-			// Diagnostics use the caller's spelling, while all boundary
-			// checks compare canonical paths in the virtual workspace.
-			display := destinationName
-			if move {
-				// mv opens its destination once. A preceding source may
-				// already have relocated our working directory.
-				display = destination
-			}
+			// Keep the destination fixed even if a preceding source moved
+			// our working directory. Diagnostics use the original spelling.
+			display, target := destinationName, destination
 			if isDir {
 				display = strings.TrimSuffix(display, "/") + "/" + leaf
+				target = path.Join(destination, leaf)
 			}
-			target := c.FS.Abs(display)
+			if move && (leaf == "." || leaf == "..") {
+				if destErr == nil && !isDir {
+					return fmt.Errorf("cannot overwrite non-directory %s with directory %s", c.quotePath(display), c.quotePath(name))
+				}
+				return fmt.Errorf("cannot move %s to %s: Device or resource busy", c.quotePath(name), c.quotePath(display))
+			}
+			if leaf == ".." && isDir {
+				return fmt.Errorf("cannot transfer %q", name)
+			}
 			if source == target {
-				return fmt.Errorf("%q and %q are the same path", source, target)
+				return fmt.Errorf("%s and %s are the same file", c.quotePath(name), c.quotePath(display))
 			}
 			if strings.HasPrefix(target+"/", strings.TrimSuffix(source, "/")+"/") {
-				return fmt.Errorf("cannot copy %q into %q", source, target)
+				if move {
+					return fmt.Errorf("cannot move %s to a subdirectory of itself, %s", c.quotePath(name), c.quotePath(display))
+				}
+				return fmt.Errorf("cannot copy a directory, %s, into itself, %s", c.quotePath(name), c.quotePath(display))
 			}
-			if err := mode.copyEntry(ctx, c, name, display, entry); err != nil {
+			if err := mode.copyEntry(ctx, c, name, display, target, entry); err != nil {
 				return err
 			}
 			if move {
@@ -312,14 +310,48 @@ type copyOptions struct {
 	recursive, move, force bool
 }
 
+// Check the caller's spelling before cleaning the path. Never treat an
+// empty destination as the current working directory.
+func (o copyOptions) checkNewDestination(ctx context.Context, c *Call, name, display string, entry scm.Entry) error {
+	if display == "" {
+		switch {
+		case o.move && entry.Mode.IsDir():
+			return fmt.Errorf("cannot move %s to '': Device or resource busy", c.quotePath(name))
+		case o.move:
+			return fmt.Errorf("cannot overwrite directory '' with non-directory %s", c.quotePath(name))
+		case entry.Mode.IsDir():
+			return usageErrorf("empty path")
+		default:
+			return c.editPathError("cannot create regular file", display, fs.ErrNotExist)
+		}
+	}
+	var err error
+	if parent, _ := path.Split(strings.TrimRight(display, "/")); parent != "" {
+		_, err = c.statEditPath(ctx, parent)
+	}
+	if err == nil && !entry.Mode.IsDir() && (strings.HasSuffix(display, "/") || path.Base(display) == ".") {
+		err = syscall.ENOTDIR
+	}
+	if err == nil {
+		return nil
+	}
+	action := "cannot create regular file"
+	if o.move {
+		action = "cannot move " + c.quotePath(name) + " to"
+	} else if entry.Mode.IsDir() {
+		action = "cannot create directory"
+	}
+	return c.editPathError(action, display, err)
+}
+
 func (c *Call) sameMount(source, target string) bool {
 	from, _, _ := c.FS.MountFor(source)
 	to, _, _ := c.FS.MountFor(target)
 	return from == to
 }
 
-func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display string, entry scm.Entry) (err error) {
-	source, target := c.FS.Abs(name), c.FS.Abs(display)
+func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display, target string, entry scm.Entry) (err error) {
+	source := c.FS.Abs(name)
 	if o.move {
 		defer func() {
 			if err == nil {
@@ -346,6 +378,10 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display strin
 			}
 		case o.recursive && entry.Mode.Type() == fs.ModeSymlink && existing.Mode.IsRegular():
 			// WriteLink replaces the target directory entry.
+		case entry.Mode.IsDir():
+			return fmt.Errorf("cannot overwrite non-directory %s with directory %s", c.quotePath(display), c.quotePath(name))
+		case existing.Mode.IsDir():
+			return fmt.Errorf("cannot overwrite directory %s with non-directory %s", c.quotePath(display), c.quotePath(name))
 		default:
 			return fmt.Errorf("cannot replace %q with a different file type", target)
 		}
@@ -361,7 +397,7 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display strin
 			data, err = c.FS.ReadFile(ctx, source)
 		}
 		if errors.Is(err, fs.ErrPermission) {
-			return fmt.Errorf("cannot open '%s' for reading: Permission denied", name)
+			return fmt.Errorf("cannot open %s for reading: Permission denied", c.quotePath(name))
 		}
 		if err != nil {
 			return err
@@ -375,7 +411,7 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display strin
 				return c.FS.WriteFile(ctx, target, data)
 			}
 			if !o.force {
-				return fmt.Errorf("cannot create regular file '%s': Permission denied", display)
+				return c.editPathError("cannot create regular file", display, fs.ErrPermission)
 			}
 			if err := c.FS.Remove(ctx, target, false); err != nil {
 				return err
@@ -399,7 +435,7 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display strin
 				return err
 			}
 			if len(children) != 0 {
-				return fmt.Errorf("cannot replace nonempty directory %q", target)
+				return fmt.Errorf("cannot overwrite %s: Directory not empty", c.quotePath(display))
 			}
 		}
 		if !targetExists {
@@ -414,13 +450,11 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display strin
 		for _, child := range children {
 			childName := strings.TrimSuffix(name, "/") + "/" + child.Name
 			childTarget := strings.TrimSuffix(display, "/") + "/" + child.Name
-			if err := o.copyEntry(ctx, c, childName, childTarget, child); err != nil {
+			if err := o.copyEntry(ctx, c, childName, childTarget, path.Join(target, child.Name), child); err != nil {
 				return err
 			}
 		}
 		return nil
-	case entry.Mode.IsDir():
-		return fmt.Errorf("cannot copy %q without -r: is a directory", source)
 	default:
 		return fmt.Errorf("unsupported file type at %q", source)
 	}
