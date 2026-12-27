@@ -398,7 +398,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				continue
 			}
 			if s.needPositions {
-				wrote, err := options.printMatches(ctx, s.patterns[0], string(line), header, i, start, s.ripgrep, offset <= len(text), output)
+				wrote, err := s.printLineMatches(ctx, string(line), header, i, start, offset <= len(text), false, output)
 				printed = printed || wrote
 				if err != nil {
 					return printed, true, err
@@ -411,9 +411,8 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			printed = true
 			terminated := offset <= len(text)
 			body, end := options.lineBody(string(line), terminated, false)
-			_, buffered := s.call.Stdout.(*bufferedUtilityOutput)
-			if buffered && s.ripgrep {
-				if err := options.writeRipgrepLine(header, i, start, body, end, terminated, output); err != nil {
+			if s.ripgrep {
+				if err := s.writeLine(header, i, -1, start, options.matchSeparator, body, end, terminated, output); err != nil {
 					return printed, true, err
 				}
 				continue
@@ -421,7 +420,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			prefix := options.matchPrefix(header, i, -1, start)
 			// GNU grep writes the prefix separately. A prefixed line that just
 			// fills the first block stays buffered until the next write.
-			if buffered && prefix != "" {
+			if _, buffered := s.call.Stdout.(*bufferedUtilityOutput); buffered && prefix != "" {
 				if err := output(prefix); err != nil {
 					return printed, true, err
 				}

@@ -43,8 +43,12 @@ func (o *textSearch) prefixFields(header string, line, column, offset int, separ
 	return fields
 }
 
-func (o *textSearch) writeRipgrepLine(header string, line, offset int, body, end string, terminated bool, output func(string) error) error {
-	for _, field := range o.prefixFields(header, line, -1, offset, o.matchSeparator) {
+func (s *searchRun) writeLine(header string, line, column, offset int, separator, body, end string, terminated bool, output func(string) error) error {
+	o := s.options
+	if _, buffered := s.call.Stdout.(*bufferedUtilityOutput); !buffered || !s.ripgrep {
+		return output(o.linePrefix(header, line, column, offset, separator) + body + end)
+	}
+	for _, field := range o.prefixFields(header, line, column, offset, separator) {
 		if field != "" {
 			if err := output(field); err != nil {
 				return err
@@ -62,13 +66,10 @@ func (o *textSearch) writeRipgrepLine(header string, line, offset int, body, end
 	return output(end)
 }
 
-func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, output func(string) error) (bool, error) {
-	return o.printLineMatches(ctx, pattern, text, header, line, offset, ripgrep, terminated, false, output)
-}
-
 // Inverted searches print matches on context lines. In multiline mode
 // the matcher sees the record terminator even though the printer elides it.
-func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated, contextLine bool, output func(string) error) (bool, error) {
+func (s *searchRun) printLineMatches(ctx context.Context, text, header string, line, offset int, terminated, contextLine bool, output func(string) error) (bool, error) {
+	o, pattern, ripgrep := s.options, s.patterns[0], s.ripgrep
 	printed := false
 	separator := o.matchSeparator
 	if contextLine {
@@ -165,7 +166,13 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 		if o.vimgrep && !o.flags['o'] {
 			pos += start
 		}
-		if err := output(o.linePrefix(header, line, start, pos, separator) + body + ending); err != nil {
+		var err error
+		if o.colorMatches() {
+			err = output(o.linePrefix(header, line, start, pos, separator) + body + ending)
+		} else {
+			err = s.writeLine(header, line, start, pos, separator, body, ending, terminated && !o.flags['o'], output)
+		}
+		if err != nil {
 			return printed, err
 		}
 		if !o.flags['o'] && !o.vimgrep {

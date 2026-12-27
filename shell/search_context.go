@@ -11,7 +11,7 @@ import (
 type contextLines struct {
 	matches           func(int, int, string, bool) (bool, error)
 	json              *jsonReport
-	options           *textSearch
+	run               *searchRun
 	data              []byte
 	last, after       int
 	printed           *bool
@@ -30,9 +30,9 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 			return err
 		}
 	}
-	prefix := c.options.linePrefix(c.header, i, -1, offset, c.options.contextSeparator)
-	body, end := c.options.lineBody(string(b), terminated, true)
-	return c.output(prefix + body + end)
+	o := c.run.options
+	body, end := o.lineBody(string(b), terminated, true)
+	return c.run.writeLine(c.header, i, -1, offset, o.contextSeparator, body, end, terminated, c.output)
 }
 
 // With -m1 GNU grep can use its own output as input. After a terminated
@@ -49,7 +49,7 @@ func (c *contextLines) follow(ctx context.Context, file *redirectFile, base, off
 		if offset >= len(c.data) {
 			break
 		}
-		line, _, terminated := bytes.Cut(c.data[offset:], []byte(c.options.recordEnd))
+		line, _, terminated := bytes.Cut(c.data[offset:], []byte(c.run.options.recordEnd))
 		if err := c.line(c.last+1, line, offset); err != nil {
 			return err
 		}
@@ -68,7 +68,7 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		start = bytes.LastIndexByte(c.data[:start-1], c.options.recordEnd[0]) + 1
+		start = bytes.LastIndexByte(c.data[:start-1], c.run.options.recordEnd[0]) + 1
 		first--
 	}
 	if *c.printed && (c.last < 0 || first > c.last+1) && c.separator != "" {
@@ -77,7 +77,7 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 		}
 	}
 	*c.printed = true
-	for j, b := range splitSearchLines(c.data[start:offset], c.options.recordEnd) {
+	for j, b := range splitSearchLines(c.data[start:offset], c.run.options.recordEnd) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -92,7 +92,7 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 
 func (s *searchRun) contextLines(ctx context.Context, data []byte, header string, output func(string) error) contextLines {
 	o := s.options
-	c := contextLines{options: o, data: data, last: -1, printed: &s.printedGroup, header: header, separator: o.groupSeparator, output: output}
+	c := contextLines{run: s, data: data, last: -1, printed: &s.printedGroup, header: header, separator: o.groupSeparator, output: output}
 	if !s.ripgrep && o.flags['o'] {
 		// GNU grep still groups matches with -o. Context contributes
 		// only its matching substrings, which can occur with -v.
@@ -100,13 +100,13 @@ func (s *searchRun) contextLines(ctx context.Context, data []byte, header string
 			if !o.flags['v'] || len(s.patterns) == 0 {
 				return true, nil
 			}
-			_, err := o.printLineMatches(ctx, s.patterns[0], text, header, i, offset, false, terminated, true, output)
+			_, err := s.printLineMatches(ctx, text, header, i, offset, terminated, true, output)
 			return true, err
 		}
 	}
 	if s.ripgrep && o.flags['v'] && (o.colorMatches() || o.column || o.vimgrep || o.flags['o'] || o.template != nil) {
 		c.matches = func(i, offset int, text string, terminated bool) (bool, error) {
-			return o.printLineMatches(ctx, s.patterns[0], text, header, i, offset, true, terminated, true, output)
+			return s.printLineMatches(ctx, text, header, i, offset, terminated, true, output)
 		}
 	}
 	return c

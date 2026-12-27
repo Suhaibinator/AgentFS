@@ -83,6 +83,8 @@ func TestLinuxCacheRipgrepMergedBlocks(t *testing.T) {
 	for _, args := range []string{
 		"a", "--no-filename b", "--no-filename c", "--no-filename d",
 		"-n numbered", "-nb sample", "-n --field-match-separator XX sample",
+		"--column sample", "--vimgrep sample", "-o --column numbered",
+		"-A1 e", "-n -C1 f", "-nb -A1 f",
 	} {
 		t.Run(args, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: "rg --sort path -e x " + args + " missing 2>&1", files: []extraFile{
@@ -90,6 +92,8 @@ func TestLinuxCacheRipgrepMergedBlocks(t *testing.T) {
 				{name: "b", data: strings.Repeat("x", 8191)},
 				{name: "c", data: strings.Repeat("x", 8192)},
 				{name: "d", data: strings.Repeat("x", 8191) + "\n"},
+				{name: "e", data: "x\n" + strings.Repeat("y", 8186)},
+				{name: "f", data: strings.Repeat("x\nhello\n", 2000)},
 				{name: "numbered", data: strings.Repeat("ax\n", 2000)},
 				{name: "sample", data: strings.Repeat("ax\n", 2000)},
 			}})
