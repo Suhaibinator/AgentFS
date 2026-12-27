@@ -210,6 +210,10 @@ func TestLinuxCacheBashByteExpansions(t *testing.T) {
 		for _, script := range []string{
 			`v=Âé©; IFS=é; printf '<%s>\n' $v`,
 			`IFS=' é'; v='a éb'; w='a çb'; printf '<%s>' $v $w "$v"`,
+			`f() { IFS=' ,'; v=' ,'; printf '<%s>' $v"$@" $v$@ $v$* $v"$*"; }; f a b; f '' b; f`,
+			`f() { IFS=' ،'; v=' ،'; printf '<%s>' $v"$@" $v$@ $v$* $v"$*"; }; f a b; f '' b; f`,
+			`f() { IFS=' 界'; v=' 界'; printf '<%s>' $v"$@" $v${x:-$@} $v${x:+$@}; }; f a b; x=set; f a b`,
+			`f() { IFS=' é'; v=' ç'; printf '<%s>' $v"$@" $v $v$*; }; f a b`,
 			`f() { IFS='界 '; printf '<%s>' $* $@ "$*" "$@"; }; f 'a ' '' b; f 'a 界b' c; f ' ' b`,
 			`f() { IFS=' é'; printf '<%s>' $* $@; }; f a éb; f a çb`,
 			`f() { IFS=é; printf '<%s>' "$*" "$@" ${x:-"$*"} "${x:-$@}" ${x:-$@}; }; f a b; f 'aé' b`,

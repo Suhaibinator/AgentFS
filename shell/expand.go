@@ -255,8 +255,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 		}
 		return nil
 	}
-	if err := e.expandParts(ctx, w, split, quotedOperand, operand || mode == declarationField, func(part expandedPart) error {
-		positional = positional || part.positional
+	appendPart := func(part expandedPart) error {
 		// Text outside "$@" attaches to the final field after Bash
 		// discards a trailing delimiter inside the quoted expansion.
 		if trailingQuotedSeparator {
@@ -289,10 +288,6 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 			}
 			return nil
 		}
-		e.bytes += len(part.text) + 1
-		if e.bytes > maxExpansionBytes {
-			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
-		}
 		if part.startsArgument {
 			if part.quoted || ifs == "" {
 				flush(ifs != "" && !strings.ContainsRune(" \t\n", rune(ifs[0])))
@@ -306,7 +301,41 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 			}
 		}
 		return appendValue(part)
+	}
+	// A later positional expansion changes how Bash consumes a multibyte
+	// separator after leading IFS whitespace. Wait for the first such
+	// expansion or the end of the word, so skipped operands don't count.
+	waitForPositionals := mixed && strings.ContainsAny(ifs, " \t\n")
+	var prefix []expandedPart
+	flushPrefix := func() error {
+		for _, part := range prefix {
+			if err := appendPart(part); err != nil {
+				return err
+			}
+		}
+		prefix = nil
+		return nil
+	}
+	if err := e.expandParts(ctx, w, split, quotedOperand, operand || mode == declarationField, func(part expandedPart) error {
+		if len(part.fields) == 0 {
+			e.bytes += len(part.text) + 1
+			if e.bytes > maxExpansionBytes {
+				return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
+			}
+		}
+		positional = positional || part.positional
+		if waitForPositionals && !positional {
+			prefix = append(prefix, part)
+			return nil
+		}
+		if err := flushPrefix(); err != nil {
+			return err
+		}
+		return appendPart(part)
 	}); err != nil {
+		return nil, err
+	}
+	if err := flushPrefix(); err != nil {
 		return nil, err
 	}
 	flush(!split || trailingQuotedSeparator)
