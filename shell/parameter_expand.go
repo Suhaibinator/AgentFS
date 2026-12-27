@@ -137,10 +137,12 @@ func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, 
 	if err := emitValue(result); err != nil {
 		return err
 	}
+	// A ${name:=word} expansion assigns in the current shell even while
+	// building a temporary command environment. Keep any earlier prefix
+	// in sync so later assignments and the command see the new value too.
+	e.fs.State.Env[name] = result
 	if _, pending := e.assigned[name]; pending {
 		e.assigned[name] = result
-	} else {
-		e.fs.State.Env[name] = result
 	}
 	return nil
 }
