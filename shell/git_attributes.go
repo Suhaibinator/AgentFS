@@ -29,6 +29,8 @@ func (m gitDiffMode) binary(data []byte) bool {
 type gitDiffRule struct {
 	pattern *regexp.Regexp
 	mode    gitDiffMode
+	hasDiff bool
+	binary  bool // the binary macro is set after any explicit diff field
 }
 
 // Each invocation reads the attributes in its private worktree. Keep a
@@ -42,8 +44,10 @@ func (r gitRepo) diffAttributes() *gitDiffAttributes {
 	return &gitDiffAttributes{repo: r, rules: make(map[string][]gitDiffRule)}
 }
 
-// The last applicable rule wins, starting with the nearest directory.
+// The last applicable value of each attribute wins, starting with the
+// nearest directory. Only the winning binary setting can expand to -diff.
 func (a *gitDiffAttributes) mode(ctx context.Context, name string) (gitDiffMode, error) {
+	binarySeen := false
 	for dir := path.Dir(name); ; dir = path.Dir(dir) {
 		rules, ok := a.rules[dir]
 		if !ok {
@@ -60,9 +64,18 @@ func (a *gitDiffAttributes) mode(ctx context.Context, name string) (gitDiffMode,
 		if len(rules) > 0 {
 			relative := patternBytes(strings.TrimPrefix(name, dir+"/"))
 			for _, rule := range slices.Backward(rules) {
-				if rule.pattern.MatchString(relative) {
+				if !rule.pattern.MatchString(relative) {
+					continue
+				}
+				if !binarySeen && rule.binary {
+					return gitBinaryDiff, nil
+				}
+				if rule.hasDiff {
 					return rule.mode, nil
 				}
+				// -binary, !binary or a named value masks a previous
+				// macro without masking an explicit diff assignment.
+				binarySeen = true
 			}
 		}
 		if dir == "." || dir == "/" {
@@ -132,22 +145,27 @@ func gitDiffRules(ctx context.Context, data []byte) ([]gitDiffRule, error) {
 		if pattern == "" || strings.HasSuffix(pattern, "/") {
 			continue
 		}
-		var mode gitDiffMode
-		found := false
+		var rule gitDiffRule
+		hasBinary := false
 		for field := range strings.FieldsSeq(line) {
+			attr, _, valued := strings.Cut(field, "=")
 			switch {
-			case field == "-diff", field == "binary":
-				mode = gitBinaryDiff
+			case attr == "binary", attr == "-binary", attr == "!binary":
+				hasBinary = true
+				rule.binary = attr == "binary" && !valued
+				continue
+			case attr == "-diff":
+				rule.mode = gitBinaryDiff
 			case field == "diff":
-				mode = gitTextDiff
-			case field == "!diff", strings.HasPrefix(field, "diff="):
-				mode = gitAutoDiff
+				rule.mode = gitTextDiff
+			case attr == "!diff", attr == "diff":
+				rule.mode = gitAutoDiff
 			default:
 				continue
 			}
-			found = true
+			rule.hasDiff, rule.binary = true, false
 		}
-		if !found {
+		if !rule.hasDiff && !hasBinary {
 			continue
 		}
 		expr, err := gitIgnoreGlob(strings.TrimPrefix(pattern, "/"))
@@ -158,7 +176,8 @@ func gitDiffRules(ctx context.Context, data []byte) ([]gitDiffRule, error) {
 			expr = "(?:.*/)?" + expr
 		}
 		if re, err := regexp.Compile("(?s)^" + expr + "$"); err == nil {
-			rules = append(rules, gitDiffRule{re, mode})
+			rule.pattern = re
+			rules = append(rules, rule)
 		}
 	}
 	return rules, nil
