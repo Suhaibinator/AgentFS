@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"path"
 	"slices"
 	"sort"
 	"strconv"
@@ -446,13 +447,12 @@ func (r gitRepo) untrackedEntries(ctx context.Context, files []string) ([]string
 	var entries []string
 	for _, p := range files {
 		entry := p
-		for dir := r.root; ; {
-			rest := strings.TrimPrefix(p, dir+"/")
-			first, _, nested := strings.Cut(rest, "/")
+		for dir, rest := r.root, r.relative(p); ; {
+			first, tail, nested := strings.Cut(rest, "/")
 			if !nested {
 				break
 			}
-			dir = dir + "/" + first
+			dir, rest = path.Join(dir, first), tail
 			inside, err := tracked.under(ctx, dir)
 			if err != nil {
 				return nil, err

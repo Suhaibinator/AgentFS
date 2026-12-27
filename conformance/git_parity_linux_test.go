@@ -1,12 +1,36 @@
 package conformance
 
 import (
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 )
+
+// Mounting the repository at / must not add a second slash to the
+// repository prefix when Git collapses untracked directory entries.
+func TestLinuxGitStatusFromRootMount(t *testing.T) {
+	g := newGitOracle(t)
+	state := g.virtual.State
+	state.Mounts["/"] = state.Mounts["/repo"]
+	delete(state.Mounts, "/repo")
+	state.Cwd = "/"
+	g.mkdir("fresh/sub")
+	g.write("fresh/sub/item", "new\n", 0644)
+	g.write("group/next", "tracked parent\n", 0644)
+	g.write("top", "top level\n", 0644)
+	g.compare("root", gitExact, "status", "--short")
+	for _, dir := range []string{"fresh", "sub"} {
+		g.repository = filepath.Join(g.repository, dir)
+		if err := g.virtual.Chdir(g.ctx, dir); err != nil {
+			t.Fatal(err)
+		}
+		g.compare(dir, gitExact, "status", "--short")
+		g.compare(dir, gitExact, "status", "--porcelain")
+	}
+}
 
 func TestLinuxCacheGitStatusAndLog(t *testing.T) {
 	for _, script := range []string{
