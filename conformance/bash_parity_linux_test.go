@@ -60,6 +60,7 @@ func TestLinuxCacheBashFields(t *testing.T) {
 		`f() { echo "${#@}/${#*}/$#"; }; f; f x 'ab cd' '' yz`,
 		`f() { IFS=:; printf '<%s>' ${x:-$@} ${x:-"$@"} ${x:-$*}; echo; }; f 'a:b' '' c; f '*.txt'; f`,
 		`f() { IFS=:; printf '<%s>' ${x:-a:$@:b} pre${x:-a:$@:b}post ${x:-a:"$@":b}; }; f 'a:b' '' c; f`,
+		`f() { IFS=':,'; v='1:2'; printf '<%s>' "${x:-a:$@:b}" pre"${v:+$v:$@:}"post "${x:-a,$@,*.txt}"; }; f 'a:b' '' c; f`,
 		`f() { IFS=:; x=set; printf '<%s>' ${x:-$(echo skipped >>log):$@} ${x:+$(echo ran >>log; echo '1:2'):$@:${a:=present}}; echo "/$a"; cat log; }; f a b`,
 		`f() { IFS=:; printf '<%s>' ${x:-f:$@:z*.txt}; }; touch 'f a z1.txt' 'f a z2.txt' 'f *.txt z1.txt' 'f name.txt z2.txt'; f a; f '*.txt'`,
 		`f() { IFS=': '; x=y; printf '<%s>' ${x:+p$@q} ${z:-${y:-$@}}; echo; }; f 'a:b' '' c; f ' c ' d`,
@@ -84,6 +85,7 @@ func TestLinuxCacheBashFields(t *testing.T) {
 	for _, utf8 := range []bool{false, true} {
 		for _, script := range []string{
 			`v=é; echo "${#v}"`,
+			`f() { IFS=é; printf '<%s>' "${x:-aé$@éb}" "${x:-$*$@}"; }; f 'céd' e`,
 			`v=é中ár; printf '<%s>\n' "${v:1}" "${v:1:2}" "${v: -2:1}" "${v:0:-1}"`,
 			`v=abc; echo "${v:9}.${v: -5:2}.${v:3}.${v:0:0}.${v:2:999}"`,
 		} {

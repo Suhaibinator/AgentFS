@@ -116,27 +116,37 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	if len(p.operand) == 0 {
 		return emitValue("")
 	}
-	if split && !quoted && e.joinPositionalOperand(p.operand) {
-		fields, err := e.expandFields(ctx, p.operand, operandFields)
+	if split && e.splitPositionalOperand(p.operand, quoted) {
+		mode := operandFields
+		if quoted {
+			mode = quotedOperandFields
+		}
+		fields, err := e.expandFields(ctx, p.operand, mode)
 		if err != nil || len(fields) == 0 {
 			return err
 		}
-		return emit(expandedPart{expanded: true, positional: true, joined: fields})
+		return emit(expandedPart{expanded: true, positional: true, quoted: quoted, fields: fields})
 	}
 	return e.expandParts(ctx, p.operand, split, quoted, true, emit)
 }
 
+// Bash handles these characters separately for tilde, process and array
+// expansion. Literal occurrences in a double-quoted default or alternate
+// operand can still separate fields when $@ triggers a split on IFS.
+const operandPunctuation = ":=~<>["
+
 // Bash joins an unquoted $@ default or alternate word after splitting
 // the entire operand. A space in IFS separates the fields again, and
 // explicitly quoted "$@" preserves the individual argument boundaries.
-func (e *expansion) joinPositionalOperand(w word) bool {
-	if ifs := e.ifs(); ifs == "" || strings.Contains(ifs, " ") {
+func (e *expansion) splitPositionalOperand(w word, quoted bool) bool {
+	ifs := e.ifs()
+	if !quoted && (ifs == "" || strings.Contains(ifs, " ")) {
 		return false
 	}
 	found := false
 	for _, p := range w {
 		if p.variable && p.value == "@" {
-			if p.quoted {
+			if p.quoted && !quoted {
 				return false
 			}
 			found = true

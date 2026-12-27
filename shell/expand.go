@@ -130,6 +130,7 @@ const (
 	patternField
 	declarationField
 	operandFields
+	quotedOperandFields
 )
 
 func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, error) {
@@ -143,7 +144,10 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	split, casePattern := mode == splitFields || mode == operandFields, mode == patternField
+	quotedOperand := mode == quotedOperandFields
+	operand := mode == operandFields || quotedOperand
+	split := mode == splitFields || operand
+	casePattern := mode == patternField
 	var fields []field
 	var value, pattern strings.Builder
 	ifs := e.ifs()
@@ -175,6 +179,11 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 	}
 	appendValue := func(part expandedPart) error {
 		s, quoted, expanded := part.text, part.quoted, part.expanded
+		// Empty scalar text in the operand doesn't add a field after a
+		// trailing delimiter. An empty positional argument still does.
+		if quotedOperand && s == "" && !part.positional {
+			return nil
+		}
 		if quoted || !split || !expanded {
 			if pendingWhitespace {
 				flush(false)
@@ -219,7 +228,8 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 				}
 				continue
 			}
-			if split && expanded && !quoted && strings.Contains(ifs, segment) {
+			splitLiteral := quotedOperand && !expanded && strings.ContainsRune(operandPunctuation, c)
+			if split && (expanded && !quoted || splitLiteral) && strings.Contains(ifs, segment) {
 				if c == ' ' || c == '\t' || c == '\n' {
 					pendingWhitespace = true
 				} else {
@@ -245,30 +255,31 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 		}
 		return nil
 	}
-	operand := mode == declarationField || mode == operandFields
-	if err := e.expandParts(ctx, w, split, false, operand, func(part expandedPart) error {
+	if err := e.expandParts(ctx, w, split, quotedOperand, operand || mode == declarationField, func(part expandedPart) error {
 		positional = positional || part.positional
 		// Text outside "$@" attaches to the final field after Bash
 		// discards a trailing delimiter inside the quoted expansion.
 		if trailingQuotedSeparator {
-			if part.startsArgument || part.quoted && part.text != "" {
+			if part.startsArgument || part.quoted && (part.text != "" || quotedOperand) {
 				flush(true)
 			}
 			trailingQuotedSeparator = false
 		}
-		if len(part.joined) != 0 {
+		if len(part.fields) != 0 {
 			// The operand was already split and charged to the expansion
 			// budget. Retain its quoting for the final pathname expansion.
 			if pendingWhitespace {
 				flush(false)
 			}
-			for i, f := range part.joined {
+			for i, f := range part.fields {
 				if i%4096 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
 				}
-				if i > 0 {
+				if i > 0 && part.quoted {
+					flush(true)
+				} else if i > 0 {
 					value.WriteByte(' ')
 					pattern.WriteByte(' ')
 				}
@@ -312,7 +323,7 @@ type expandedPart struct {
 	text                             string
 	quoted, expanded, startsArgument bool
 	positional                       bool
-	joined                           []field
+	fields                           []field
 }
 
 func (p piece) isExpansion() bool {
@@ -348,7 +359,7 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 			return err
 		}
 		if err := emit(expandedPart{
-			text: s, quoted: partQuoted || p.tilde, expanded: operand || p.isExpansion(),
+			text: s, quoted: partQuoted || p.tilde, expanded: p.isExpansion() || operand && !partQuoted,
 			positional: p.variable && p.value == "@" && (!partQuoted || len(e.positionals) != 0),
 		}); err != nil {
 			return err
