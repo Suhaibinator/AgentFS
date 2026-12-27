@@ -33,6 +33,7 @@ type redirect struct {
 	fd       int
 	operator string
 	target   word
+	spelling string // original target for an ambiguous redirect diagnostic
 	body     word
 }
 
@@ -789,6 +790,7 @@ func (p *astAdapter) redirection(item *syntax.Redirect, depth int) (redirect, er
 		return redirect{}, fmt.Errorf("redirection \">&\" at byte %d needs descriptor 1 or 2. Use > FILE 2>&1 to send both streams to a file", item.Pos().Offset()+1)
 	}
 	r.target = target
+	r.spelling = p.originalSlice(int(item.Word.Pos().Offset()), int(item.Word.End().Offset()))
 	return r, nil
 }
 

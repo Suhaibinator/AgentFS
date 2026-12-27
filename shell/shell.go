@@ -398,11 +398,16 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			}
 			continue
 		}
-		fields, err := expansion.fields(ctx, redirect.target, false)
+		// Bash expands a redirect like a command word, including splitting
+		// and pathname expansion. It must name exactly one destination.
+		targets, err := expansion.words(ctx, redirect.target)
 		if err != nil {
 			return expansionFailure(call, err)
 		}
-		target := fields[0].value
+		if len(targets) != 1 {
+			return report(call.Stderr, "", fmt.Errorf("%s: %s: ambiguous redirect", call.bashLocation(), redirect.spelling))
+		}
+		target := targets[0]
 		if target == "" {
 			return redirectError(call, target, fs.ErrNotExist)
 		}
