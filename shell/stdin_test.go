@@ -49,6 +49,8 @@ func TestHeadEngineStdinOffsets(t *testing.T) {
 	}{
 		{"seekable", "head -n1 - -; cat", header + "one\n\n" + header + "two\nthree\n", "[head][cat]", false},
 		{"stream", "head -n1 - -; cat", header + "one\n\n" + header, "[head][cat]", true},
+		{"seekable omitted lines", "head -n -2; echo end; cat", "one\nend\ntwo\nthree\n", "[head][cat]", false},
+		{"stream omitted lines", "head -n -2; echo end; cat", "one\nend\n", "[head][cat]", true},
 		{"no read", "head -n0 - -; tail -n0 - -; cat", header + "\n" + header + "one\ntwo\nthree\n", "[cat]", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

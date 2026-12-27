@@ -50,3 +50,24 @@ func TestLinuxCacheHeadReadAhead(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheHeadOmitLast(t *testing.T) {
+	for _, script := range []string{
+		"head -n -1 a.txt empty b.txt",
+		"head -n -0 a.txt dir b.txt",
+		"{ head -n-1 - -; echo end; cat; } <a.txt",
+		"{ head --lines=-1; echo end; cat; } <b.txt",
+		"{ head -n -2 - b.txt -; echo end; cat; } <a.txt",
+		"{ read first; head -n -1; echo end; cat; } <a.txt",
+		"{ head -n -99999999999999999999; echo end; cat; } <a.txt",
+		"printf 'one\\ntwo\\nthree' | { head -n -1; echo end; cat; }",
+		"{ head -n -1 - -; echo end; cat; } <<EOF\none\ntwo\nthree\nEOF\n",
+		"seq 1 25 | head -n -3 | tail -n 4",
+		"seq 1 6 | head -n -4 -n 2",
+		"seq 1 6 | tail -n +4 -n -2",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}

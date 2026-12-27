@@ -253,7 +253,7 @@ func (r textContextReader) Read(p []byte) (int, error) {
 
 func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 	count := 10
-	fromStart := false
+	fromStart := !tail
 	var paths []string
 	for len(args) > 0 {
 		arg := args[0]
@@ -267,7 +267,6 @@ func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 			continue
 		}
 		value := strings.TrimPrefix(arg, "-")
-		explicit := true
 		switch {
 		case arg == "-n" || arg == "--lines":
 			if len(args) == 0 {
@@ -283,11 +282,15 @@ func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 			if arg[1] < '0' || arg[1] > '9' {
 				return 0, false, nil, usageErrorf("unsupported option %q", arg)
 			}
-			explicit = false
+		}
+		if tail {
+			// GNU tail remembers a leading + across later -n options.
+			fromStart = fromStart || strings.HasPrefix(value, "+")
+		} else {
+			fromStart = !strings.HasPrefix(value, "-")
 		}
 		digits := value
-		fromStart = explicit && tail && strings.HasPrefix(value, "+")
-		if explicit && (strings.HasPrefix(value, "+") || (tail && strings.HasPrefix(value, "-"))) {
+		if strings.HasPrefix(value, "+") || strings.HasPrefix(value, "-") {
 			digits = digits[1:]
 		}
 		n, err := strconv.Atoi(digits)
@@ -302,6 +305,29 @@ func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 		count = n
 	}
 	return count, fromStart, paths, nil
+}
+
+// lineWindow stores the last limit lines. Grow only as input arrives, even
+// when a requested count is larger than the maximum integer.
+type lineWindow struct {
+	limit int
+	lines []string
+	next  int
+}
+
+// push returns the line that just fell out of the window, if any.
+func (w *lineWindow) push(line string) string {
+	if w.limit == 0 {
+		return line
+	}
+	if len(w.lines) < w.limit {
+		w.lines = append(w.lines, line)
+		return ""
+	}
+	old := w.lines[w.next]
+	w.lines[w.next] = line
+	w.next = (w.next + 1) % w.limit
+	return old
 }
 
 func lineFileHeader(c *Call, name string, paths []string, index int) error {
@@ -387,9 +413,27 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 }
 
 func headCommand(ctx context.Context, c *Call) error {
-	count, _, paths, err := lineCountArgs(c.Args, false)
+	count, fromStart, paths, err := lineCountArgs(c.Args, false)
 	if err != nil {
 		return err
+	}
+	if !fromStart {
+		return lineInputs(ctx, c, paths, "head", readLines, func(r io.Reader) error {
+			last := lineWindow{limit: count}
+			var omitted int64
+			if err := textLines(ctx, r, func(line string) error {
+				out := last.push(line)
+				omitted += int64(len(line) - len(out))
+				if out == "" {
+					return nil
+				}
+				return writeText(c.Stdout, out)
+			}); err != nil {
+				return err
+			}
+			restoreReadAhead(r, omitted)
+			return nil
+		})
 	}
 	if count == 0 {
 		return lineInputs(ctx, c, paths, "head", openOnly, nil)
@@ -455,24 +499,18 @@ func tailCommand(ctx context.Context, c *Call) error {
 				return writeText(c.Stdout, line)
 			})
 		}
-		var lines []string
-		next := 0
+		last := lineWindow{limit: count}
 		if err := textLines(ctx, r, func(line string) error {
-			if len(lines) < count {
-				lines = append(lines, line)
-			} else {
-				lines[next] = line
-				next = (next + 1) % count
-			}
+			last.push(line)
 			return nil
 		}); err != nil {
 			return err
 		}
-		for i := range lines {
+		for i := range last.lines {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := writeText(c.Stdout, lines[(next+i)%len(lines)]); err != nil {
+			if err := writeText(c.Stdout, last.lines[(last.next+i)%len(last.lines)]); err != nil {
 				return err
 			}
 		}
