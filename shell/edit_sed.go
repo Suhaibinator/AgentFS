@@ -674,22 +674,26 @@ func (p *sedPattern) regexpMatches(ctx context.Context, line []byte, captures bo
 				if captures {
 					find = (*regexp.Regexp).FindStringSubmatchIndex
 				}
-				scanSedMatches(ctx, p, input, find, offsets, yield)
+				scanSedMatches(ctx, p, input, find, offsets, nil, yield)
 				return
 			}
 		}
 	}
+	p.scanBytes(ctx, line, captures, nil, yield)
+}
+
+func (p *sedPattern) scanBytes(ctx context.Context, line []byte, captures bool, previous []int, yield func([]int) bool) {
 	find := (*regexp.Regexp).FindIndex
 	if captures {
 		find = (*regexp.Regexp).FindSubmatchIndex
 	}
-	scanSedMatches(ctx, p, line, find, nil, yield)
+	scanSedMatches(ctx, p, line, find, nil, previous, yield)
 }
 
 // Search the original bytes or the encoded C-locale string without copying
 // either. Both are valid UTF-8 here, so continuation bytes never start a match.
 func scanSedMatches[T string | []byte](ctx context.Context, p *sedPattern, line T,
-	find func(*regexp.Regexp, T) []int, offsets byteOffsets, yield func([]int) bool,
+	find func(*regexp.Regexp, T) []int, offsets byteOffsets, previous []int, yield func([]int) bool,
 ) {
 	next := func(pos int) int {
 		pos++
@@ -698,7 +702,14 @@ func scanSedMatches[T string | []byte](ctx context.Context, p *sedPattern, line 
 		}
 		return pos
 	}
-	for pos, previousEnd := 0, -1; pos <= len(line) && ctx.Err() == nil; {
+	pos, previousEnd := 0, -1
+	if previous != nil {
+		pos, previousEnd = previous[1], previous[1]
+		if previous[0] == previous[1] {
+			pos = next(pos)
+		}
+	}
+	for pos <= len(line) && ctx.Err() == nil {
 		re, offset := p.re, pos
 		if pos > 0 && p.suffix != p.re {
 			offset--
@@ -769,21 +780,26 @@ func (p *sedPattern) matches(ctx context.Context, line []byte, captures bool) it
 func (operation sedOperation) substitutionMatches(ctx context.Context, line []byte) iter.Seq[[]int] {
 	return func(yield func([]int) bool) {
 		p := operation.pattern
+		if !operation.global || p.suffix == nil || p.suffix == p.re || p.byteMode || !utf8.Valid(line) {
+			p.matches(ctx, line, operation.maxGroup > 0)(yield)
+			return
+		}
 		// Mixed anchors such as ^x|x$ often match just the two ends.
-		// Search the whole line once in that case, with a fixed bound on
-		// retained matches. A third match switches to the streaming path.
-		if operation.global && p.suffix != nil && p.suffix != p.re && !p.byteMode && utf8.Valid(line) {
-			const limit = 3
-			if matches := p.re.FindAllSubmatchIndex(line, limit); len(matches) < limit {
-				for _, match := range matches {
-					if ctx.Err() != nil || !yield(match) {
-						return
-					}
-				}
+		// Bound the initial search and resume after its final match so
+		// even a third match near the end never causes a second scan.
+		if ctx.Err() != nil {
+			return
+		}
+		const limit = 3
+		matches := p.re.FindAllSubmatchIndex(line, limit)
+		for _, match := range matches {
+			if ctx.Err() != nil || !yield(match) {
 				return
 			}
 		}
-		p.matches(ctx, line, operation.maxGroup > 0)(yield)
+		if len(matches) == limit {
+			p.scanBytes(ctx, line, operation.maxGroup > 0, matches[limit-1], yield)
+		}
 	}
 }
 
