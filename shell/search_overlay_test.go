@@ -2,11 +2,13 @@ package shell
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"strings"
 	"testing"
 
 	"github.com/Suhaibinator/AgentFS/scm"
+	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
 func TestSearchSeesEditsAcrossPipelineHandoff(t *testing.T) {
@@ -165,4 +167,51 @@ func TestSearchSeesReplacementPendingCommit(t *testing.T) {
 	gitRun(t, ctx, ws, "push")
 	gitRun(t, ctx, ws, "commit", "-m", "second")
 	check("second")
+}
+
+type searchListingProvider struct {
+	scm.Provider
+	onRead func()
+}
+
+func (p *searchListingProvider) ReadDir(ctx context.Context, repo, commit, dir string) ([]scm.Entry, error) {
+	if fn := p.onRead; fn != nil {
+		p.onRead = nil
+		fn()
+	}
+	return p.Provider.ReadDir(ctx, repo, commit, dir)
+}
+
+func TestSearchKeepsPendingChangesDuringPush(t *testing.T) {
+	ctx := t.Context()
+	original, memory, _ := gitFixture(t)
+	provider := &searchListingProvider{Provider: memory}
+	ws, err := vfs.Open(original.State, map[string]scm.Provider{"memory": provider})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.WriteFile(ctx, "new", []byte("added")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.Remove(ctx, "file.txt", false); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ctx, ws, "add", "-A")
+	gitRun(t, ctx, ws, "commit", "-m", "replace file")
+	view := ws.WithSearchIndex()
+	check := func() {
+		t.Helper()
+		entries, err := view.ReadDir(ctx, ".")
+		if err != nil || len(entries) != 2 || entries[0].Name != "dir" || entries[1].Name != "new" {
+			t.Fatalf("listing = %v, %v, want dir and new", entries, err)
+		}
+	}
+	check()
+	provider.onRead = func() {
+		gitRun(t, ctx, ws, "push")
+		// Refresh the search index while the original listing is suspended.
+		check()
+	}
+	check()
+	check()
 }

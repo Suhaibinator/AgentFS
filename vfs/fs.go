@@ -419,6 +419,7 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	}
 
 	start, useRemote := v.directoryLayers(a)
+	mountChanged := false
 	out := make(map[string]scm.Entry)
 	if useRemote {
 		version := f.State.directoryVersion
@@ -437,16 +438,23 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 		case local.Kind == "":
 			return nil, pathErr("readdir", a, syscall.ENOTDIR)
 		}
-		// A provider callback can change the layer maps and perform a
-		// nested read. Compare with the version this listing started on.
+		// A provider callback can edit the workspace or push commits.
+		// Keep the original pending layers with the revision we just read
+		// if the mount moved, even if a nested read refreshed the index.
 		if working && version != f.State.directoryVersion {
-			v = f.view(a, true)
+			mountChanged = f.State.Mounts[v.root] != v.mount
+			if !mountChanged {
+				v = f.view(a, true)
+			}
 		}
 	} else if local.Kind == "" {
 		return nil, pathErr("readdir", a, fs.ErrNotExist)
 	}
 	prefix := dirPrefix(a)
 	for _, l := range v.layers[start:] {
+		if mountChanged {
+			l.index = nil // the original maps may have changed in place
+		}
 		l.applyChildren(out, prefix)
 	}
 	for root := range f.State.Mounts {
