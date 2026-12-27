@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"path"
 	"strings"
 	"syscall"
 	"time"
@@ -436,10 +437,10 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		}
 		var writer io.Writer = io.Discard
 		appendOutput := redirect.operator == ">>"
+		if err := r.openRedirect(ctx, call, target, appendOutput); err != nil {
+			return redirectError(call, target, err)
+		}
 		if fsys.Abs(target) != vfs.NullDevice {
-			if err := r.openRedirect(ctx, fsys, target, appendOutput); err != nil {
-				return redirectError(call, target, err)
-			}
 			file := r.redirectFile(fsys.Abs(target))
 			file.writers++
 			redirections = append(redirections, file)
@@ -792,13 +793,29 @@ func redirectError(call *Call, target string, err error) (int, error) {
 	return report(call.Stderr, "", fmt.Errorf("%s: %s: %s", call.bashLocation(), target, reason))
 }
 
-func (r *runner) openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput bool) error {
-	entry, err := fsys.Stat(ctx, target)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+func (r *runner) openRedirect(ctx context.Context, c *Call, target string, appendOutput bool) error {
+	// Linux rejects a trailing slash on the final name opened for
+	// creation, after looking up the parent in its original spelling.
+	if strings.HasSuffix(target, "/") {
+		parent, leaf := path.Split(strings.TrimRight(target, "/"))
+		if leaf != "." && leaf != ".." {
+			if parent != "" {
+				if _, err := c.statEditPath(ctx, parent); err != nil {
+					return err
+				}
+			}
+			return syscall.EISDIR
+		}
+	}
+	fsys := c.FS
+	entry, err := c.statEditPath(ctx, target)
+	if err != nil && (!errors.Is(err, fs.ErrNotExist) || path.Base(target) == ".") {
 		return err
 	}
 	if err == nil {
 		switch {
+		case fsys.Abs(target) == vfs.NullDevice:
+			return nil
 		case entry.Mode.IsDir():
 			return syscall.EISDIR
 		case !entry.Mode.IsRegular():

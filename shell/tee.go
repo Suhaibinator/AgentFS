@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"strings"
 	"syscall"
 
 	"github.com/Suhaibinator/AgentFS/vfs"
@@ -70,23 +69,18 @@ func teeCommand(ctx context.Context, c *Call) (result error) {
 		}
 		path := c.FS.Abs(name)
 		var openErr error
-		switch {
-		case name == "":
+		if name == "" {
 			name, openErr = "''", fs.ErrNotExist
-		case strings.HasSuffix(name, "/"):
-			openErr = syscall.EISDIR
-		case path == vfs.NullDevice:
-			_, openErr = c.FS.Stat(ctx, name)
-			if openErr == nil {
-				continue
-			}
-		default:
-			openErr = r.openRedirect(ctx, c.FS, name, appendMode)
+		} else {
+			openErr = r.openRedirect(ctx, c, name, appendMode)
 		}
 		if openErr != nil {
 			if err := fail(name, openErr); err != nil {
 				return err
 			}
+			continue
+		}
+		if path == vfs.NullDevice {
 			continue
 		}
 		if i, ok := seen[path]; ok {
