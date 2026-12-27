@@ -174,6 +174,17 @@ func cd(ctx context.Context, call *Call) error {
 // Physical cd always uses the actual directory for the change itself.
 func changeDirectory(ctx context.Context, call *Call, name string, physical bool) error {
 	r := call.shell
+	if name == "" {
+		// Logical cd resolves an empty operand to the cached directory
+		// itself. Unlike ".", it cannot fall back to a relative chdir.
+		if physical {
+			return fs.ErrNotExist
+		}
+		name = call.FS.State.Cwd
+		if r != nil && r.logicalCwd != "" {
+			name = r.logicalCwd
+		}
+	}
 	var display string
 	if r != nil && r.logicalCwd != "" && !path.IsAbs(name) {
 		logical := strings.TrimSuffix(r.logicalCwd, "/") + "/" + name
@@ -237,11 +248,6 @@ func cdSearch(ctx context.Context, call *Call, search, target string, physical b
 			name := target
 			if dir := cdPathBase(call, base); dir != "" {
 				name = strings.TrimSuffix(dir, "/") + "/" + target
-			} else if name == "" {
-				if physical {
-					continue
-				}
-				name = "."
 			}
 			if err := changeDirectory(ctx, call, name, physical); err == nil {
 				if base == "" {
@@ -255,12 +261,6 @@ func cdSearch(ctx context.Context, call *Call, search, target string, physical b
 				return "", ctx.Err()
 			}
 		}
-	}
-	if target == "" {
-		if physical {
-			return "", fs.ErrNotExist
-		}
-		target = "."
 	}
 	return "", changeDirectory(ctx, call, target, physical)
 }
