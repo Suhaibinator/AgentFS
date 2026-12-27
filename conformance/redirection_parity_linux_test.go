@@ -62,6 +62,23 @@ func TestLinuxCacheRedirectOutput(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheRedirectModificationOrder(t *testing.T) {
+	// Check the reverse order so that equal stamps on a coarse native
+	// filesystem are harmless. Closing a descriptor is not another write.
+	for _, script := range []string{
+		"{ echo x; touch marker; } >out; find out -newer marker",
+		"{ echo x; touch marker; mv out moved; } >out; find moved -newer marker",
+		"{ touch marker; echo x; find marker -newer out >&2; } >out",
+		"{ touch marker; echo x; find marker -newer a.txt >&2; } >>a.txt",
+		"{ echo x; touch marker; } >>a.txt; find a.txt -newer marker",
+		"{ echo x; touch marker; echo y; find marker -newer out >&2; } >out",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheRedirectCatSameFile(t *testing.T) {
 	for _, script := range []string{
 		"cat a.txt >>a.txt", "cat ./a.txt >>a.txt", "cat -n ./a.txt >>a.txt",

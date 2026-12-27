@@ -363,10 +363,9 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			file.writers--
 			r.files.release(file)
 			if file.writers == 0 && file.dirty && file.path != "" && (runErr == nil || isShellFlow(runErr)) {
-				if err := fsys.WriteFile(ctx, file.path, file.data); err != nil {
+				if err := file.flush(ctx); err != nil {
 					code, runErr = report(diagnostics, "", err)
 				}
-				file.dirty = false
 			}
 		}
 	}()
@@ -748,6 +747,9 @@ func (w *redirectWriter) Write(data []byte) (int, error) {
 	}
 	if len(data) > file.limit-w.offset {
 		return 0, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, file.limit)
+	}
+	if err := file.markWrite(ctx); err != nil {
+		return 0, err
 	}
 	end := w.offset + len(data)
 	if end > len(file.data) {

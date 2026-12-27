@@ -10,8 +10,23 @@ import (
 	"syscall"
 )
 
+type writeKind uint8
+
+const (
+	replaceEntry writeKind = iota
+	writeContents
+	flushContents
+)
+
 func (f *FS) WriteFile(ctx context.Context, p string, data []byte) error {
-	return f.writeFile(ctx, p, data, 0644, true)
+	return f.writeFile(ctx, p, data, 0644, writeContents)
+}
+
+// FlushBufferedWrite commits the contents of an existing regular file
+// whose modification time was already recorded with Touch at write time.
+// Closing a descriptor must neither create a file nor advance its time.
+func (f *FS) FlushBufferedWrite(ctx context.Context, p string, data []byte) error {
+	return f.writeFile(ctx, p, data, 0, flushContents)
 }
 
 // WriteFileMode creates or replaces a regular file using the supplied permissions.
@@ -19,7 +34,7 @@ func (f *FS) WriteFileMode(ctx context.Context, p string, data []byte, mode fs.F
 	if !mode.IsRegular() {
 		return pathErr("write", p, fs.ErrInvalid)
 	}
-	return f.writeFile(ctx, p, data, mode.Perm(), false)
+	return f.writeFile(ctx, p, data, mode.Perm(), replaceEntry)
 }
 
 // WriteLink stores the link target as a Git blob without resolving it.
@@ -27,10 +42,10 @@ func (f *FS) WriteLink(ctx context.Context, p string, data []byte, mode fs.FileM
 	if mode.Type() != fs.ModeSymlink {
 		return pathErr("write link", p, fs.ErrInvalid)
 	}
-	return f.writeFile(ctx, p, data, fs.ModeSymlink|mode.Perm(), false)
+	return f.writeFile(ctx, p, data, fs.ModeSymlink|mode.Perm(), replaceEntry)
 }
 
-func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileMode, preserve bool) error {
+func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileMode, kind writeKind) error {
 	a, err := f.checkedPath(ctx, p, true)
 	if err != nil {
 		return err
@@ -56,18 +71,20 @@ func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileM
 		if !current.Mode.IsRegular() && !(mode.Type() == fs.ModeSymlink && current.Mode.Type() == fs.ModeSymlink) {
 			return pathErr("write", a, errors.New("unsupported destination file type"))
 		}
-		if preserve {
+		if kind != replaceEntry {
 			mode = current.Mode.Perm()
 		}
-	case !errors.Is(err, fs.ErrNotExist):
+	case kind == flushContents || !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
-	modified := []string{a}
-	if errors.Is(err, fs.ErrNotExist) {
-		modified = append(modified, path.Dir(a))
-	}
-	if err := f.State.recordModification(modified...); err != nil {
-		return pathErr("write", a, err)
+	if kind != flushContents {
+		modified := []string{a}
+		if errors.Is(err, fs.ErrNotExist) {
+			modified = append(modified, path.Dir(a))
+		}
+		if err := f.State.recordModification(modified...); err != nil {
+			return pathErr("write", a, err)
+		}
 	}
 	f.State.Overlay[a] = Node{Kind: File, Ref: f.State.storeBlob(data), Mode: mode}
 	return nil

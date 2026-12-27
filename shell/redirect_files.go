@@ -2,6 +2,7 @@ package shell
 
 import (
 	"bytes"
+	"context"
 	"io"
 
 	"github.com/Suhaibinator/AgentFS/vfs"
@@ -41,6 +42,23 @@ func (files openFiles) read(path string) ([]byte, bool) {
 		return file.data, true
 	}
 	return nil, false
+}
+
+// Record actual writes in modification order. Consecutive chunks with
+// no intervening filesystem change can share their logical timestamp.
+func (f *redirectFile) markWrite(ctx context.Context) error {
+	if f.path == "" || f.dirty && f.fs.State.Modified[f.path] == f.fs.State.ModificationClock {
+		return nil
+	}
+	return f.fs.Touch(ctx, f.path, false)
+}
+
+func (f *redirectFile) flush(ctx context.Context) error {
+	if err := f.fs.FlushBufferedWrite(ctx, f.path, f.data); err != nil {
+		return err
+	}
+	f.dirty = false
+	return nil
 }
 
 func (files openFiles) release(file *redirectFile) {
