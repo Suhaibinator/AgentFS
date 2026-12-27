@@ -75,29 +75,18 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 		}
 		return emitValue(result)
 	}
-	missing := !set
-	switch p.op {
-	case syntax.DefaultUnsetOrNull, syntax.AlternateUnsetOrNull, syntax.AssignUnsetOrNull, syntax.ErrorUnsetOrNull:
-		missing = missing || value == ""
-	}
-	switch p.op {
-	case syntax.AlternateUnset, syntax.AlternateUnsetOrNull:
-		if missing {
+	if !p.selectsOperand(value, set) {
+		if p.op == syntax.AlternateUnset || p.op == syntax.AlternateUnsetOrNull {
 			return emitValue("")
 		}
-	case syntax.DefaultUnset, syntax.DefaultUnsetOrNull:
-		if !missing {
-			return emitValue(value)
-		}
+		return emitValue(value)
+	}
+	switch p.op {
+	case syntax.DefaultUnset, syntax.DefaultUnsetOrNull, syntax.AlternateUnset, syntax.AlternateUnsetOrNull:
+		// Expand the chosen operand below, retaining its quotes.
 	case syntax.AssignUnset, syntax.AssignUnsetOrNull:
-		if !missing {
-			return emitValue(value)
-		}
 		return e.assignParameter(ctx, p, quoted, emit)
 	case syntax.ErrorUnset, syntax.ErrorUnsetOrNull:
-		if !missing {
-			return emitValue(value)
-		}
 		fields, err := e.fields(ctx, p.operand, false)
 		if err != nil {
 			return err
@@ -130,6 +119,21 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	return e.expandParts(ctx, p.operand, split, quoted, true, emit)
 }
 
+// selectsOperand reports whether Bash evaluates the word on the right
+// of a parameter operator. Alternate operators reverse the usual test.
+func (p *parameterExpansion) selectsOperand(value string, set bool) bool {
+	switch p.op {
+	case syntax.AlternateUnset:
+		return set
+	case syntax.AlternateUnsetOrNull:
+		return set && value != ""
+	case syntax.DefaultUnsetOrNull, syntax.AssignUnsetOrNull, syntax.ErrorUnsetOrNull:
+		return !set || value == ""
+	default:
+		return !set
+	}
+}
+
 // Bash handles these characters separately for tilde, process and array
 // expansion. Literal occurrences in a double-quoted default or alternate
 // operand can still separate fields when $@ triggers a split on IFS.
@@ -152,7 +156,40 @@ func (e *expansion) splitPositionalOperand(w word, quoted bool) bool {
 			found = true
 		}
 	}
-	return found
+	if found {
+		return true
+	}
+	at, _ := e.nestedPositionalOperand(w, quoted)
+	return at
+}
+
+// A selected nested operand can trigger splitting in the enclosing word.
+// Look up variables without evaluating the operands. Stop at the first $@
+// or before an assignment or pattern could affect later variable lookups.
+func (e *expansion) nestedPositionalOperand(w word, quoted bool) (split, stop bool) {
+	for _, part := range w {
+		if part.variable && part.value == "@" {
+			return quoted || !part.quoted, true
+		}
+		p := part.parameter
+		if p == nil || p.length || p.slice != nil {
+			continue
+		}
+		switch p.op {
+		case syntax.DefaultUnset, syntax.DefaultUnsetOrNull, syntax.AlternateUnset, syntax.AlternateUnsetOrNull,
+			syntax.AssignUnset, syntax.AssignUnsetOrNull:
+			if !p.selectsOperand(e.lookupParameter(p.name)) {
+				continue
+			}
+			split, stop := e.nestedPositionalOperand(p.operand, quoted)
+			if stop || p.op == syntax.AssignUnset || p.op == syntax.AssignUnsetOrNull {
+				return split && (quoted || !part.quoted), true
+			}
+		default:
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, quoted bool, emit func(expandedPart) error) error {
