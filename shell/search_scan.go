@@ -275,6 +275,9 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			}
 			resumeAfterMatch(offset)
 			if !flags['c'] {
+				// The diagnostic replaces a selected group. GNU grep only
+				// writes the separator when the next text group starts.
+				s.printedGroup = true
 				return reportTextOperand(s.call, "grep", fmt.Errorf("%s: binary file matches", name))
 			}
 		}

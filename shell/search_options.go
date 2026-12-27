@@ -185,9 +185,6 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 	if ripgrep && options.groupSeparator != "" {
 		options.groupSeparator = strings.TrimSuffix(options.groupSeparator, "\n") + options.outputEnd()
 	}
-	if !ripgrep && options.flags['o'] {
-		options.showContext = false
-	}
 	options.before = max(0, options.before)
 	options.after = max(0, options.after)
 	if !ripgrep && (options.flags['F'] && options.flags['E'] || options.flags['G'] && (options.flags['E'] || options.flags['F'])) {

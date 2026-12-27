@@ -173,7 +173,8 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	showPositions := flags['o'] || options.column || options.vimgrep || options.colorMatches() || options.template != nil ||
 		options.stats && !options.json && options.maxColumns > 0
 	needPositions := (showPositions && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
-	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || ripgrep && showPositions && options.showContext)
+	contextPositions := options.showContext && (ripgrep && showPositions || flags['o'] && flags['v'])
+	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || contextPositions)
 	if err != nil {
 		return failure(err)
 	}

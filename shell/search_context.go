@@ -66,6 +66,17 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 func (s *searchRun) contextLines(ctx context.Context, data []byte, header string, output func(string) error) contextLines {
 	o := s.options
 	c := contextLines{options: o, data: data, last: -1, printed: &s.printedGroup, header: header, separator: o.groupSeparator, output: output}
+	if !s.ripgrep && o.flags['o'] {
+		// GNU grep still groups matches with -o. Context contributes
+		// only its matching substrings, which can occur with -v.
+		c.matches = func(i, offset int, text string, terminated bool) (bool, error) {
+			if !o.flags['v'] || len(s.patterns) == 0 {
+				return true, nil
+			}
+			_, err := o.printLineMatches(ctx, s.patterns[0], text, header, i, offset, false, terminated, true, output)
+			return true, err
+		}
+	}
 	if s.ripgrep && o.flags['v'] && (o.colorMatches() || o.column || o.vimgrep || o.flags['o'] || o.template != nil) {
 		c.matches = func(i, offset int, text string, terminated bool) (bool, error) {
 			return o.printLineMatches(ctx, s.patterns[0], text, header, i, offset, true, terminated, true, output)
