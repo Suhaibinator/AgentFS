@@ -155,7 +155,7 @@ func TestTeeAppendBudget(t *testing.T) {
 		file := &redirectFile{limit: limit, data: []byte(previous)}
 		return teeTarget{redirectWriter: redirectWriter{file: file, append: true}, copies: copies}
 	}
-	output.targets = []teeTarget{target("x", 2), target("", 1)}
+	output.targets = []teeTarget{target("x", 2), target("", 1), target("", 1)}
 	if _, err := output.Write(block); err != nil {
 		t.Fatal(err)
 	}
@@ -166,11 +166,73 @@ func TestTeeAppendBudget(t *testing.T) {
 	if got := output.targets[0].file.data; string(got) != want || output.remaining != 0 {
 		t.Fatalf("repeated destination: %d bytes, %d left", len(got), output.remaining)
 	}
-	if got := output.targets[1].file; got.shared != output.input || !bytes.Equal(got.data, output.input.Bytes()) {
-		t.Fatal("empty destination did not share input")
+	for _, target := range output.targets[1:] {
+		if got := target.file; got.shared != output.input || string(got.data) != string(block)+"B" {
+			t.Fatal("empty destinations did not share exactly one copy of the input")
+		}
 	}
 	extra := target("y", 1)
 	if err := extra.writeBlock(&output, block); !errors.Is(err, ErrIntermediateLimit) {
 		t.Fatalf("combined appends exceeded budget: %v", err)
+	}
+}
+
+func TestTeePrivateAppends(t *testing.T) {
+	for _, tc := range []struct {
+		name, previous string
+		copies         int
+		want           string
+	}{
+		{"existing", "x", 1, "xabcd"},
+		{"repeated", "", 2, "ababcdcd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const limit = 8
+			file := &redirectFile{limit: limit, data: []byte(tc.previous)}
+			out := teeOutput{
+				ctx: t.Context(), input: &limitedBuffer{limit: limit}, remaining: limit,
+				targets: []teeTarget{{redirectWriter: redirectWriter{file: file, append: true}, copies: tc.copies}},
+				fail:    func(_ string, err error) error { return err },
+			}
+			for _, block := range []string{"ab", "cd"} {
+				if _, err := out.Write([]byte(block)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if string(file.data) != tc.want || file.shared != nil || out.input.Cap() != 0 {
+				t.Fatalf("data %q, shared %t, input capacity %d", file.data, file.shared != nil, out.input.Cap())
+			}
+
+			// A failed output stops receiving blocks, but the full stream
+			// still counts toward the intermediate limit.
+			out.targets[0].failed = true
+			if _, err := out.Write([]byte("efgh")); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := out.Write([]byte("i")); n != 0 || !errors.Is(err, ErrIntermediateLimit) {
+				t.Fatalf("write past input limit = %d, %v", n, err)
+			}
+		})
+	}
+}
+
+func TestTeeTruncatedOutput(t *testing.T) {
+	const limit = 8
+	file := &redirectFile{limit: limit}
+	out := teeOutput{
+		ctx: t.Context(), input: &limitedBuffer{limit: limit}, remaining: limit,
+		targets: []teeTarget{{redirectWriter: redirectWriter{file: file}, copies: 1}},
+		fail:    func(_ string, err error) error { return err },
+	}
+	if _, err := out.Write([]byte("ab")); err != nil {
+		t.Fatal(err)
+	}
+	files := openFiles{"saved": file}
+	files.replace("saved", nil)
+	if _, err := out.Write([]byte("cd")); err != nil {
+		t.Fatal(err)
+	}
+	if string(file.data) != "\x00\x00cd" || file.shared != nil || out.input.String() != "ab" {
+		t.Fatalf("after truncation: data %q, shared %t, input %q", file.data, file.shared != nil, out.input)
 	}
 }
