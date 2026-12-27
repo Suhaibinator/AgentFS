@@ -156,6 +156,13 @@ func cd(ctx context.Context, call *Call) error {
 	}
 	found, err := cdSearch(ctx, call, search, target, physical)
 	if err != nil {
+		// A missing entry may be below a regular file. Resolve the
+		// failing operand, including any cached directory prefix.
+		if failed, ok := err.(*fs.PathError); ok && errors.Is(err, fs.ErrNotExist) {
+			if _, lookup := call.statEditPath(ctx, failed.Path); lookup != nil {
+				err = lookup
+			}
+		}
 		if ctx.Err() != nil || isLimitError(err) {
 			return err
 		}
@@ -208,18 +215,27 @@ func changeDirectory(ctx context.Context, call *Call, name string, physical bool
 		}
 	}
 	var display string
+	var logicalErr error
 	if r != nil && r.logicalCwd != "" && !path.IsAbs(name) {
-		logical := strings.TrimSuffix(r.logicalCwd, "/") + "/" + name
 		if physical {
 			display = physicalCdDisplay(ctx, call, r.logicalCwd, name)
-		} else if err := call.FS.Chdir(ctx, logical); err == nil {
-			r.logicalCwd = ""
-			return nil
-		} else if ctx.Err() != nil || isLimitError(err) {
-			return err
+		} else {
+			logical := strings.TrimSuffix(r.logicalCwd, "/") + "/" + name
+			logicalErr = call.FS.Chdir(ctx, logical)
+			if logicalErr == nil {
+				r.logicalCwd = ""
+				return nil
+			}
+			if ctx.Err() != nil || isLimitError(logicalErr) {
+				return logicalErr
+			}
 		}
 	}
 	if err := call.FS.Chdir(ctx, name); err != nil {
+		// If both attempts fail, Bash diagnoses the logical attempt.
+		if logicalErr != nil && ctx.Err() == nil && !isLimitError(err) {
+			return logicalErr
+		}
 		return err
 	}
 	if r != nil {

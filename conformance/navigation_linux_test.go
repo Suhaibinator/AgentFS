@@ -60,3 +60,20 @@ func TestLinuxCachePhysicalCdAfterMove(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheCdFailureAfterMove(t *testing.T) {
+	const move = `base=$PWD; mkdir spot; cd spot; mv ../spot ../moved; `
+	for _, command := range []string{
+		`touch ../spot; cd missing`,
+		`touch ../spot; cd -P missing`,
+		`touch blocked; cd blocked`,
+		`mkdir ../spot; touch ../spot/blocked; cd blocked/child`,
+		`touch ../spot; mkdir child; cd child`,
+	} {
+		t.Run(command, func(t *testing.T) {
+			script := move + command + ` && echo ok >note; echo "$?/$PWD/$OLDPWD"; cd "$base"`
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+	runOracle(t, oracleCase{linuxMatrix: true, script: `cd a.txt/child`})
+}
