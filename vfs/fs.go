@@ -188,29 +188,38 @@ func (v view) remoteDir(ctx context.Context, relative string) ([]scm.Entry, erro
 
 // Walk tree entries so a provider can never follow a symlink when given a
 // path such as "link/child". Permission and transport failures are preserved.
-func (v view) remoteStat(ctx context.Context, p string) (scm.Entry, error) {
+// Only request an object ID for the final component, when asked.
+func (v view) remoteStat(ctx context.Context, p string, oid *string) (scm.Entry, error) {
 	if v.root == "" {
 		return scm.Entry{}, pathErr("stat", p, fs.ErrNotExist)
 	}
 	relative := v.relative(p)
 	entry := directory(v.root)
 	dir := ""
-	if relative == "" {
-		return entry, nil
-	}
-	for part := range strings.SplitSeq(relative, "/") {
+	for relative != "" {
 		if !entry.Mode.IsDir() {
 			return scm.Entry{}, pathErr("stat", p, fs.ErrNotExist)
 		}
-		child, found, err := scm.LookupEntry(ctx, v.provider(), v.mount.Repository, v.mount.Commit, dir, part)
+		var part string
+		part, relative, _ = strings.Cut(relative, "/")
+		var found bool
+		var err error
+		if oid != nil && relative == "" {
+			var child scm.TreeEntry
+			child, found, err = scm.LookupTreeEntry(ctx, v.provider(), v.mount.Repository, v.mount.Commit, dir, part)
+			entry, *oid = child.Entry(), child.OID
+		} else {
+			entry, found, err = scm.LookupEntry(ctx, v.provider(), v.mount.Repository, v.mount.Commit, dir, part)
+		}
 		if err != nil {
 			return scm.Entry{}, readFailure(ctx, err)
 		}
 		if !found {
 			return scm.Entry{}, pathErr("stat", p, fs.ErrNotExist)
 		}
-		entry = child
-		dir = path.Join(dir, part)
+		if relative != "" {
+			dir = path.Join(dir, part)
+		}
 	}
 	return entry, nil
 }
@@ -244,7 +253,7 @@ func (v view) localNode(p string) Node {
 	return Node{}
 }
 
-func (v view) lookup(ctx context.Context, p string) (scm.Entry, string, error) {
+func (v view) lookup(ctx context.Context, p string, oid *string) (scm.Entry, string, error) {
 	n := v.localNode(p)
 	switch n.Kind {
 	case Delete:
@@ -252,12 +261,12 @@ func (v view) lookup(ctx context.Context, p string) (scm.Entry, string, error) {
 	case File, Dir:
 		return nodeEntry(p, n), n.Ref, nil
 	default:
-		e, err := v.remoteStat(ctx, p)
+		e, err := v.remoteStat(ctx, p, oid)
 		return e, "", err
 	}
 }
 
-func (f *FS) stat(ctx context.Context, p string, working bool) (scm.Entry, error) {
+func (f *FS) stat(ctx context.Context, p string, working bool, oid *string) (scm.Entry, error) {
 	a, err := f.checkedPath(ctx, p, working)
 	if err != nil {
 		return scm.Entry{}, err
@@ -268,7 +277,7 @@ func (f *FS) stat(ctx context.Context, p string, working bool) (scm.Entry, error
 		}
 		return e, nil
 	}
-	e, _, err := f.view(a, working).lookup(ctx, a)
+	e, _, err := f.view(a, working).lookup(ctx, a, oid)
 	if err == nil && directoryOperand(p) && !e.Mode.IsDir() {
 		return scm.Entry{}, pathErr("stat", p, syscall.ENOTDIR)
 	}
@@ -276,12 +285,23 @@ func (f *FS) stat(ctx context.Context, p string, working bool) (scm.Entry, error
 }
 
 func (f *FS) Stat(ctx context.Context, p string) (scm.Entry, error) {
-	return f.stat(ctx, p, true)
+	return f.stat(ctx, p, true, nil)
 }
 
 // BaseStat and BaseFile inspect HEAD, including unpublished commits.
 func (f *FS) BaseStat(ctx context.Context, p string) (scm.Entry, error) {
-	return f.stat(ctx, p, false)
+	return f.stat(ctx, p, false, nil)
+}
+
+// BaseTreeStat is BaseStat with the provider's Git object ID when known.
+// Local and synthesized entries have no provider object ID.
+func (f *FS) BaseTreeStat(ctx context.Context, p string) (scm.TreeEntry, error) {
+	var oid string
+	e, err := f.stat(ctx, p, false, &oid)
+	if err != nil {
+		return scm.TreeEntry{}, err
+	}
+	return scm.TreeEntry{Name: e.Name, Mode: e.Mode, OID: oid}, nil
 }
 
 func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([]byte, error) {
@@ -296,7 +316,7 @@ func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([
 		return nil, pathErr("read", a, errors.New("not a regular file"))
 	}
 	v := f.view(a, working)
-	e, ref, err := v.lookup(ctx, a)
+	e, ref, err := v.lookup(ctx, a, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +409,7 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	start, useRemote := v.directoryLayers(a)
 	out := make(map[string]scm.Entry)
 	if useRemote {
-		remote, statErr := v.remoteStat(ctx, a)
+		remote, statErr := v.remoteStat(ctx, a, nil)
 		switch {
 		case statErr == nil && remote.Mode.IsDir():
 			children, err := v.remoteDir(ctx, v.relative(a))
@@ -438,7 +458,7 @@ func (f *FS) requireDir(ctx context.Context, p string) error {
 }
 
 func (f *FS) requireDirectory(ctx context.Context, p string, working bool) error {
-	e, err := f.stat(ctx, p, working)
+	e, err := f.stat(ctx, p, working, nil)
 	if err != nil {
 		return err
 	}

@@ -177,6 +177,60 @@ func TestMountTraversalIsLazyAndPinned(t *testing.T) {
 	}
 }
 
+type treeStatProvider struct {
+	scm.Provider
+	dirs []string
+	err  error
+}
+
+func (p *treeStatProvider) LookupTreeEntry(ctx context.Context, repo, commit, dir, name string) (scm.TreeEntry, bool, error) {
+	p.dirs = append(p.dirs, dir)
+	if p.err != nil {
+		return scm.TreeEntry{}, false, p.err
+	}
+	e, ok, err := scm.LookupTreeEntry(ctx, p.Provider, repo, commit, dir, name)
+	if ok {
+		e.OID = "remote"
+	}
+	return e, ok, err
+}
+
+func TestBaseTreeStatUsesOnlyRemoteLeafIDs(t *testing.T) {
+	ctx := t.Context()
+	w, _, source := openWorkspace(t, map[string][]byte{"dir/file": []byte("head")})
+	p := &treeStatProvider{Provider: source}
+	w, err := vfs.Open(w.State, map[string]scm.Provider{"test": p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := mountPath + "/dir/file"
+	if err := w.WriteFile(ctx, name, []byte("local")); err != nil {
+		t.Fatal(err)
+	}
+	e, err := w.BaseTreeStat(ctx, name)
+	if err != nil || e.Name != "file" || e.OID != "remote" || !slices.Equal(p.dirs, []string{"dir"}) || len(source.files) != 0 {
+		t.Fatalf("remote stat = %v, %v, tree lookups %q, file reads %q", e, err, p.dirs, source.files)
+	}
+	p.err = errors.New("provider details")
+	var reported error
+	ctx = vfs.WithReadErrorHandler(ctx, func(err error) { reported = err })
+	if _, err := w.BaseTreeStat(ctx, name); !errors.Is(err, p.err) || reported != p.err || err.Error() == p.err.Error() {
+		t.Fatalf("provider failure = %v, reported %v", err, reported)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := w.BaseTreeStat(canceled, name); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup: %v", err)
+	}
+	w.State.Pending[mountPath] = []vfs.LocalCommit{{ID: "local", Changes: w.State.Overlay}}
+	for _, path := range []string{name, mountPath, vfs.NullDevice} {
+		e, err := w.BaseTreeStat(ctx, path)
+		if err != nil || e.Name == "" || e.OID != "" {
+			t.Errorf("local stat %q = %v, %v", path, e, err)
+		}
+	}
+}
+
 func TestRecursiveDeletionSurvivesDirectoryRecreationAndRestore(t *testing.T) {
 	w, _, source := openWorkspace(t, map[string][]byte{
 		"dir/a": []byte("a"), "dir/nested/b": []byte("b"), "keep": []byte("keep"),
@@ -307,6 +361,9 @@ func TestExecutableEditAndSymlinkTraversal(t *testing.T) {
 	}
 	if _, err := w.ReadFile(ctx, "alias/secret"); err == nil {
 		t.Fatal("read traversed symbolic link")
+	}
+	if _, err := w.BaseTreeStat(ctx, "alias/secret"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("tree stat through symbolic link: %v", err)
 	}
 	if err := w.WriteFile(ctx, "alias/secret", []byte("overwritten")); err == nil {
 		t.Fatal("write traversed symbolic link")
