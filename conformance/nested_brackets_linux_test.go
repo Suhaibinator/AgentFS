@@ -8,6 +8,9 @@ func TestLinuxCacheNestedBrackets(t *testing.T) {
 			// An early match leaves the second bracket in the suffix.
 			// A failed equivalence test reads its contents as more members.
 			`case Z in [X[=a=]]Z[ac]) echo matched;; esac`,
+			// A literal bracket can give three endings, depending on
+			// whether X, the equivalence member, or a later member wins.
+			`for p in '[X[=[=]]a]' '[X[=]=]]a]' '[X[=[=]]a[xy]' '[X[=]=]]a[xy]'; do for x in X a '[' ']' 'Xa]' '[a]' ']a]' 'Xax' '[ax' 'X]a]' 'X=]]a]'; do case "$x" in $p) printf '<%s:%s>' "$p" "$x";; esac; done; done`,
 			`for p in '[X[=a=]]Z[ac]' '[X[=a=]]Z[b-d]' '[X[=a=]]Z[!ac]' '[X[=a=]]Z*[ac]'; do for x in X a c Z '[' ']' XZa aZc aZb ZZa XZbc; do case "$x" in $p) printf '<%s:%s>' "$p" "$x";; esac; done; done`,
 			// The dash makes the closing bracket a range endpoint.
 			`for x in X-a a-c ']' '[' -; do case "$x" in [X[=a=]]-[ac]) echo "$x";; esac; done`,

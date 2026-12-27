@@ -118,6 +118,7 @@ type bracketMatch struct {
 	offset   int    // expression length before the nested member
 	resume   int    // next pattern byte after a match, -1 for no match
 	exclude  int    // expression length through rejected members
+	first    string // matches through an equivalence member containing a bracket
 	trailing string // suffix containing a bracket on the early path
 }
 
@@ -164,9 +165,27 @@ func (m *bracketMatch) nested(p string, i, offset int, rangeEnd, fnmatch bool) {
 	}
 }
 
+// A literal bracket inside [=x=] can give an earlier member its own
+// ending. Preserve that choice when a failed [=x=] also reads past ']'.
+func (m *bracketMatch) continueAfterEquivalence(p string, i int, class string, dialect posixDialect) bool {
+	previous := *m
+	// [=[=] resumes at the outer ']', while [=]=] leaves "=]" before it.
+	if previous.offset != 0 && previous.resume != i && previous.resume != i-2 {
+		return false
+	}
+	if !m.scanBracketSuffix(p[i+1:], dialect) {
+		return false
+	}
+	if previous.offset != 0 {
+		m.first, _ = previous.pattern(p, class+"]", i+1)
+	}
+	m.offset, m.resume = len(class), i+1
+	return true
+}
+
 // Bash continues past a failed equivalence test up to the next closing
 // bracket. A plain bracket in that span remains a pattern on the early path.
-func (m *bracketMatch) continuesAfterEquivalence(rest string, dialect posixDialect) bool {
+func (m *bracketMatch) scanBracketSuffix(rest string, dialect posixDialect) bool {
 	i := strings.IndexAny(rest, "[]\\")
 	if i < 0 || rest[i] == '\\' {
 		return false
@@ -209,6 +228,9 @@ func (m bracketMatch) pattern(p string, class string, next int) (string, int) {
 	late := bracketDifference(class, excluded)
 	if m.resume < 0 {
 		return late, next
+	}
+	if m.first != "" {
+		early = m.first
 	}
 	if m.trailing != "" {
 		return "(?:" + early + m.trailing + "|" + late + ")", next

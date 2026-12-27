@@ -1097,11 +1097,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				// character as another member, even a closing bracket.
 				// A negated expression must take this path to match.
 				if !dialect.fnmatch && i < len(p) && p[i] == ']' {
-					rest := p[i+1:]
-					if negated || matched.offset == 0 && matched.continuesAfterEquivalence(rest, dialect) {
-						if !negated {
-							matched.offset, matched.resume = class.Len(), i+1
-						}
+					if negated || matched.continueAfterEquivalence(p, i, class.String(), dialect) {
 						class.WriteString(`\x{5D}`)
 						i++
 					}
