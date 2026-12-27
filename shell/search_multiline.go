@@ -298,7 +298,8 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 			}
 			groupEnd = offset
 		} else if selected && !summary && !vim && (!flags['o'] || flags['v']) {
-			body, ending := o.lineBody(raw, terminated, false)
+			record := o.plainLine(raw, terminated, false)
+			body, ending := record.body+record.notice, record.end
 			if (s.needPositions || stats != nil) && !flags['v'] {
 				body, ending = o.trimmed(lineText), o.outputEnd()
 			}

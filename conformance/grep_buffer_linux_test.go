@@ -85,6 +85,7 @@ func TestLinuxCacheRipgrepMergedBlocks(t *testing.T) {
 		"-n numbered", "-nb sample", "-n --field-match-separator XX sample",
 		"--column sample", "--vimgrep sample", "-o --column numbered",
 		"-A1 e", "-n -C1 f", "-nb -A1 f",
+		"-I -M8161 --max-columns-preview d", "-I -A1 -M8180 --max-columns-preview e",
 	} {
 		t.Run(args, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: "rg --sort path -e x " + args + " missing 2>&1", files: []extraFile{
@@ -102,6 +103,9 @@ func TestLinuxCacheRipgrepMergedBlocks(t *testing.T) {
 	// A later operand can read only the bytes written before that newline.
 	runOracle(t, oracleCase{linuxMatrix: true, script: "rg --sort path -m1 x a z >z",
 		files: []extraFile{{name: "a", data: strings.Repeat("x", 8190)}}})
+	// A preview can be read back before its omission notice and newline.
+	runOracle(t, oracleCase{linuxMatrix: true, script: "rg --sort path -m1 -M8190 --max-columns-preview -I x a z >z",
+		files: []extraFile{{name: "a", data: "x" + strings.Repeat("a", 8190)}}})
 }
 
 func TestLinuxCacheGrepBinaryContext(t *testing.T) {

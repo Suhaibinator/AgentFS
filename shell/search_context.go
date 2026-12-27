@@ -31,8 +31,8 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 		}
 	}
 	o := c.run.options
-	body, end := o.lineBody(string(b), terminated, true)
-	return c.run.writeLine(c.header, i, -1, offset, o.contextSeparator, body, end, terminated, c.output)
+	record := o.plainLine(string(b), terminated, true)
+	return c.run.writeLine(c.header, i, -1, offset, o.contextSeparator, record, c.output)
 }
 
 // With -m1 GNU grep can use its own output as input. After a terminated

@@ -410,9 +410,9 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			}
 			printed = true
 			terminated := offset <= len(text)
-			body, end := options.lineBody(string(line), terminated, false)
+			record := options.plainLine(string(line), terminated, false)
 			if s.ripgrep {
-				if err := s.writeLine(header, i, -1, start, options.matchSeparator, body, end, terminated, output); err != nil {
+				if err := s.writeLine(header, i, -1, start, options.matchSeparator, record, output); err != nil {
 					return printed, true, err
 				}
 				continue
@@ -426,7 +426,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				}
 				prefix = ""
 			}
-			if err := output(prefix + body + end); err != nil {
+			if err := output(prefix + record.body + record.end); err != nil {
 				return printed, true, err
 			}
 		}

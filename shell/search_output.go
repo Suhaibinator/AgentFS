@@ -43,10 +43,15 @@ func (o *textSearch) prefixFields(header string, line, column, offset int, separ
 	return fields
 }
 
-func (s *searchRun) writeLine(header string, line, column, offset int, separator, body, end string, terminated bool, output func(string) error) error {
+type searchLine struct {
+	body, notice, end string
+	terminated        bool
+}
+
+func (s *searchRun) writeLine(header string, line, column, offset int, separator string, record searchLine, output func(string) error) error {
 	o := s.options
 	if _, buffered := s.call.Stdout.(*bufferedUtilityOutput); !buffered || !s.ripgrep {
-		return output(o.linePrefix(header, line, column, offset, separator) + body + end)
+		return output(o.linePrefix(header, line, column, offset, separator) + record.body + record.notice + record.end)
 	}
 	for _, field := range o.prefixFields(header, line, column, offset, separator) {
 		if field != "" {
@@ -55,15 +60,19 @@ func (s *searchRun) writeLine(header string, line, column, offset int, separator
 			}
 		}
 	}
-	// An existing terminator belongs to the original record. A generated
-	// one can cause the block containing the body to be written first.
-	if terminated {
-		return output(body + end)
+	// An existing terminator belongs to the original record. Ripgrep
+	// writes a preview, its omission notice and a generated end separately.
+	if record.terminated {
+		return output(record.body + record.end)
 	}
-	if err := output(body); err != nil {
-		return err
+	for _, part := range [...]string{record.body, record.notice, record.end} {
+		if part != "" {
+			if err := output(part); err != nil {
+				return err
+			}
+		}
 	}
-	return output(end)
+	return nil
 }
 
 // Inverted searches print matches on context lines. In multiline mode
@@ -170,7 +179,8 @@ func (s *searchRun) printLineMatches(ctx context.Context, text, header string, l
 		if o.colorMatches() {
 			err = output(o.linePrefix(header, line, start, pos, separator) + body + ending)
 		} else {
-			err = s.writeLine(header, line, start, pos, separator, body, ending, terminated && !o.flags['o'], output)
+			record := searchLine{body: body, end: ending, terminated: terminated && !o.flags['o']}
+			err = s.writeLine(header, line, start, pos, separator, record, output)
 		}
 		if err != nil {
 			return printed, err
@@ -274,15 +284,15 @@ func (o *textSearch) omission(preview string, contextLine bool, count int) strin
 	return "[Omitted long matching line]"
 }
 
-func (o *textSearch) lineBody(text string, terminated, contextLine bool) (body, ending string) {
+func (o *textSearch) plainLine(text string, terminated, contextLine bool) searchLine {
 	text = o.trimmed(text)
 	if !o.tooLong(text, terminated) {
-		return text, o.lineEnd(terminated, false)
+		return searchLine{body: text, end: o.lineEnd(terminated, false), terminated: terminated}
 	}
 	if o.crlf && terminated {
 		text = strings.TrimSuffix(text, "\r")
 	}
-	return o.omission(o.linePreview(text), contextLine, -1), o.outputEnd()
+	return searchLine{body: o.linePreview(text), notice: o.omission("", contextLine, -1), end: o.outputEnd()}
 }
 
 func (o *textSearch) matchBody(text string, multiline bool) string {
