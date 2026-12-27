@@ -244,3 +244,41 @@ func TestIgnoreFileByteOrderMark(t *testing.T) {
 		}
 	}
 }
+
+func TestRipgrepIgnoreFlagOrder(t *testing.T) {
+	workspace, err := vfs.Open(vfs.NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestTree(t, workspace, map[string]string{
+		"/.ignore":               "parent\n",
+		"/rules":                 "extra\n",
+		"/src/.ignore":           "dot\n",
+		"/src/.gitignore":        "vcs\n",
+		"/src/.git/info/exclude": "exclude\n",
+		"/plain/.gitignore":      "vcs\n",
+
+		"/src/.hidden": "hit\n", "/src/keep": "hit\n", "/src/parent": "hit\n",
+		"/src/dot": "hit\n", "/src/vcs": "hit\n", "/src/exclude": "hit\n", "/src/extra": "hit\n",
+		"/plain/vcs": "hit\n", "/plain/keep": "hit\n",
+	})
+	for _, tc := range []struct{ args, want string }{
+		{"--no-ignore-parent --ignore hit src", "src/keep\n"},
+		{"--ignore --no-ignore-parent hit src", "src/keep\nsrc/parent\n"},
+		{"--no-ignore-dot --no-ignore-vcs --no-ignore-exclude --ignore hit src", "src/keep\n"},
+		{"--no-ignore --ignore-dot hit src", "src/exclude\nsrc/keep\nsrc/parent\nsrc/vcs\n"},
+		{"--no-ignore --ignore-vcs hit src", "src/dot\nsrc/exclude\nsrc/keep\nsrc/parent\n"},
+		{"--no-ignore --ignore-vcs --ignore-exclude hit src", "src/dot\nsrc/keep\nsrc/parent\n"},
+		{"--no-ignore --ignore-dot --ignore-parent hit src", "src/exclude\nsrc/keep\nsrc/vcs\n"},
+		{"--no-ignore-files --ignore hit src", "src/extra\nsrc/keep\n"},
+		{"--no-require-git --ignore hit plain", "plain/keep\n"},
+		{"-u --ignore -u hit src", "src/.hidden\nsrc/keep\n"},
+		{"-uu --ignore --no-hidden -u hit src", "src/keep\n"},
+	} {
+		script := "rg -l --sort path --ignore-file rules " + tc.args
+		out, stderr, status := runShellScript(t, workspace, script)
+		if status != 0 || out != tc.want || stderr != "" {
+			t.Errorf("Run(%q): status %d, stdout %q, stderr %q, want %q", script, status, out, stderr, tc.want)
+		}
+	}
+}

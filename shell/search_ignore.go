@@ -153,12 +153,13 @@ func (o *textSearch) loadIgnoreFiles(ctx context.Context, c *Call) error {
 // exclude. An explicit file argument never calls this reader.
 func ripgrepIgnoreReadDir(filesystem *vfs.FS, target, actual string, options *textSearch) func(context.Context, string, string) ([]scm.Entry, error) {
 	gitDirs := make(map[string]bool)
+	skipImplicit := options.noDot && options.noVCS
 	// Automatic rules from lowest to highest priority: Git exclusions,
 	// .gitignore, .ignore and .rgignore.
 	type families [1 + len(ignoreFileNames)][]ignoreRule
 	rules := make(map[string]families)
 	load := func(ctx context.Context, dir, resolved, display string, entries []scm.Entry, parent bool) error {
-		if options.noIgnore {
+		if skipImplicit {
 			return nil
 		}
 		git, hasGit := lookupIgnoreEntry(entries, ".git")
@@ -252,7 +253,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target, actual string, options *te
 			abs = path.Join(root, strings.TrimPrefix(dir, target))
 		}
 		// Git discovery needs the ancestors even when their rules don't apply.
-		if abs == root && !options.noIgnore && (!options.noParent || !options.noVCS) {
+		if abs == root && !skipImplicit && (!options.noParent || !options.noVCS) {
 			var ancestors []string
 			for parent := root; parent != "/"; {
 				parent = path.Dir(parent)

@@ -136,3 +136,33 @@ func TestLinuxCacheRipgrepGlobAlternatives(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheRipgrepIgnoreFlagOrder(t *testing.T) {
+	const setup = "mkdir -p dir/.git/info; echo exclude >dir/.git/info/exclude; "
+	for _, script := range []string{
+		"rg --files --sort path --no-ignore-parent --ignore dir",
+		"rg --files --sort path --ignore --no-ignore-parent dir",
+		"rg --files --sort path --no-ignore-exclude --ignore dir",
+		"rg --files --sort path --no-ignore --ignore-vcs dir",
+		"rg --files --sort path --no-ignore --ignore-exclude dir",
+		"rg --files --sort path --no-ignore --ignore-exclude --ignore-vcs dir",
+		"rg --files --sort path --no-ignore --ignore-dot --ignore-parent dir",
+		"rg --files --sort path -u --ignore -u dir",
+		"rg --files --sort path -uu --no-hidden -u dir",
+		"echo '{broken' >>.ignore; rg --files --sort path --no-ignore --ignore-dot dir",
+		"echo '{broken' >>.ignore; rg --files --sort path --no-ignore --ignore-dot --ignore-parent dir",
+		"echo '{broken' >.gitignore; rg --files --sort path --no-ignore --ignore-vcs dir",
+		"echo '{broken' >>dir/.gitignore; rg --files --sort path --no-ignore-vcs --ignore dir",
+		"echo '{broken' >>dir/.rgignore; rg --files --sort path --no-ignore-dot --ignore dir",
+		"echo '{broken' >>dir/.git/info/exclude; rg --files --sort path --no-ignore-vcs --ignore-exclude dir",
+		"echo '{broken' >>dir/.git/info/exclude; rg --files --sort path --no-ignore --ignore-vcs --ignore-exclude dir",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: setup + script, files: []extraFile{
+				{name: ".ignore", data: "a.txt\n"}, {name: "dir/.rgignore", data: "dot\n"},
+				{name: "dir/.gitignore", data: "vcs\n"}, {name: "dir/.hidden"},
+				{name: "dir/dot"}, {name: "dir/vcs"}, {name: "dir/exclude"}, {name: "dir/keep"},
+			}})
+		})
+	}
+}
