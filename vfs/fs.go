@@ -186,10 +186,14 @@ func (v view) remoteDir(ctx context.Context, relative string) ([]scm.Entry, erro
 	return entries, nil
 }
 
+func (v view) remoteStat(ctx context.Context, p string) (scm.Entry, error) {
+	return v.remoteStatWithOID(ctx, p, nil)
+}
+
 // Walk tree entries so a provider can never follow a symlink when given a
 // path such as "link/child". Permission and transport failures are preserved.
 // Only request an object ID for the final component, when asked.
-func (v view) remoteStat(ctx context.Context, p string, oid *string) (scm.Entry, error) {
+func (v view) remoteStatWithOID(ctx context.Context, p string, oid *string) (scm.Entry, error) {
 	if v.root == "" {
 		return scm.Entry{}, pathErr("stat", p, fs.ErrNotExist)
 	}
@@ -253,7 +257,11 @@ func (v view) localNode(p string) Node {
 	return Node{}
 }
 
-func (v view) lookup(ctx context.Context, p string, oid *string) (scm.Entry, string, error) {
+func (v view) lookup(ctx context.Context, p string) (scm.Entry, string, error) {
+	return v.lookupWithOID(ctx, p, nil)
+}
+
+func (v view) lookupWithOID(ctx context.Context, p string, oid *string) (scm.Entry, string, error) {
 	n := v.localNode(p)
 	switch n.Kind {
 	case Delete:
@@ -261,7 +269,7 @@ func (v view) lookup(ctx context.Context, p string, oid *string) (scm.Entry, str
 	case File, Dir:
 		return nodeEntry(p, n), n.Ref, nil
 	default:
-		e, err := v.remoteStat(ctx, p, oid)
+		e, err := v.remoteStatWithOID(ctx, p, oid)
 		return e, "", err
 	}
 }
@@ -277,7 +285,7 @@ func (f *FS) stat(ctx context.Context, p string, working bool, oid *string) (scm
 		}
 		return e, nil
 	}
-	e, _, err := f.view(a, working).lookup(ctx, a, oid)
+	e, _, err := f.view(a, working).lookupWithOID(ctx, a, oid)
 	if err == nil && directoryOperand(p) && !e.Mode.IsDir() {
 		return scm.Entry{}, pathErr("stat", p, syscall.ENOTDIR)
 	}
@@ -316,7 +324,7 @@ func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([
 		return nil, pathErr("read", a, errors.New("not a regular file"))
 	}
 	v := f.view(a, working)
-	e, ref, err := v.lookup(ctx, a, nil)
+	e, ref, err := v.lookup(ctx, a)
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +417,7 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	start, useRemote := v.directoryLayers(a)
 	out := make(map[string]scm.Entry)
 	if useRemote {
-		remote, statErr := v.remoteStat(ctx, a, nil)
+		remote, statErr := v.remoteStat(ctx, a)
 		switch {
 		case statErr == nil && remote.Mode.IsDir():
 			children, err := v.remoteDir(ctx, v.relative(a))
