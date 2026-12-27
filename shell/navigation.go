@@ -159,6 +159,31 @@ func cd(ctx context.Context, call *Call) error {
 	return nil
 }
 
+// Bash expands tildes when searching CDPATH even when a quoted assignment
+// preserved them. Resolve only names supplied by this shell's variables.
+func cdPathBase(call *Call, base string) string {
+	if base == "" {
+		return "."
+	}
+	prefix, _, _ := strings.Cut(base, "/")
+	var variable string
+	switch prefix {
+	case "~":
+		variable = "HOME"
+	case "~+":
+		variable = "PWD"
+	case "~-":
+		variable = "OLDPWD"
+	default:
+		return base
+	}
+	e := expansion{fs: call.FS, localPWD: call.shell != nil && call.shell.localPWD}
+	if dir, ok := e.lookupParameter(variable); ok {
+		return dir + base[len(prefix):]
+	}
+	return base
+}
+
 // Bash tries CDPATH entries in order, then the original path. Only
 // successful lookups through a nonempty entry print the new directory.
 // With -P the printed path preserves the spelling of the successful lookup.
@@ -170,12 +195,16 @@ func cdSearch(ctx context.Context, call *Call, search, target string, physical b
 					return "", err
 				}
 			}
-			dir := base
-			if dir == "" {
-				dir = "."
-			}
 			// Keep parent components for the VFS to check.
-			name := strings.TrimSuffix(dir, "/") + "/" + target
+			name := target
+			if dir := cdPathBase(call, base); dir != "" {
+				name = strings.TrimSuffix(dir, "/") + "/" + target
+			} else if name == "" {
+				if physical {
+					continue
+				}
+				name = "."
+			}
 			if err := call.FS.Chdir(ctx, name); err == nil {
 				if base == "" {
 					return "", nil
