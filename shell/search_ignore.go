@@ -255,9 +255,15 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 	for line := range strings.SplitSeq(content, "\n") {
 		number++
 		line = strings.TrimSuffix(line, "\r")
-		// Trailing spaces are ignored unless escaped with a backslash.
-		for strings.HasSuffix(line, " ") && !strings.HasSuffix(line, "\\ ") {
-			line = line[:len(line)-1]
+		// Git pairs escaped backslashes before checking whether the
+		// first trailing space was escaped.
+		if trimmed := strings.TrimRight(line, " "); len(trimmed) != len(line) {
+			slashes := len(trimmed) - len(strings.TrimRight(trimmed, "\\"))
+			if slashes%2 == 1 || warn != nil && slashes > 0 {
+				line = line[:len(trimmed)+1]
+			} else {
+				line = trimmed
+			}
 		}
 		if line == "" || line[0] == '#' {
 			continue
@@ -375,6 +381,8 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 			_, size := utf8.DecodeRuneInString(glob[i:])
 			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
 			i += size - 1
+		case c == '\\' && dialect.gitWildmatch:
+			return "", errors.New("trailing backslash in Git pattern")
 		default:
 			_, size := utf8.DecodeRuneInString(glob[i:])
 			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))

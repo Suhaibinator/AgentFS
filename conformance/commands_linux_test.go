@@ -108,6 +108,8 @@ func TestLinuxCacheGitIgnore(t *testing.T) {
 		"echo '[a\\-z].out' >.gitignore; touch -- -.out a.out b.out z.out; git add -A; git status --short",
 		"echo '[a.out' >.gitignore; touch '[a.out' a.out; git add -A; git status --short",
 		"echo '[[=a=]].out' >.gitignore; touch 'a].out' a.out; git add -A; git status --short",
+		"echo 'one\\  ' >.gitignore; echo 'two\\\\  ' >>.gitignore; echo 'three\\\\\\  ' >>.gitignore; touch one 'one ' 'two\\' 'two\\ ' 'three\\' 'three\\ '; git add -A; git status --short",
+		"echo 'tail\\' >.gitignore; touch tail 'tail\\'; git add -A; git status --short",
 		"printf 'dir[!x]one\\ndir[.-0]two\\ndir[[:punct:]]three\\ndir[/]four\\n' >.gitignore; touch dir/one dir/two dir/three dir/four dir.one dir0two dir.three; git add -A; git status --short",
 		"printf '?.out\\n??.tmp\\né.log\\n' >.gitignore; touch é.out x.out é.tmp x.tmp é.log; git status --short; git add -A; git status --short",
 		"mkdir é; echo '[!x].out' >é/.gitignore; touch é/é.out é/y.out é/x.out; git add -A; git status --short",
