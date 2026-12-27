@@ -64,7 +64,7 @@ type searchRun struct {
 }
 
 func (s *searchRun) writeResult(value string) error {
-	out, buffered := s.call.Stdout.(*bufferedFileOutput)
+	out, buffered := s.call.Stdout.(*bufferedUtilityOutput)
 	switch {
 	case buffered && s.ripgrep:
 		s.outputErr = out.writeRipgrep(value)
@@ -414,7 +414,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			prefix := options.matchPrefix(header, i, -1, start)
 			// The prefix is a separate write. A prefixed line that just
 			// fills the first block stays buffered until the next write.
-			if _, ok := s.call.Stdout.(*bufferedFileOutput); ok && prefix != "" {
+			if _, ok := s.call.Stdout.(*bufferedUtilityOutput); ok && prefix != "" {
 				if err := output(prefix); err != nil {
 					return printed, true, err
 				}

@@ -93,6 +93,12 @@ Related Linux comparisons exercise [redirect target expansion](../conformance/re
 offsets after [`head` and `tail`](../conformance/head_tail_linux_test.go)
 or [`grep`](../conformance/grep_offsets_linux_test.go).
 
+The [redirection tests](../conformance/redirection_parity_linux_test.go)
+also check diagnostic order when the two streams share a file or pipe.
+For example, `sed -n p a.txt missing 2>&1` reports the missing file before
+flushing a short `a.txt`. GNU `grep` flushes earlier matches before
+reporting a missing input.
+
 Some failures intentionally differ from the GNU utilities. AgentFS rolls
 back a failed multi-operand edit, rejects an empty recursive copy
 destination, and prints usage for its supported options. See the
@@ -112,8 +118,3 @@ Linux reference with `x` and `z` unset.
   `matched`. AgentFS prints nothing. Nested brackets can also affect
   `find`. With files `X`, `[]` and `=]`, GNU `find . -name '[Xb-[=[=]]'`
   selects the first two. AgentFS selects all three.
-- With the small `a.txt` fixture above and output going to a pipe,
-  `sed -n p a.txt missing 2>&1` prints the
-  missing-file diagnostic before the contents of `a.txt` in GNU sed.
-  AgentFS streams the file first. With separate output streams, both
-  report the same error and exit with status 2.

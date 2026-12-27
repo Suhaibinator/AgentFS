@@ -99,7 +99,7 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 func reportTextOperand(c *Call, command string, err error) error {
 	// GNU error() flushes stdout even when stderr goes to a different
 	// descriptor. A later operand can observe those bytes.
-	if out, ok := c.Stdout.(*bufferedFileOutput); ok {
+	if out, ok := c.Stdout.(*bufferedUtilityOutput); ok {
 		if err := out.Flush(); err != nil {
 			return err
 		}
@@ -500,7 +500,7 @@ const (
 // overflow the stdio buffer publish whole blocks, keeping any trailing
 // bytes private. A later write that just fills the buffer stays pending.
 func writeGNUBlock(w io.Writer, block []byte, first bool) error {
-	if out, ok := w.(*bufferedFileOutput); ok && (first || len(block) > out.Available()) {
+	if out, ok := w.(*bufferedUtilityOutput); ok && (first || len(block) > out.Available()) {
 		n := len(block) - (out.Buffered()+len(block))%out.Size()
 		if n > 0 {
 			if _, err := out.Write(block[:n]); err != nil {

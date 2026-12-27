@@ -16,8 +16,8 @@ type openFiles map[string]*redirectFile
 // Keep a utility's partially filled output block private to that invocation.
 // Publishing every line immediately lets it consume its own output, while
 // delaying until the redirect closes hides completed writes inside groups.
-// Pipes and host streams keep their usual streaming behavior.
-type bufferedFileOutput struct {
+// Separate pipes and host streams keep their usual streaming behavior.
+type bufferedUtilityOutput struct {
 	*bufio.Writer
 	dst   io.Writer
 	lines *ripgrepLines
@@ -44,7 +44,7 @@ func (w *ripgrepLines) Write(p []byte) (int, error) {
 
 // Rust's BufWriter flushes the pending bytes before a write that
 // won't fit. Writes at least as large as its buffer bypass it entirely.
-func (out *bufferedFileOutput) writeRipgrep(value string) error {
+func (out *bufferedUtilityOutput) writeRipgrep(value string) error {
 	if out.lines == nil {
 		out.lines = &ripgrepLines{bufio.NewWriterSize(out.dst, 1024)}
 		out.Writer.Reset(out.lines)
@@ -61,20 +61,45 @@ func (out *bufferedFileOutput) writeRipgrep(value string) error {
 	return writeText(out.Writer, value)
 }
 
-func (out *bufferedFileOutput) Flush() error {
+func (out *bufferedUtilityOutput) Flush() error {
 	if err := out.Writer.Flush(); err != nil || out.lines == nil {
 		return err
 	}
 	return out.lines.Flush()
 }
 
-func bufferFileOutput(command Command, size int) Command {
+// A pipeline stage wraps its inherited descriptors separately even when
+// the surrounding group duplicated one onto the other with 2>&1.
+func inheritedOutput(w io.Writer) *checkedWriter {
+	out, _ := w.(*checkedWriter)
+	for out != nil {
+		stage, ok := out.writer.(stageOutput)
+		if !ok {
+			break
+		}
+		out, _ = stage.writer.(*checkedWriter)
+	}
+	return out
+}
+
+func bufferUtilityOutput(name string, command Command) Command {
+	size := linuxFileBlock
+	if name == "rg" {
+		size = 8 << 10
+	}
 	return func(ctx context.Context, call *Call) error {
 		dst := call.Stdout
 		if outputRedirect(dst) == nil {
-			return command(ctx, call)
+			// sed and rg report errors without flushing stdout. This is
+			// observable on a pipe or in a substitution with merged output.
+			if name != "sed" && name != "rg" {
+				return command(ctx, call)
+			}
+			if out := inheritedOutput(dst); out == nil || out != inheritedOutput(call.Stderr) {
+				return command(ctx, call)
+			}
 		}
-		out := &bufferedFileOutput{Writer: bufio.NewWriterSize(dst, size), dst: dst}
+		out := &bufferedUtilityOutput{Writer: bufio.NewWriterSize(dst, size), dst: dst}
 		call.Stdout = out
 		err := command(ctx, call)
 		call.Stdout = dst
@@ -95,7 +120,7 @@ func outputRedirect(w io.Writer) *redirectWriter {
 			w = out.writer
 		case stageOutput:
 			w = out.writer
-		case *bufferedFileOutput:
+		case *bufferedUtilityOutput:
 			w = out.dst
 		case *redirectWriter:
 			return out

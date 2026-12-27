@@ -83,10 +83,9 @@ func New() *Engine {
 	}
 	// These utilities read inputs as they produce output. A regular file
 	// uses a 4 KiB stdio buffer on the Linux reference, or 8 KiB for rg.
-	for _, name := range []string{"head", "tail", "cut", "nl", "uniq", "sed", "grep", "find"} {
-		engine.Commands[name] = bufferFileOutput(engine.Commands[name], 4<<10)
+	for _, name := range []string{"head", "tail", "cut", "nl", "uniq", "sed", "grep", "find", "rg"} {
+		engine.Commands[name] = bufferUtilityOutput(name, engine.Commands[name])
 	}
-	engine.Commands["rg"] = bufferFileOutput(engine.Commands["rg"], 8<<10)
 	engine.Commands["help"] = engine.help
 	engine.Commands["timeout"] = timeoutCommand
 	return engine

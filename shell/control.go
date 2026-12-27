@@ -157,7 +157,7 @@ func (c *Call) invokeUtility(ctx context.Context, args []string) (int, error) {
 	call.shell, call.Args = child, args
 	// find flushes before -exec. Its child inherits the descriptor and
 	// manages its own output buffering.
-	if out, ok := call.Stdout.(*bufferedFileOutput); ok {
+	if out, ok := call.Stdout.(*bufferedUtilityOutput); ok {
 		if err := out.Flush(); err != nil {
 			return 1, err
 		}

@@ -251,7 +251,7 @@ func (p *findParser) unary(depth int) (findExpression, error) {
 func (p *findParser) print(ctx context.Context, line string) error {
 	// Fail at the offending -print, before a subsequent -delete. Flushing
 	// here would expose a partially filled block to later -size tests.
-	if out, ok := p.call.Stdout.(*bufferedFileOutput); ok && p.deletes {
+	if out, ok := p.call.Stdout.(*bufferedUtilityOutput); ok && p.deletes {
 		w := outputRedirect(out)
 		// Refresh the append offset once per block. Both -exec and
 		// diagnostics flush the block before other writes can intervene.

@@ -111,6 +111,28 @@ func TestLinuxCacheBufferedDiagnostics(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheMergedUtilityDiagnostics(t *testing.T) {
+	for _, script := range []string{
+		"sed -n p a.txt missing 2>&1",
+		"sed -n p a.txt missing b.txt 2>&1 | cat",
+		"sed -n p a.txt missing >&2",
+		"{ sed -n p a.txt missing; echo $?; } 2>&1 | cat",
+		"{ cat a.txt | sed -n p - missing; } 2>&1",
+		"sed -n p a.txt missing 2>&1 | head -n1",
+		"v=$(sed -n p a.txt missing 2>&1); echo \"$v\"",
+		"sed -n p a.txt dir 2>&1",
+		"rg --sort path alpha a.txt missing 2>&1",
+		"rg --sort path alpha a.txt missing 2>&1 | cat",
+		"rg --sort path alpha a.txt missing 2>&1 | head -n1",
+		"grep alpha a.txt missing 2>&1 | cat",
+		"find a.txt missing -print 2>&1 | cat",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheFindBufferedDiagnostics(t *testing.T) {
 	for _, locale := range []string{"C", "C.UTF-8"} {
 		for _, script := range []string{
