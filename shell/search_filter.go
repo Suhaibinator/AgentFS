@@ -37,8 +37,7 @@ func (r *fileRules) add(glob string, fold bool) error {
 	}
 	include := !negate
 	anchored := strings.Contains(pattern, "/")
-	pattern = strings.TrimPrefix(pattern, "/")
-	expr, err := overrideGlob(pattern)
+	expr, err := ripgrepPathGlob(pattern)
 	if err != nil {
 		return fmt.Errorf("error parsing glob '%s': %w", display, err)
 	}
@@ -56,6 +55,19 @@ func (r *fileRules) add(glob string, fold bool) error {
 	r.rules = append(r.rules, fileRule{pattern: re, include: include, dirOnly: dirOnly})
 	r.hasIncludes = r.hasIncludes || include
 	return nil
+}
+
+// Ripgrep validates range endpoints as characters, then matches the path
+// as bytes. Keep the original characters in reversed-range diagnostics.
+func ripgrepPathGlob(pattern string) (string, error) {
+	pattern = strings.TrimPrefix(pattern, "/")
+	encoded := patternBytes(pattern)
+	if len(encoded) != len(pattern) && strings.Contains(pattern, "[") {
+		if _, err := overrideGlob(pattern); err != nil {
+			return "", err
+		}
+	}
+	return overrideGlob(encoded)
 }
 
 // Translate brace alternatives in a single expression. Expanding a product
@@ -119,13 +131,20 @@ func overrideGlob(glob string) (string, error) {
 func (o *textSearch) visible(cwd, name string, dir bool, families [][]ignoreRule) bool {
 	if len(o.globs.rules) != 0 {
 		relative := strings.TrimPrefix(name, strings.TrimSuffix(cwd, "/")+"/")
-		if include, decided := o.globs.decide(relative, dir); decided {
+		if include, decided := o.globs.decide(patternBytes(relative), dir); decided {
 			return include
 		}
 	}
 	whitelist := false
+	var encoded string
 	for _, family := range slices.Backward(families) {
-		if ignored, matched := ignoreDecision(family, name, dir); matched {
+		if len(family) == 0 {
+			continue
+		}
+		if encoded == "" {
+			encoded = patternBytes(name)
+		}
+		if ignored, matched := ignoreDecision(family, encoded, dir); matched {
 			if ignored {
 				return false
 			}

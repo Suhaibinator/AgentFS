@@ -301,6 +301,26 @@ func TestLinuxCacheIgnoreFiles(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheRipgrepGlobBytes(t *testing.T) {
+	for _, script := range []string{
+		"rg --sort path -g '?.out' --files .",
+		"rg --sort path -g '??.out' --files .",
+		"rg --sort path -g '[é].out' --files .",
+		"rg --sort path -g '[é-è].out' --files .",
+		"rg --sort path -g 'é/?.out' --files .",
+		"rg --sort path --glob-case-insensitive -g 'é.OUT' --files .",
+		"echo '?.out' >é/.ignore; rg --sort path --files é",
+		"echo '??.out' >.rgignore; rg --sort path -l alpha .",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "x.out", data: "alpha\n"}, {name: "é.out", data: "alpha\n"}, {name: "É.out", data: "alpha\n"},
+				{name: "é/x.out", data: "alpha\n"}, {name: "é/é.out", data: "alpha\n"},
+			}})
+		})
+	}
+}
+
 func TestLinuxCacheSearchLimits(t *testing.T) {
 	for _, script := range []string{
 		"rg --passthru -nH alpha data", "rg --passthrough -n absent data",

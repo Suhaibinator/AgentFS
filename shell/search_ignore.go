@@ -281,12 +281,9 @@ func splitIgnoreLine(line string, ripgrep bool) (display, pattern string, negate
 func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, error)) []ignoreRule {
 	translate := gitIgnoreGlob
 	if warn != nil {
-		translate = func(line string) (string, error) {
-			return overrideGlob(strings.TrimPrefix(line, "/"))
-		}
-	} else {
-		dir = patternBytes(dir)
+		translate = ripgrepPathGlob
 	}
+	dir = patternBytes(dir)
 	number := 0
 	var rules []ignoreRule
 	for line := range strings.SplitSeq(content, "\n") {

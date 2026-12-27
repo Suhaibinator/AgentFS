@@ -422,7 +422,7 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 	return prefixes, nil
 }
 
-// Git wildcards and C-locale shell patterns operate on bytes. A private-use
+// Git, ripgrep and C-locale shell globs operate on bytes. A private-use
 // rune per non-ASCII byte keeps wildcard width, character classes and case
 // conversions byte-oriented, even when the input contains valid UTF-8.
 func patternBytes(value string) string {
