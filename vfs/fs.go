@@ -425,6 +425,7 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	start, useRemote := v.directoryLayers(a)
 	out := make(map[string]scm.Entry)
 	if useRemote {
+		indexed := f.search != nil
 		overlaySize := len(f.State.Overlay)
 		remote, statErr := v.remoteStat(ctx, a)
 		switch {
@@ -441,9 +442,9 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 		case local.Kind == "":
 			return nil, pathErr("readdir", a, syscall.ENOTDIR)
 		}
-		// Provider callbacks can change the overlay during the read,
-		// including creating its first entry. Recheck before merging.
-		if working && (f.search != nil || len(f.State.Overlay) != overlaySize) {
+		// A provider callback may create the first overlay entry or even
+		// discard the index through a nested read. Recheck the original view.
+		if working && (indexed || len(f.State.Overlay) != overlaySize) {
 			v = f.view(a, true)
 		}
 	} else if local.Kind == "" {

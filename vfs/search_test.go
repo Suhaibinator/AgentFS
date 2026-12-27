@@ -130,9 +130,17 @@ func TestSearchRechecksIndexAfterProviderRead(t *testing.T) {
 	indexed := w.WithSearchIndex()
 	checkDir(t, indexed, mountPath, "base", "seed")
 	source.Provider = &searchReadDirProvider{Provider: source.Provider, onRead: func() {
+		if err := w.Remove(t.Context(), mountPath+"/seed", false); err != nil {
+			t.Fatal(err)
+		}
 		if err := w.WriteFile(t.Context(), mountPath+"/new", nil); err != nil {
 			t.Fatal(err)
 		}
+		// The nested lookup invalidates the index, but the outer ReadDir
+		// still holds the old layers and the overlay size hasn't changed.
+		if _, err := indexed.Stat(t.Context(), mountPath+"/new"); err != nil {
+			t.Fatal(err)
+		}
 	}}
-	checkDir(t, indexed, mountPath, "base", "new", "seed")
+	checkDir(t, indexed, mountPath, "base", "new")
 }
