@@ -918,8 +918,10 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 		case arg == "--oneline":
 			oneLine = true
 			continue
+		case arg == "--" && len(args) == 0:
+			continue
 		case arg == "-n" || arg == "--max-count":
-			if len(args) == 0 {
+			if len(args) == 0 || args[0] == "--" {
 				if arg == "-n" {
 					return r.fatal(128, "error: -n requires an argument\n")
 				}
@@ -935,8 +937,9 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 		default:
 			return fmt.Errorf("unsupported git log argument %q. %s", arg, gitLogUsage)
 		}
-		// Git accepts any negative signed count as unlimited history.
-		count, err := strconv.ParseInt(arg, 10, 32)
+		// Git's decimal parser skips leading C whitespace and requires
+		// the rest to be an integer. Any negative count is unlimited.
+		count, err := strconv.ParseInt(strings.TrimLeft(arg, " \t\n\v\f\r"), 10, 32)
 		if err != nil {
 			return r.fatal(128, "fatal: '%s': not an integer\n", arg)
 		}

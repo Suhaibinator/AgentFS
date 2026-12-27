@@ -42,6 +42,7 @@ func TestLinuxCacheGitStatusAndLog(t *testing.T) {
 		"git log --oneline --max-count=-2 >/dev/null",
 		"git log --oneline -n -1 -n 0",
 		"git log -n", "git log --max-count", "git log -n abc", "git log --max-count=2147483648",
+		"git log -n --", "git log --max-count --", "git log -n '-1 '", "git log -n -2147483649",
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, linuxGit: true, prime: true, script: script})
@@ -57,6 +58,7 @@ func TestLinuxGitNegativeLocalCount(t *testing.T) {
 	for _, args := range [][]string{
 		{"-n", "-1"}, {"-n-5"}, {"--max-count=-2"}, {"--max-count", "-2147483648"},
 		{"-n", "1", "--max-count=-1"}, {"-n", "-1", "-n", "1"},
+		{"-n", " \t-1"}, {"--max-count= -2"}, {"-n-1", "--"}, {"-n", "-0"}, {"-n", " +1"},
 	} {
 		g.compare("local and published history", gitSubjects, append([]string{"log", "--oneline"}, args...)...)
 	}
