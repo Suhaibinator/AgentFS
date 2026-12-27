@@ -40,6 +40,8 @@ func TestLinuxCacheRipgrepLinkedGitMarker(t *testing.T) {
 	for _, script := range []string{
 		"rg --files --sort path dir/dangling/sub",
 		"rm dir/a.txt; rg --files --sort path dir/dangling/sub",
+		"rm dir/a.txt; mkdir -p dir/a.txt/info/exclude; rg --files --sort path dir/dangling",
+		"rm dir/a.txt; mv dir/none/.git dir/none/.gitignore; rg --files --sort path dir/none",
 		directory + "rg --files --sort path dir/dangling/sub",
 		directory + "rg --files --sort path --no-require-git dir/dangling/sub",
 	} {

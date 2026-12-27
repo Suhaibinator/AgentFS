@@ -215,6 +215,77 @@ func TestRipgrepLinkedGitMarkerErrors(t *testing.T) {
 	}
 }
 
+func TestRipgrepInaccessibleIgnoreFiles(t *testing.T) {
+	ctx := t.Context()
+	workspace := syntaxWorkspace(t)
+	writeTestTree(t, workspace, map[string]string{"real/sub/drop": "hit\n", "real/sub/keep": "hit\n"})
+	if err := workspace.Mkdir(ctx, "meta/info", true); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"alias": "real", "real/.git": "../meta", "real/.ignore": "missing", "real/.rgignore": ".rgignore",
+	} {
+		if err := workspace.WriteLink(ctx, name, []byte(target), fs.ModeSymlink|0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"real/.gitignore", "meta/info/exclude"} {
+		if err := workspace.WriteFileMode(ctx, name, []byte("drop\n"), 0200); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, root := range []string{"alias", "real", "alias/sub"} {
+		got, stderr, status := runShellScript(t, workspace, "rg --files --sort path "+root)
+		prefix := strings.TrimSuffix(root, "/sub")
+		if status != 0 || stderr != "" || got != prefix+"/sub/drop\n"+prefix+"/sub/keep\n" {
+			t.Errorf("%s: status %d, stdout %q, stderr %q", root, status, got, stderr)
+		}
+	}
+	// Explicit --ignore-file errors are still reported.
+	got, stderr, status := runShellScript(t, workspace, "rg --files --ignore-file real/.gitignore alias")
+	if status != 2 || got != "" || !strings.Contains(stderr, "real/.gitignore") || !strings.Contains(stderr, "Permission denied") {
+		t.Errorf("explicit file: status %d, stdout %q, stderr %q", status, got, stderr)
+	}
+}
+
+// The provider lists the exclusion file but cannot return its contents.
+type ripgrepMissingExclude struct{ scm.Provider }
+
+func (p ripgrepMissingExclude) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	if name == "meta/info/exclude" {
+		return nil, fs.ErrNotExist
+	}
+	return p.Provider.ReadFile(ctx, repo, commit, name)
+}
+
+func TestRipgrepProviderMissingExclude(t *testing.T) {
+	memory := scm.NewMemory()
+	pin, err := memory.SeedFiles("repo", "main", []scm.Change{
+		{Path: "meta/info/exclude", Data: []byte("drop\n")}, {Path: "real/sub/drop"},
+		{Path: "real/.git", Mode: fs.ModeSymlink | 0777, Data: []byte("../meta")},
+		{Path: "alias", Mode: fs.ModeSymlink | 0777, Data: []byte("real")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := vfs.NewState()
+	state.Cwd = "/repo"
+	state.Mounts["/repo"] = vfs.Mount{Provider: "test", Repository: "repo", Commit: pin}
+	workspace, err := vfs.Open(state, map[string]scm.Provider{"test": ripgrepMissingExclude{memory}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{"alias", "real", "alias/sub"} {
+		var out, stderr bytes.Buffer
+		var reported error
+		ctx := vfs.WithReadErrorHandler(t.Context(), func(err error) { reported = err })
+		status, err := New().Run(ctx, workspace, "rg --files "+root, &out, &stderr)
+		if err != nil || reported != fs.ErrNotExist || status != 2 || out.Len() != 0 || !strings.Contains(stderr.String(), "rg: "+root+":") {
+			t.Errorf("%s: status %d, stdout %q, stderr %q, host %v, error %v", root, status, &out, &stderr, reported, err)
+		}
+	}
+}
+
 type ripgrepDirectoryCounter struct {
 	scm.Provider
 	reads map[string]int
