@@ -11,6 +11,22 @@ import (
 // name leaves existing descriptors open but frees it for a new file.
 type openFiles map[string]*redirectFile
 
+// The final stage of a pipeline can inherit a redirect outside the pipe.
+func outputRedirect(w io.Writer) *redirectWriter {
+	for {
+		switch out := w.(type) {
+		case *checkedWriter:
+			w = out.writer
+		case stageOutput:
+			w = out.writer
+		case *redirectWriter:
+			return out
+		default:
+			return nil
+		}
+	}
+}
+
 func (r *runner) redirectFile(path string) *redirectFile {
 	file := r.files[path]
 	if file == nil {

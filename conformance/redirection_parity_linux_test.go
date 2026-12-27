@@ -62,6 +62,25 @@ func TestLinuxCacheRedirectOutput(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheRedirectCatSameFile(t *testing.T) {
+	for _, script := range []string{
+		"cat a.txt >>a.txt", "cat ./a.txt >>a.txt", "cat -n ./a.txt >>a.txt",
+		"cat <a.txt >>a.txt", "cat a.txt b.txt >>a.txt", "cat a.txt >a.txt",
+		"cat <a.txt >a.txt", "cat dir/link >>a.txt", "cat a.txt >>a.txt 2>diag; cat diag",
+		"{ cat >copy; cat; } <a.txt >>a.txt",
+		"{ read first; cat; } <a.txt >>a.txt",
+		"{ echo start; cat out; echo end; } >out",
+		"{ echo start; cat out; } >out",
+		"{ echo start >out; cat out; } >out",
+		"{ echo start; mv out renamed; cat renamed; } >out",
+		"{ echo start; mv out renamed; echo new >out; cat out; } >out",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script, links: true})
+		})
+	}
+}
+
 func TestLinuxCacheRedirectInput(t *testing.T) {
 	for _, script := range []string{
 		"echo old >f; { echo new >f; cat; } <f",

@@ -219,15 +219,19 @@ func catCommand(ctx context.Context, c *Call) error {
 	if err != nil {
 		return err
 	}
-	if flags == "" {
-		return readTextInputs(ctx, c, args, "cat", func(_ string, r io.Reader) error {
-			_, err := io.Copy(c.Stdout, textContextReader{ctx, r})
-			return err
-		})
-	}
+	output := outputRedirect(c.Stdout)
+	conflict := false
 	lineNumber := 0
 	atLineStart := true
-	return readTextInputs(ctx, c, args, "cat", func(_ string, r io.Reader) error {
+	err = readTextInputs(ctx, c, args, "cat", func(name string, r io.Reader) error {
+		if output != nil && catOverlaps(ctx, c, name, r, output) {
+			conflict = true
+			return reportTextOperand(c, "cat", fmt.Errorf("%s: input file is output file", name))
+		}
+		if flags == "" {
+			_, err := io.Copy(c.Stdout, textContextReader{ctx, r})
+			return err
+		}
 		return textLines(ctx, r, func(line string) error {
 			if atLineStart {
 				lineNumber++
@@ -237,6 +241,31 @@ func catCommand(ctx context.Context, c *Call) error {
 			return writeText(c.Stdout, line)
 		})
 	})
+	if err == nil && conflict {
+		return Exit(1)
+	}
+	return err
+}
+
+// GNU cat rejects copying unread bytes into the same file if the writer
+// would run ahead of the reader. A truncated or exhausted input is safe.
+func catOverlaps(ctx context.Context, c *Call, name string, r io.Reader, output *redirectWriter) bool {
+	if name == "-" {
+		input, ok := c.Stdin.(*fileInput)
+		if !ok || input.file != output.file || input.Len() == 0 {
+			return false
+		}
+		pos, _ := input.Seek(0, io.SeekCurrent)
+		return output.append || int64(output.offset) > pos
+	}
+	if !output.append && output.offset == 0 || output.file.path == "" {
+		return false
+	}
+	if data, ok := r.(*bytes.Buffer); ok && data.Len() == 0 {
+		return false
+	}
+	resolved, _, err := resolveTextPath(ctx, c.FS, name)
+	return err == nil && c.FS.Abs(resolved) == output.file.path
 }
 
 type textContextReader struct {
