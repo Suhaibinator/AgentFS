@@ -92,6 +92,25 @@ func TestLinuxCacheBufferedUtilityOutput(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheUniqBlockOutput(t *testing.T) {
+	// The first two repeated groups produce identical output. When both
+	// become visible before EOF they form a third group in the same file.
+	line := strings.Repeat("a", 8191) + "\n"
+	pair := line + line
+	files := []extraFile{{name: "f", data: pair + "x\n" + pair + "b\n"}}
+	for _, script := range []string{
+		"uniq -d <f >>f; wc -lc <f",
+		"uniq -d f >>f; wc -lc <f",
+		"uniq -cd ./f >>f; wc -lc <f",
+		"uniq -cd - <f >>f; wc -lc <f",
+		"uniq -d f >other; wc -lc <other",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, files: files, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheBufferedDiagnostics(t *testing.T) {
 	for _, command := range []string{
 		"head -n1 a missing", "tail -n1 a missing", "cut -c1 a missing", "nl a missing",

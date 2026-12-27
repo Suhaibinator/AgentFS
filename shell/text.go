@@ -43,7 +43,7 @@ type textOperand struct {
 	name   string
 	reader io.Reader
 	path   string // resolved path for a named file, empty for standard input
-	size   int    // size of a named file
+	data   []byte // contents when the named file was opened
 }
 
 func readTextOperands(ctx context.Context, c *Call, paths []string, command string, read func(textOperand) error, unreadable func(string, error) error) error {
@@ -59,9 +59,8 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 		in := textOperand{name: name}
 		var err error
 		if name != "-" {
-			var data []byte
-			in.path, data, err = readResolvedTextFile(ctx, c.FS, name)
-			in.reader, in.size = bytes.NewBuffer(data), len(data)
+			in.path, in.data, err = readResolvedTextFile(ctx, c.FS, name)
+			in.reader = bytes.NewBuffer(in.data)
 		} else if _, directory := stdin.(directoryInput); directory {
 			err = syscall.EISDIR
 		} else {
@@ -278,7 +277,7 @@ func catOverlaps(stdin io.Reader, in textOperand, output *redirectWriter) bool {
 		pos, _ := input.Seek(0, io.SeekCurrent)
 		return output.append || int64(output.offset) > pos
 	}
-	return in.size > 0 && in.path == output.file.path && (output.append || output.offset > 0)
+	return len(in.data) > 0 && in.path == output.file.path && (output.append || output.offset > 0)
 }
 
 type textContextReader struct {
@@ -496,7 +495,7 @@ const (
 	headReadSize   = 8 << 10
 )
 
-// GNU head, grep and sed pass blocks to fwrite. Its first write and writes that
+// GNU head, grep, sed and uniq pass blocks to fwrite. Its first write and writes that
 // overflow the stdio buffer publish whole blocks, keeping any trailing
 // bytes private. A later write that just fills the buffer stays pending.
 func writeGNUBlock(w io.Writer, block []byte, first bool) error {
@@ -774,7 +773,7 @@ func wcCommand(ctx context.Context, c *Call) error {
 		case in.path == vfs.NullDevice:
 			width = streamWidth
 		default:
-			regularSize += int64(in.size)
+			regularSize += int64(len(in.data))
 		}
 		counts, err := countText(ctx, in.reader, countWords, countChars, env)
 		if err != nil {
@@ -1039,19 +1038,41 @@ func uniqCommand(ctx context.Context, c *Call) error {
 	if len(paths) > 1 {
 		return usageErrorf("expected at most one input file")
 	}
+	firstOutput := true
 	var previous string
 	count := 0
 	flush := func() error {
 		if count == 0 || (count == 1 && strings.ContainsRune(flags, 'd')) || (count > 1 && strings.ContainsRune(flags, 'u')) {
 			return nil
 		}
+		prefix := ""
 		if strings.ContainsRune(flags, 'c') {
-			return writeText(c.Stdout, fmt.Sprintf("%7d %s\n", count, previous))
+			prefix = fmt.Sprintf("%7d ", count)
 		}
-		return writeText(c.Stdout, previous+"\n")
+		if out, ok := c.Stdout.(*bufferedUtilityOutput); ok {
+			// GNU uniq prints the count before passing the complete
+			// record, including its terminator, to fwrite.
+			if prefix != "" {
+				if err := writeText(out, prefix); err != nil {
+					return err
+				}
+				firstOutput = false
+			}
+			err := writeGNUBlock(out, []byte(previous+"\n"), firstOutput)
+			firstOutput = false
+			return err
+		}
+		return writeText(c.Stdout, prefix+previous+"\n")
 	}
-	err = readTextInputs(ctx, c, paths, "uniq", func(_ string, r io.Reader) error {
-		return textLines(ctx, r, func(line string) error {
+	err = readTextOperands(ctx, c, paths, "uniq", func(in textOperand) error {
+		// A named input has its own position but can read blocks
+		// appended to the same file during this invocation.
+		if out := outputRedirect(c.Stdout); out != nil && in.path != "" && in.path == out.file.path {
+			file := out.file.openInput(in.data)
+			defer c.shell.files.closeInput(file)
+			in.reader = file
+		}
+		return textLines(ctx, in.reader, func(line string) error {
 			line = strings.TrimSuffix(line, "\n")
 			if line != previous && count > 0 {
 				if err := flush(); err != nil {
@@ -1063,7 +1084,7 @@ func uniqCommand(ctx context.Context, c *Call) error {
 			count++
 			return nil
 		})
-	})
+	}, nil)
 	if err != nil {
 		return err
 	}
