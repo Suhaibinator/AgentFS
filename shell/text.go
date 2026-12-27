@@ -38,10 +38,19 @@ func textInputs(ctx context.Context, c *Call, paths []string, read func(string, 
 
 // Commands that supply their name report operand errors and keep reading.
 func readTextInputs(ctx context.Context, c *Call, paths []string, command string, read func(string, io.Reader) error) error {
-	return readTextOperands(ctx, c, paths, command, read, nil)
+	return readTextOperands(ctx, c, paths, command, func(in textOperand) error {
+		return read(in.name, in.reader)
+	}, nil)
 }
 
-func readTextOperands(ctx context.Context, c *Call, paths []string, command string, read func(string, io.Reader) error, unreadable func(string, error) error) error {
+type textOperand struct {
+	name   string
+	reader io.Reader
+	path   string // resolved path for a named file, empty for standard input
+	size   int    // size of a named file
+}
+
+func readTextOperands(ctx context.Context, c *Call, paths []string, command string, read func(textOperand) error, unreadable func(string, error) error) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
@@ -51,17 +60,21 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if name == "-" {
+		in := textOperand{name: name}
+		var err error
+		if name != "-" {
+			var data []byte
+			in.path, data, err = readResolvedTextFile(ctx, c.FS, name)
+			in.reader, in.size = bytes.NewBuffer(data), len(data)
+		} else if _, directory := stdin.(directoryInput); directory {
+			err = syscall.EISDIR
+		} else {
 			if stdin == nil {
 				stdin = strings.NewReader("")
 			}
 			stdin = bufio.NewReader(stdin)
-			if err := read(name, stdin); err != nil {
-				return err
-			}
-			continue
+			in.reader = stdin
 		}
-		data, err := readTextFile(ctx, c.FS, name)
 		if err != nil {
 			if command == "" || ctx.Err() != nil {
 				return err
@@ -76,7 +89,7 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 			status = Exit(1)
 			continue
 		}
-		if err := read(name, bytes.NewBuffer(data)); err != nil {
+		if err := read(in); err != nil {
 			return err
 		}
 	}
@@ -223,16 +236,16 @@ func catCommand(ctx context.Context, c *Call) error {
 	conflict := false
 	lineNumber := 0
 	atLineStart := true
-	err = readTextInputs(ctx, c, args, "cat", func(name string, r io.Reader) error {
-		if output != nil && catOverlaps(ctx, c, name, r, output) {
+	err = readTextOperands(ctx, c, args, "cat", func(in textOperand) error {
+		if output != nil && catOverlaps(c.Stdin, in, output) {
 			conflict = true
-			return reportTextOperand(c, "cat", fmt.Errorf("%s: input file is output file", name))
+			return reportTextOperand(c, "cat", fmt.Errorf("%s: input file is output file", in.name))
 		}
 		if flags == "" {
-			_, err := io.Copy(c.Stdout, textContextReader{ctx, r})
+			_, err := io.Copy(c.Stdout, textContextReader{ctx, in.reader})
 			return err
 		}
-		return textLines(ctx, r, func(line string) error {
+		return textLines(ctx, in.reader, func(line string) error {
 			if atLineStart {
 				lineNumber++
 				line = fmt.Sprintf("%6d\t%s", lineNumber, line)
@@ -240,7 +253,7 @@ func catCommand(ctx context.Context, c *Call) error {
 			atLineStart = strings.HasSuffix(line, "\n")
 			return writeText(c.Stdout, line)
 		})
-	})
+	}, nil)
 	if err == nil && conflict {
 		return Exit(1)
 	}
@@ -249,23 +262,16 @@ func catCommand(ctx context.Context, c *Call) error {
 
 // GNU cat rejects copying unread bytes into the same file if the writer
 // would run ahead of the reader. A truncated or exhausted input is safe.
-func catOverlaps(ctx context.Context, c *Call, name string, r io.Reader, output *redirectWriter) bool {
-	if name == "-" {
-		input, ok := c.Stdin.(*fileInput)
+func catOverlaps(stdin io.Reader, in textOperand, output *redirectWriter) bool {
+	if in.name == "-" {
+		input, ok := stdin.(*fileInput)
 		if !ok || input.file != output.file || input.Len() == 0 {
 			return false
 		}
 		pos, _ := input.Seek(0, io.SeekCurrent)
 		return output.append || int64(output.offset) > pos
 	}
-	if !output.append && output.offset == 0 || output.file.path == "" {
-		return false
-	}
-	if data, ok := r.(*bytes.Buffer); ok && data.Len() == 0 {
-		return false
-	}
-	resolved, _, err := resolveTextPath(ctx, c.FS, name)
-	return err == nil && c.FS.Abs(resolved) == output.file.path
+	return in.size > 0 && in.path == output.file.path && (output.append || output.offset > 0)
 }
 
 type textContextReader struct {
@@ -404,7 +410,7 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 			return err
 		}
 		input := c.Stdin
-		var directory bool
+		_, directory := input.(directoryInput)
 		if name != "-" {
 			data, err := readTextFile(ctx, c.FS, name)
 			directory = errors.Is(err, syscall.EISDIR)
@@ -430,6 +436,9 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 			continue
 		}
 		if directory {
+			if name == "-" {
+				name = "standard input"
+			}
 			if err := reportTextOperand(c, command, fmt.Errorf("error reading '%s': Is a directory", name)); err != nil {
 				return err
 			}
@@ -612,8 +621,9 @@ func wcCommand(ctx context.Context, c *Call) error {
 	}
 	countWords := strings.ContainsRune(flags, 'w')
 	countChars := strings.ContainsRune(flags, 'm')
-	err = readTextOperands(ctx, c, paths, "wc", func(name string, r io.Reader) error {
-		counts, err := countText(ctx, r, countWords, countChars, env)
+	err = readTextOperands(ctx, c, paths, "wc", func(in textOperand) error {
+		name := in.name
+		counts, err := countText(ctx, in.reader, countWords, countChars, env)
 		if err != nil {
 			return err
 		}
@@ -624,10 +634,10 @@ func wcCommand(ctx context.Context, c *Call) error {
 			} else {
 				width = streamWidth
 			}
-		case c.FS.Abs(name) == vfs.NullDevice:
+		case in.path == vfs.NullDevice:
 			width = streamWidth
 		default:
-			regularSize += int64(counts.bytes)
+			regularSize += int64(in.size)
 		}
 		total.add(counts)
 		if len(paths) == 0 {
@@ -636,13 +646,17 @@ func wcCommand(ctx context.Context, c *Call) error {
 		rows = append(rows, row{name: name, counts: counts})
 		return nil
 	}, func(name string, readErr error) error {
-		entry, err := c.FS.Stat(ctx, name)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err == nil && entry.Mode.IsDir() {
+		if errors.Is(readErr, syscall.EISDIR) {
 			width = streamWidth
-			rows = append(rows, row{name: name})
+			if len(paths) == 0 {
+				rows = append(rows, row{})
+				name = "'standard input'"
+			} else {
+				rows = append(rows, row{name: name})
+			}
 		}
 		rows = append(rows, row{diagnostic: fileDiagnostic("wc", name, readErr)})
 		return nil

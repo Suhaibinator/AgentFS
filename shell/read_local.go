@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -117,6 +118,12 @@ func readBuiltin(ctx context.Context, c *Call) error {
 		}
 	}
 	line, complete, err := readLine(ctx, c.Stdin, c.shell.limit, raw)
+	if errors.Is(err, syscall.EISDIR) {
+		if err := writeText(c.Stderr, c.bashLocation()+": read: read error: 0: Is a directory\n"); err != nil {
+			return err
+		}
+		return Exit(1)
+	}
 	if err != nil {
 		return err
 	}

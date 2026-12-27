@@ -2,6 +2,25 @@ package conformance
 
 import "testing"
 
+// Reading a directory fails even though the redirect itself succeeded.
+// Tools have different policies for subsequent operands and empty counts.
+func TestLinuxCacheDirectoryInput(t *testing.T) {
+	for _, script := range []string{
+		"old=value; read -r old <dir; echo \"$?/$old\"",
+		"{ read line; cat; echo done; } <dir",
+		"cat -n <dir", "cat - b.txt - <dir", "cat <dir | wc -c",
+		"cut -f 1 <dir", "nl - - <dir",
+		"head <dir", "head -n 0 <dir", "head -n 1 - b.txt <dir",
+		"tail <dir", "tail -n 0 <dir", "tail -n +1 - b.txt <dir",
+		"wc <dir", "wc -c <dir", "wc -l - <dir", "wc - a.txt <dir",
+		"wc - dir <dir", "wc - - <dir",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}
+
 // Bash applies field splitting and filename expansion to redirect words.
 // The portable /bin/sh comparisons quote paths that must stay literal.
 func TestLinuxCacheBashRedirectWords(t *testing.T) {
