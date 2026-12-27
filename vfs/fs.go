@@ -154,19 +154,15 @@ type view struct {
 func (f *FS) view(p string, working bool) view {
 	root, m, _ := f.MountFor(p)
 	v := view{fs: f, root: root, mount: m}
-	if idx := f.search; working && idx != nil {
-		layers := idx.byRoot[root]
-		if layers == nil {
-			layers = idx.overlay
+	if working && f.search != nil {
+		if f.search.version != f.State.directoryVersion {
+			f.search = newSearchIndex(f.State)
 		}
-		// A host callback can edit the workspace mid-search. Flushing
-		// buffered writes can also add an overlay entry without a clock tick.
-		if idx.clock == f.State.ModificationClock && idx.overlaySize == len(f.State.Overlay) &&
-			len(layers) == len(f.State.Pending[root])+len(idx.overlay) {
-			v.layers = layers
-			return v
+		v.layers = f.search.byRoot[root]
+		if v.layers == nil {
+			v.layers = f.search.overlay
 		}
-		f.search = nil
+		return v
 	}
 	for _, commit := range f.State.Pending[root] {
 		v.layers = append(v.layers, layer{nodes: commit.Changes})
@@ -425,8 +421,7 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	start, useRemote := v.directoryLayers(a)
 	out := make(map[string]scm.Entry)
 	if useRemote {
-		indexed := f.search != nil
-		overlaySize := len(f.State.Overlay)
+		version := f.State.directoryVersion
 		remote, statErr := v.remoteStat(ctx, a)
 		switch {
 		case statErr == nil && remote.Mode.IsDir():
@@ -442,9 +437,9 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 		case local.Kind == "":
 			return nil, pathErr("readdir", a, syscall.ENOTDIR)
 		}
-		// A provider callback may create the first overlay entry or even
-		// discard the index through a nested read. Recheck the original view.
-		if working && (indexed || len(f.State.Overlay) != overlaySize) {
+		// A provider callback can change the layer maps and perform a
+		// nested read. Compare with the version this listing started on.
+		if working && version != f.State.directoryVersion {
 			v = f.view(a, true)
 		}
 	} else if local.Kind == "" {

@@ -51,37 +51,40 @@ func (f *FS) SearchPreparation() func(context.Context, string) error {
 }
 
 type searchIndex struct {
-	clock       int64
-	overlaySize int
-	overlay     []layer
-	byRoot      map[string][]layer
+	version *directoryVersion
+	overlay []layer
+	byRoot  map[string][]layer
 }
 
 // WithSearchIndex returns a read-only view for one recursive search. It
-// shares live buffers and State with f. Edits through the FS during a
-// synchronous host callback invalidate the index. Use it on one goroutine
-// and discard it before editing State maps directly.
+// shares live buffers and State with f. Use it on one goroutine. Edits
+// through the FS during a host callback invalidate the index automatically.
+// For direct map edits during the search, call State.InvalidateSearchIndexes.
 func (f *FS) WithSearchIndex() *FS {
 	if len(f.State.Overlay) == 0 && len(f.State.Pending) == 0 {
 		return f
 	}
 	indexed := *f
-	indexed.search = &searchIndex{
-		clock:       f.State.ModificationClock,
-		overlaySize: len(f.State.Overlay),
-		byRoot:      make(map[string][]layer, len(f.State.Pending)),
+	indexed.search = newSearchIndex(f.State)
+	return &indexed
+}
+
+func newSearchIndex(s *State) *searchIndex {
+	idx := &searchIndex{version: s.directoryVersion}
+	if len(s.Overlay) != 0 {
+		idx.overlay = []layer{{nodes: s.Overlay, index: new(layerIndex)}}
 	}
-	if len(f.State.Overlay) != 0 {
-		indexed.search.overlay = []layer{{nodes: f.State.Overlay, index: new(layerIndex)}}
+	if len(s.Pending) != 0 {
+		idx.byRoot = make(map[string][]layer, len(s.Pending))
 	}
-	for root, commits := range f.State.Pending {
+	for root, commits := range s.Pending {
 		layers := make([]layer, 0, len(commits)+1)
 		for _, commit := range commits {
 			layers = append(layers, layer{nodes: commit.Changes, index: new(layerIndex)})
 		}
-		indexed.search.byRoot[root] = append(layers, indexed.search.overlay...)
+		idx.byRoot[root] = append(layers, idx.overlay...)
 	}
-	return &indexed
+	return idx
 }
 
 // Keep just one path per edit, even when a path implies many directories.

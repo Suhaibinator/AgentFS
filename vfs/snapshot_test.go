@@ -86,8 +86,16 @@ func TestSnapshotRoundTripsEveryField(t *testing.T) {
 	if !reflect.DeepEqual(restored, s) {
 		t.Fatalf("restored state differs:\n got %#v\nwant %#v", restored, s)
 	}
-	// Every field of the Go state has a counterpart in the schema.
-	fields := reflect.TypeFor[State]().NumField()
+	// Only the transient directory version is local to a worker.
+	if restored.directoryVersion == nil || restored.directoryVersion == s.directoryVersion {
+		t.Fatal("restored state must have a fresh directory version")
+	}
+	fields := 0
+	for field := range reflect.TypeFor[State]().Fields() {
+		if field.IsExported() || field.Name != "directoryVersion" {
+			fields++
+		}
+	}
 	if got := (&statepb.State{}).ProtoReflect().Descriptor().Fields().Len(); got != fields {
 		t.Fatalf("schema has %d fields for the %d of State", got, fields)
 	}

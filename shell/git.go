@@ -681,6 +681,7 @@ func (r gitRepo) commit(ctx context.Context, message string) error {
 		return err
 	}
 	id := fmt.Sprintf("%x", sha256.Sum256(encoded))
+	state.InvalidateSearchIndexes()
 	if state.Pending == nil {
 		state.Pending = make(map[string][]vfs.LocalCommit)
 	}
@@ -725,6 +726,7 @@ func (r gitRepo) push(ctx context.Context) error {
 			return err
 		}
 		r.mount.Commit = next
+		state.InvalidateSearchIndexes()
 		state.Mounts[r.root] = r.mount
 		state.Pending[r.root] = pending[1:]
 		if len(pending) == 1 {
