@@ -125,7 +125,7 @@ func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, 
 	// protect the assigned value from field splitting and globbing.
 	var value strings.Builder
 	positional := false
-	if err := e.expandParts(ctx, p.operand, false, false, true, func(part expandedPart) error {
+	if err := e.expandParts(ctx, p.operand, false, false, false, func(part expandedPart) error {
 		if len(part.text) > maxExpansionBytes-value.Len() {
 			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 		}
@@ -197,7 +197,7 @@ func (e *expansion) transformParameter(ctx context.Context, p *parameterExpansio
 	case p.slice != nil:
 		return e.parameterSlice(ctx, p.slice, value)
 	case p.replace != nil:
-		pattern, err := e.expandFields(ctx, p.replace.pattern, false, true)
+		pattern, err := e.expandFields(ctx, p.replace.pattern, patternField)
 		if err != nil {
 			return "", err
 		}
@@ -211,7 +211,7 @@ func (e *expansion) transformParameter(ctx context.Context, p *parameterExpansio
 			With: env.bind("replacement", replacement[0].value),
 		}
 	default:
-		pattern, err := e.expandFields(ctx, p.operand, false, true)
+		pattern, err := e.expandFields(ctx, p.operand, patternField)
 		if err != nil {
 			return "", err
 		}

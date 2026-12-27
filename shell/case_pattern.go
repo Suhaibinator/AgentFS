@@ -11,7 +11,7 @@ import (
 // caseMatch matches a shell pattern against a string. Unlike filename
 // expansion, wildcards can match slash and leading dot.
 func (e *expansion) caseMatch(ctx context.Context, w word, subject string) (bool, error) {
-	fields, err := e.expandFields(ctx, w, false, true)
+	fields, err := e.expandFields(ctx, w, patternField)
 	if err != nil {
 		return false, err
 	}

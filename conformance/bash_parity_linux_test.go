@@ -47,6 +47,9 @@ func TestLinuxCacheBashFields(t *testing.T) {
 	for _, script := range []string{
 		`f() { IFS=:; a="$@"; b="$*"; c=$@; d=$*; echo "$a/$b/$c/$d"; }; f a b`,
 		`f() { IFS=; a="$@"; b="$*"; c=$@; d=$*; echo "$a/$b/$c/$d"; }; f a b`,
+		`f() { IFS=; a=$*; local b=$* c="$*"; export d=x$*y e="x$*y"; printf '<%s>' "$a" "$b" "$c" "$d" "$e"; }; f a '' b; f 'a b' c`,
+		`f() { IFS=; local x; r=1; a=${q:-$*} b=${q:-"$*"} c="${q:-$*}" d=${r:+$*} e=${x:=$*}; printf '<%s>' "$a" "$b" "$c" "$d" "$e" "$x"; }; f a '' b; f '' ''`,
+		`g() { printf '<%s>' "$a" "$b"; }; f() { IFS=; local x; a=${x:-$*} b=$* g; echo "${x:=${q:-$*}}/$x"; }; f a b; f '' ''`,
 		`f() { IFS=:; local a="$@" b="$*"; echo "$a/$b"; }; f a b`,
 		`f() { IFS=:; echo "${x:="$@"}"; echo "$x"; }; f a b`,
 		`f() { IFS=:; printf '<%s>' ${x:=$@} "${y:=$@}" ${z:="$*"}; echo "/$x/$y/$z"; }; f a '' b`,

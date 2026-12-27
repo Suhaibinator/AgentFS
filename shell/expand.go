@@ -121,14 +121,27 @@ func assignment(w word) (string, word, bool) {
 	return name, result, true
 }
 
+type fieldMode uint8
+
+const (
+	scalarField fieldMode = iota
+	splitFields
+	patternField
+	declarationField
+)
+
 func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, error) {
-	return e.expandFields(ctx, w, split, false)
+	if split {
+		return e.expandFields(ctx, w, splitFields)
+	}
+	return e.expandFields(ctx, w, scalarField)
 }
 
-func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern bool) ([]field, error) {
+func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([]field, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	split, casePattern := mode == splitFields, mode == patternField
 	var fields []field
 	var value, pattern strings.Builder
 	ifs := e.ifs()
@@ -196,7 +209,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 		}
 		return nil
 	}
-	if err := e.expandParts(ctx, w, split, false, false, func(part expandedPart) error {
+	if err := e.expandParts(ctx, w, split, false, mode == declarationField, func(part expandedPart) error {
 		positional = positional || part.positional
 		if part.startsArgument {
 			switch {
@@ -260,7 +273,7 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 			}
 			continue
 		}
-		s, err := e.expandPiece(ctx, p)
+		s, err := e.expandPiece(ctx, p, operand && !partQuoted)
 		if err != nil {
 			return err
 		}
@@ -315,7 +328,7 @@ func opensQuotedAt(w word, i int) bool {
 	return next.quoted && next.variable && next.value == "@"
 }
 
-func (e *expansion) expandPiece(ctx context.Context, p piece) (string, error) {
+func (e *expansion) expandPiece(ctx context.Context, p piece, unquotedOperand bool) (string, error) {
 	switch {
 	case p.arithmetic != nil:
 		return e.expandArithmetic(ctx, p.arithmetic)
@@ -327,6 +340,12 @@ func (e *expansion) expandPiece(ctx context.Context, p piece) (string, error) {
 		e.status, e.substitutionStatus, e.didSubstitute = status, status, true
 		return strings.TrimRight(strings.ReplaceAll(output, "\x00", ""), "\n"), nil
 	case p.variable:
+		// With empty IFS, a declaration or selected default word
+		// turns unquoted $* into a space-separated list. Ordinary
+		// assignments and quoted $* use the empty separator.
+		if unquotedOperand && p.value == "*" && e.ifs() == "" {
+			return strings.Join(e.positionals, " "), nil
+		}
 		return e.parameter(p.value)
 	case p.tilde:
 		if value, ok := e.assigned["HOME"]; ok {

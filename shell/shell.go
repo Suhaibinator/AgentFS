@@ -296,9 +296,9 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 	commandWord := false
 	for index, w := range command.words {
 		if command.declarations[index] {
-			// An assignment operand of export expands as an assignment
-			// does: to one field, without pathname expansion.
-			fields, err := expansion.fields(ctx, w, false)
+			// Both export and local expand each assignment operand to
+			// one field without pathname expansion.
+			fields, err := expansion.expandFields(ctx, w, declarationField)
 			if err != nil {
 				return expansionFailure(call, err)
 			}
