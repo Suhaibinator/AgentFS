@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"syscall"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 )
@@ -110,41 +111,25 @@ func remove(ctx context.Context, c *Call) error {
 				}
 				return errors.New("cannot remove '': No such file or directory")
 			}
-			leaf := path.Base(strings.TrimRight(name, "/"))
-			if leaf == "." || leaf == ".." {
-				refused = true
-				if err := writeText(c.Stderr, fmt.Sprintf("rm: refusing to remove '.' or '..' directory: skipping %q\n", name)); err != nil {
-					return err
-				}
-				continue
-			}
 			entry, err := c.FS.Stat(ctx, name)
-			if options['f'] && errors.Is(err, fs.ErrNotExist) {
-				absolute := c.FS.Abs(name)
-				var pathError *fs.PathError
-				if errors.As(err, &pathError) && pathError.Path != absolute {
-					continue // A component removed by ".." was missing.
-				}
-				for dir := path.Dir(absolute); dir != "/"; dir = path.Dir(dir) {
-					parent, err := c.FS.Stat(ctx, dir)
-					if errors.Is(err, fs.ErrNotExist) {
-						continue
-					}
-					if err != nil {
-						return err
-					}
-					if !parent.Mode.IsDir() {
-						return fmt.Errorf("cannot remove %q: %q is not a directory", name, dir)
-					}
-					break
-				}
+			// GNU rm -f treats both a missing path and one blocked by a
+			// non-directory as absent. Never retry the cleaned path: a
+			// failed lookup before ".." can hide a real file after it.
+			if options['f'] && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
 				continue
 			}
 			if err != nil {
 				return err
 			}
 			if entry.Mode.IsDir() && !recursive {
-				return fmt.Errorf("cannot remove %q without -r: is a directory", name)
+				return fmt.Errorf("cannot remove '%s': Is a directory", name)
+			}
+			if leaf := path.Base(name); leaf == "." || leaf == ".." {
+				refused = true
+				if err := writeText(c.Stderr, fmt.Sprintf("rm: refusing to remove '.' or '..' directory: skipping '%s'\n", name)); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := c.FS.Remove(ctx, name, recursive); err != nil {
 				return err

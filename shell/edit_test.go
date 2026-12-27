@@ -134,14 +134,17 @@ func TestEditPathOperandsAndCopyPermissions(t *testing.T) {
 		{"cp", []string{"/project/a.txt/", "/project/copied"}},
 		{"cp", []string{"/project/a.txt", "/project/missing/../copied"}},
 		{"mv", []string{"/project/a.txt/", "/project/moved"}},
-		{"rm", []string{"-f", "/project/a.txt/"}},
-		{"rm", []string{"-f", "/project/a.txt/missing"}},
+		{"rm", []string{"/project/a.txt/"}},
+		{"rm", []string{"/project/a.txt/missing"}},
 		{"mkdir", []string{"-p", "/project/a.txt/../new"}},
 		{"apply_patch", []string{"*** Begin Patch\n*** Add File: /project/a.txt/../new\n+new\n*** End Patch"}},
 	} {
 		if err := run(test.command, test.args...); err == nil {
 			t.Errorf("%s %q succeeded", test.command, test.args)
 		}
+	}
+	if err := run("rm", "-f", "/project/a.txt/", "/project/a.txt/missing", "/project/a.txt/../a.txt"); err != nil {
+		t.Errorf("rm -f through non-directory: %v", err)
 	}
 	if contents, err := filesystem.ReadFile(ctx, "/project/a.txt"); err != nil || string(contents) != "executable" {
 		t.Fatalf("copy contents after failed commands = %q, error = %v", contents, err)
@@ -221,7 +224,8 @@ func TestRemoveSkipsDotOperands(t *testing.T) {
 	}
 	writeTestTree(t, workspace, map[string]string{"/w/.hidden": "h\n", "/w/visible": "v\n", "/w/.dir/x": "x\n"})
 	stdout, stderr, status := runShellScript(t, workspace, "cd /w; rm -rf .*; echo $?; ls -a; rm ./..; echo $?")
-	if status != 0 || stdout != "1\n.\n..\nvisible\n1\n" || strings.Count(stderr, "refusing to remove") != 3 {
+	if status != 0 || stdout != "1\n.\n..\nvisible\n1\n" ||
+		strings.Count(stderr, "refusing to remove") != 2 || !strings.HasSuffix(stderr, "rm: cannot remove './..': Is a directory\n") {
 		t.Fatalf("status %d, stdout %q, stderr %q", status, stdout, stderr)
 	}
 }
