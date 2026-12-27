@@ -22,16 +22,52 @@ func (e *expansion) caseMatch(ctx context.Context, w word, subject string) (bool
 		return pattern == subject, nil
 	}
 	utf8Locale := e.utf8Locale()
-	if !utf8Locale {
-		pattern = patternBytes(pattern)
-		subject = patternBytes(subject)
-	}
-	matcher := compileShellPattern(pattern, utf8Locale)
+	matcher := e.budget.casePattern(pattern, utf8Locale)
 	if matcher == nil {
 		return false, ctx.Err()
 	}
+	if !utf8Locale {
+		subject = patternBytes(subject)
+	}
 	matched := matcher.MatchReader(caseSubject{ctx, strings.NewReader(subject)})
 	return matched, ctx.Err()
+}
+
+const (
+	maxCachedCasePatterns     = 16
+	maxCachedCasePatternBytes = 256
+	maxCachedCaseRegexpBytes  = 16 << 10
+)
+
+type casePatternKey struct {
+	pattern    string
+	utf8Locale bool
+}
+
+// Cache only the compiled matcher. Expansion, including any command
+// substitutions, still runs for every case arm and [[ ]] comparison.
+func (b *stepBudget) casePattern(pattern string, utf8Locale bool) *shellPattern {
+	key := casePatternKey{pattern, utf8Locale}
+	cacheable := b != nil && len(pattern) <= maxCachedCasePatternBytes
+	if cacheable {
+		if matcher := b.casePatterns[key]; matcher != nil {
+			return matcher
+		}
+	}
+	if !utf8Locale {
+		pattern = patternBytes(pattern)
+	}
+	matcher := compileShellPattern(pattern, utf8Locale)
+	// A short POSIX class can expand to thousands of Unicode ranges.
+	if cacheable && matcher != nil && len(matcher.String()) <= maxCachedCaseRegexpBytes {
+		if b.casePatterns == nil {
+			b.casePatterns = make(map[casePatternKey]*shellPattern)
+		} else if len(b.casePatterns) == maxCachedCasePatterns {
+			clear(b.casePatterns)
+		}
+		b.casePatterns[key] = matcher
+	}
+	return matcher
 }
 
 type caseSubject struct {

@@ -33,8 +33,8 @@ type parameterFailure string
 func (e parameterFailure) Error() string { return string(e) }
 
 func (e *expansion) expansionStep(ctx context.Context) error {
-	if e.step != nil {
-		return e.step(ctx)
+	if e.budget != nil {
+		return e.budget.take(ctx)
 	}
 	return ctx.Err()
 }
