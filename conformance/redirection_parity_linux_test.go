@@ -97,13 +97,19 @@ func TestLinuxCacheUniqBlockOutput(t *testing.T) {
 	// become visible before EOF they form a third group in the same file.
 	line := strings.Repeat("a", 8191) + "\n"
 	pair := line + line
-	files := []extraFile{{name: "f", data: pair + "x\n" + pair + "b\n"}}
+	files := []extraFile{
+		{name: "f", data: pair + "x\n" + pair + "b\n"},
+		{name: "plain", data: "b\n" + strings.Repeat("a", 4094) + "\n"},
+	}
 	for _, script := range []string{
 		"uniq -d <f >>f; wc -lc <f",
 		"uniq -d f >>f; wc -lc <f",
 		"uniq -cd ./f >>f; wc -lc <f",
 		"uniq -cd - <f >>f; wc -lc <f",
 		"uniq -d f >other; wc -lc <other",
+		// Plain uniq prints the first distinct line before reading ahead.
+		"uniq <plain >>plain; wc -lc <plain",
+		"uniq plain >>plain; wc -lc <plain",
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, files: files, script: script})

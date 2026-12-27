@@ -1074,19 +1074,26 @@ func uniqCommand(ctx context.Context, c *Call) error {
 		}
 		return textLines(ctx, in.reader, func(line string) error {
 			line = strings.TrimSuffix(line, "\n")
-			if line != previous && count > 0 {
+			if count > 0 && line == previous {
+				count++
+				return nil
+			}
+			if flags != "" {
 				if err := flush(); err != nil {
 					return err
 				}
-				count = 0
 			}
-			previous = line
-			count++
+			previous, count = line, 1
+			// Plain uniq can emit the first member of each run at once.
+			// The other modes need its count before deciding what to print.
+			if flags == "" {
+				return flush()
+			}
 			return nil
 		})
 	}, nil)
-	if err != nil {
-		return err
+	if err == nil && flags != "" {
+		err = flush()
 	}
-	return flush()
+	return err
 }
