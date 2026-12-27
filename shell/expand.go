@@ -135,10 +135,14 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 	byteMode := split && !e.utf8Locale()
 	present, glob := false, false
 	pendingWhitespace := false
+	positional, leadingEmpty := false, false
 	flush := func(keepEmpty bool) {
 		// An explicit empty quote contributes a field even if the next
 		// expansion starts or ends with IFS whitespace.
 		if present || keepEmpty {
+			if len(fields) == 0 && !present && pendingWhitespace {
+				leadingEmpty = true
+			}
 			fields = append(fields, field{value.String(), pattern.String(), glob})
 		}
 		value.Reset()
@@ -193,6 +197,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 		return nil
 	}
 	if err := e.expandParts(ctx, w, split, false, false, func(part expandedPart) error {
+		positional = positional || part.positional
 		if part.startsArgument {
 			switch {
 			case part.quoted || ifs == "":
@@ -212,12 +217,19 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 		return nil, err
 	}
 	flush(!split)
+	// With positional expansion Bash consumes leading IFS whitespace
+	// together with a following delimiter. Scalar variables retain the
+	// empty field, and an explicit empty quote always survives.
+	if positional && leadingEmpty {
+		fields = fields[1:]
+	}
 	return fields, nil
 }
 
 type expandedPart struct {
 	text                             string
 	quoted, expanded, startsArgument bool
+	positional                       bool
 }
 
 func (p piece) isExpansion() bool {
@@ -231,10 +243,8 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 	for index, p := range w {
 		partQuoted := quoted || p.quoted
 		if split && p.variable && (p.value == "@" || p.value == "*" && !partQuoted) {
-			for i, arg := range e.positionals {
-				if err := emit(expandedPart{arg, partQuoted, true, i > 0}); err != nil {
-					return err
-				}
+			if err := e.expandPositionals(p.value, partQuoted, operand, emit); err != nil {
+				return err
 			}
 			continue
 		}
@@ -254,7 +264,42 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 		if err != nil {
 			return err
 		}
-		if err := emit(expandedPart{s, partQuoted || p.tilde, operand || p.isExpansion(), false}); err != nil {
+		if err := emit(expandedPart{
+			text: s, quoted: partQuoted || p.tilde, expanded: operand || p.isExpansion(),
+			positional: p.variable && p.value == "@" && (!partQuoted || len(e.positionals) != 0),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *expansion) expandPositionals(name string, quoted, operand bool, emit func(expandedPart) error) error {
+	part := expandedPart{quoted: quoted, expanded: true, positional: name == "@" || !operand}
+	if len(e.positionals) == 0 {
+		if !part.positional || operand && quoted {
+			return nil
+		}
+		// Preserve positional splitting for surrounding expansions
+		// without contributing an empty field.
+		part.quoted = false
+		return emit(part)
+	}
+	// An unquoted $@ inside a default or alternate operand protects
+	// each argument when IFS starts with a non-space. Bash joins the
+	// arguments with spaces before splitting the expanded operand.
+	if operand && name == "@" && !quoted {
+		if ifs := e.ifs(); ifs != "" && ifs[0] != ' ' {
+			part.quoted = true
+			if !strings.Contains(ifs, " ") {
+				part.text = strings.Join(e.positionals, " ")
+				return emit(part)
+			}
+		}
+	}
+	for i, arg := range e.positionals {
+		part.text, part.startsArgument = arg, i > 0
+		if err := emit(part); err != nil {
 			return err
 		}
 	}

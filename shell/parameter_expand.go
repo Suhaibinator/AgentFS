@@ -93,7 +93,7 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 		if !missing {
 			return emitValue(value)
 		}
-		return e.assignParameter(ctx, p, emitValue)
+		return e.assignParameter(ctx, p, quoted, emit)
 	case syntax.ErrorUnset, syntax.ErrorUnsetOrNull:
 		if !missing {
 			return emitValue(value)
@@ -119,22 +119,24 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	return e.expandParts(ctx, p.operand, split, quoted, true, emit)
 }
 
-func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, emitValue func(string) error) error {
+func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, quoted bool, emit func(expandedPart) error) error {
 	// Expand the operand once as a scalar assignment, including the distinct
 	// separators for $@ and $*. Only quotes around the whole expansion
 	// protect the assigned value from field splitting and globbing.
 	var value strings.Builder
+	positional := false
 	if err := e.expandParts(ctx, p.operand, false, false, true, func(part expandedPart) error {
 		if len(part.text) > maxExpansionBytes-value.Len() {
 			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 		}
 		value.WriteString(part.text)
+		positional = positional || part.positional
 		return nil
 	}); err != nil {
 		return err
 	}
 	name, result := p.name, value.String()
-	if err := emitValue(result); err != nil {
+	if err := emit(expandedPart{text: result, quoted: quoted, expanded: true, positional: positional}); err != nil {
 		return err
 	}
 	// A ${name:=word} expansion assigns in the current shell even while
