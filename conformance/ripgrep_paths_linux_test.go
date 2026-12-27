@@ -154,3 +154,23 @@ func TestLinuxRipgrepIgnoreDiagnosticsOutsideRepository(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxCacheRipgrepUnrestrictedLimit(t *testing.T) {
+	for _, script := range []string{
+		"rg -uuuu alpha a.txt",
+		"rg --unrestricted -u --ignore -uu alpha a.txt",
+		"rg -uu --unrestricted --unrestricted alpha a.txt",
+		"rg -uuu --unrestricted=s",
+		"rg -uuu -u=s",
+		"rg -uuuuY",
+		"rg -uuuYuu",
+		"rg --help -uuuu",
+		"echo -u | rg -uuu -e -u",
+		"echo -u | rg -uuu -- -u",
+		"echo alpha >./-u; rg -uuu -- alpha -u",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}

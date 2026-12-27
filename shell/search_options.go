@@ -105,6 +105,10 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			break
 		}
 		if strings.HasPrefix(arg, "--") {
+			// The fourth occurrence fails before any attached value is checked.
+			if ripgrep && options.unrestricted == 3 && long == "--unrestricted" {
+				return options, tooManyUnrestricted(long)
+			}
 			if ripgrep && (arg == "--passthru" || arg == "--passthrough") {
 				options.passthru = true
 				options.before, options.after, contextLines = -1, -1, -1
@@ -145,6 +149,9 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 					return options, fmt.Errorf("unrecognized flag -%c", flag)
 				}
 				return options, fmt.Errorf("invalid option -- '%c'\n%s", flag, grepUsage)
+			}
+			if flag == 'u' && options.unrestricted == 3 {
+				return options, tooManyUnrestricted("-u")
 			}
 			options.setShort(flag, ripgrep)
 		}
@@ -504,6 +511,10 @@ var ripgrepValueFlags = map[string]byte{
 	"--type-add": 'a', "--type-clear": 'y',
 	"--path-separator": '/', "--field-match-separator": '=', "--field-context-separator": '-',
 	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K', "--colors": 'k',
+}
+
+func tooManyUnrestricted(name string) error {
+	return fmt.Errorf("error parsing flag %s: flag can only be repeated up to 3 times", name)
 }
 
 func missingSearchValue(name string, rg bool) error {
