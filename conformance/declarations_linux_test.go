@@ -26,3 +26,19 @@ func TestLinuxCacheBashExport(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheBashLocalFailures(t *testing.T) {
+	for _, script := range []string{
+		`local x=1; echo "$?/$x"`,
+		`v=outer; f() { local v=inner 1bad a=ok; echo "$?/$v/$a"; }; f; echo "$v/$a"`,
+		`f() { local 1x=oops "bad name" valid=value; echo "$?/$valid"; }; f`,
+		`f() { local -- bad=1 1oops; echo "$?/$bad"; }; f`,
+		`f() { local 1oops ok=1 2>diag; echo "$?/$ok"; }; f; cat diag`,
+		`v=outer; f() { local v=inner >missing/out; echo "$?/$v"; }; f; echo "$v"`,
+		`set -e; f() { local v=inner 1bad; echo unreachable; }; f; echo unreachable`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}

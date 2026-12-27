@@ -40,12 +40,17 @@ func (r *runner) restoreVariables(saved map[string]savedVariable) {
 }
 
 func localBuiltin(_ context.Context, c *Call) error {
-	if c.shell.locals == nil {
-		return usageErrorf("only available in a function")
+	if c.shell == nil || c.shell.locals == nil {
+		if err := writeText(c.Stderr, c.bashLocation()+": local: can only be used in a function\n"); err != nil {
+			return err
+		}
+		return Exit(1)
 	}
 	args := c.Args
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
+	} else if len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		return usageErrorf("unsupported option %q", args[0])
 	}
 	env := c.FS.State.Env
 	if len(args) == 0 {
@@ -56,14 +61,18 @@ func localBuiltin(_ context.Context, c *Call) error {
 		}
 		return nil
 	}
-	for _, arg := range args {
-		name, _, _ := strings.Cut(arg, "=")
-		if !validName(name) {
-			return usageErrorf("%q is not a valid variable name", name)
-		}
-	}
+	// A bad identifier sets the status but leaves the valid declarations
+	// on either side of it in effect for the rest of the function.
+	var status error
 	for _, arg := range args {
 		name, value, assigned := strings.Cut(arg, "=")
+		if !validName(name) {
+			if err := c.invalidIdentifier("local", arg); err != nil {
+				return err
+			}
+			status = Exit(1)
+			continue
+		}
 		if _, declared := c.shell.locals[name]; !declared {
 			if outside, prefixed := c.temporaryAssignments[name]; prefixed {
 				c.shell.locals[name] = outside
@@ -85,7 +94,7 @@ func localBuiltin(_ context.Context, c *Call) error {
 		}
 		delete(c.temporaryAssignments, name)
 	}
-	return nil
+	return status
 }
 
 func readBuiltin(ctx context.Context, c *Call) error {
