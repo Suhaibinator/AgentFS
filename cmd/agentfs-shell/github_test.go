@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Suhaibinator/AgentFS/internal/fakegithub"
+	"github.com/Suhaibinator/AgentFS/internal/searchscope"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/github"
 	"github.com/Suhaibinator/AgentFS/scm/snapshot"
@@ -110,6 +113,72 @@ func TestGitHubMount(t *testing.T) {
 	realMain(context.Background(), []string{"--state", state, "--mount", "/local=" + dir}, strings.NewReader(""), &stdout, &stderr, true)
 	if want := "AgentFS shell: mounted /hello -> github.com/octo/hello@trunk (read-only), /local (from " + dir + "); state in "; !strings.HasPrefix(stderr.String(), want) {
 		t.Fatalf("banner %q, want prefix %q", stderr.String(), want)
+	}
+}
+
+type gitHubSearchRecorder struct {
+	scm.Provider
+	searches [][4]string
+	ordinary int
+	denied   string
+}
+
+func (p *gitHubSearchRecorder) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	p.ordinary++
+	return p.Provider.ReadFile(ctx, repo, commit, name)
+}
+
+func (p *gitHubSearchRecorder) ReadFileForSearch(ctx context.Context, repo, commit, name string, literal searchscope.Literal) ([]byte, error) {
+	p.searches = append(p.searches, [4]string{repo, commit, name, string(literal)})
+	if name == p.denied {
+		return nil, fs.ErrPermission
+	}
+	data, err := p.Provider.ReadFile(ctx, repo, commit, name)
+	if err == nil && literal.Excludes(data) {
+		return nil, nil
+	}
+	return data, err
+}
+
+func TestGitHubSearchFileReads(t *testing.T) {
+	f := useFakeGitHub(t)
+	var diag bytes.Buffer
+	ws, err := openWorkspace(t.Context(), statePath(t), []mountSpec{{"/hello", gitHubPrefix + helloRepo}}, defaultMaxImportBytes, false, &diag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &gitHubSearchRecorder{Provider: ws.github.Provider}
+	ws.github.Provider = reader
+	run := func(code int, stdout, stderr string) {
+		t.Helper()
+		var out bytes.Buffer
+		status, exited, err := ws.run(t.Context(), "rg -lF 'func main' /hello", 0, &out, &diag)
+		if err != nil || exited || status != code || out.String() != stdout || diag.String() != stderr {
+			t.Fatalf("rg: status %d, exited %v, error %v, stdout %q, stderr %q", status, exited, err, &out, &diag)
+		}
+		diag.Reset()
+	}
+	run(0, "/hello/cmd/hello/main.go\n", "")
+	pin := f.tip(t, "trunk")
+	wantReads := [][4]string{
+		{helloRepo, pin, "README.md", "func main"},
+		{helloRepo, pin, "cmd/hello/main.go", "func main"},
+	}
+	if !slices.Equal(reader.searches, wantReads) || reader.ordinary != 0 {
+		t.Fatalf("search reads %q, ordinary reads %d", reader.searches, reader.ordinary)
+	}
+	reader.denied = "cmd/hello/main.go"
+	run(2, "", "rg: /hello/cmd/hello/main.go: Permission denied (os error 13)\n")
+	if reader.ordinary != 0 {
+		t.Fatal("retried a search miss or denial with an ordinary read")
+	}
+
+	// A wrapper without the optional capability still serves ordinary reads.
+	reader.denied = ""
+	ws.github.Provider = struct{ scm.Provider }{reader}
+	run(0, "/hello/cmd/hello/main.go\n", "")
+	if reader.ordinary != 2 {
+		t.Fatalf("fallback used %d ordinary reads, want 2", reader.ordinary)
 	}
 }
 

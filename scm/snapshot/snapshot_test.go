@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"testing"
 
+	"github.com/Suhaibinator/AgentFS/internal/searchscope"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/snapshot"
 	"github.com/Suhaibinator/AgentFS/shell"
@@ -157,6 +158,9 @@ func TestRecursiveSearchUsesVerifiedArchiveAndRespectsOverlay(t *testing.T) {
 	}
 	if _, err := provider.ReadFile(ctx, repo, pin, "nest.ext"); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("cached file after grant revocation: %v", err)
+	}
+	if _, err := provider.(searchscope.FileReader).ReadFileForSearch(ctx, repo, pin, "nest.ext", []byte("absent")); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("literal miss after grant revocation: %v", err)
 	}
 }
 

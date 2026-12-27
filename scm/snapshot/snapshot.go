@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Suhaibinator/AgentFS/internal/searchscope"
 	"github.com/Suhaibinator/AgentFS/scm"
 )
 
@@ -538,6 +539,15 @@ func (p *provider) LookupEntry(ctx context.Context, repo, commit, dir, name stri
 }
 
 func (p *provider) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	return p.readFile(ctx, repo, commit, name, nil)
+}
+
+// ReadFileForSearch can return an empty file for a definite literal miss.
+func (p *provider) ReadFileForSearch(ctx context.Context, repo, commit, name string, literal searchscope.Literal) ([]byte, error) {
+	return p.readFile(ctx, repo, commit, name, literal)
+}
+
+func (p *provider) readFile(ctx context.Context, repo, commit, name string, literal searchscope.Literal) ([]byte, error) {
 	if err := p.check(ctx, repo); err != nil {
 		return nil, err
 	}
@@ -557,6 +567,9 @@ func (p *provider) ReadFile(ctx context.Context, repo, commit, name string) ([]b
 			return p.Provider.ReadFile(ctx, repo, commit, name)
 		}
 		if data, ok := archived.files[name]; ok {
+			if literal.Excludes(data) {
+				return nil, ctx.Err()
+			}
 			return bytes.Clone(data), nil
 		}
 		if id, ok := archived.blobs[name]; ok {
