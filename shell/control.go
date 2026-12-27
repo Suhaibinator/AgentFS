@@ -98,10 +98,21 @@ func isShellFlow(err error) bool {
 func (r *runner) subshell() (*runner, func()) {
 	state := r.fsys.State
 	cwd, env, functions := state.Cwd, state.Env, state.Functions
+	r.savedCwds[&cwd] = savedWorkingDir{r, env}
 	state.Env, state.Functions = maps.Clone(env), maps.Clone(functions)
 	child := *r
 	child.locals = maps.Clone(r.locals)
-	return &child, func() { state.Cwd, state.Env, state.Functions = cwd, env, functions }
+	st := r.budget.running
+	if st != nil {
+		st.shell = &child
+	}
+	return &child, func() {
+		delete(r.savedCwds, &cwd)
+		if st != nil {
+			st.shell = r
+		}
+		state.Cwd, state.Env, state.Functions = cwd, env, functions
+	}
 }
 
 // checkUtility checks the target of timeout or xargs before invocation.

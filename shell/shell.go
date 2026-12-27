@@ -107,6 +107,13 @@ type exitRequest struct {
 
 func (e exitRequest) Error() string { return fmt.Sprintf("shell exit %d", e.status) }
 
+// savedWorkingDir pairs an inactive shell's physical directory with the
+// shell and environment that will resume there.
+type savedWorkingDir struct {
+	shell *runner
+	env   map[string]string
+}
+
 // runner holds the state of one script execution. Options set by the script
 // last until it ends, like a noninteractive sh -c.
 type runner struct {
@@ -132,6 +139,11 @@ type runner struct {
 	// All open regular inputs in this execution, including those hidden
 	// by nested redirections. Subshells share this map with their parent.
 	inputs map[*fileInput]string
+
+	// Substitutions and pipelines share filesystem edits. A change to a
+	// working directory must also account for shells waiting to resume.
+	// The active shell uses fsys.State.Cwd and is absent from this map.
+	savedCwds map[*string]savedWorkingDir
 }
 
 type streams struct {
@@ -191,6 +203,7 @@ func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, statu
 	}
 	r := &runner{engine: e, fsys: fsys, limit: limit, budget: budget, parsed: make(map[string]*functionDefinition)}
 	r.inputs = make(map[*fileInput]string)
+	r.savedCwds = make(map[*string]savedWorkingDir)
 	status, err = r.list(runCtx, pipelines, streams{stdin: &scriptInput{engine: e}, stdout: out, stderr: diagnostics}, status, false)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
 		return 1, false, ctxErr
