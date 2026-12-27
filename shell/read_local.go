@@ -65,6 +65,7 @@ func localBuiltin(_ context.Context, c *Call) error {
 	// A bad identifier sets the status but leaves the valid declarations
 	// on either side of it in effect for the rest of the function.
 	var status error
+	copiedAssignments := false
 	for _, arg := range args {
 		name, value, assigned := strings.Cut(arg, "=")
 		if !validName(name) {
@@ -74,8 +75,9 @@ func localBuiltin(_ context.Context, c *Call) error {
 			status = Exit(1)
 			continue
 		}
+		outside, prefixed := c.temporaryAssignments[name]
 		if _, declared := c.shell.locals[name]; !declared {
-			if outside, prefixed := c.temporaryAssignments[name]; prefixed {
+			if prefixed {
 				c.shell.locals[name] = outside
 			} else {
 				c.shell.locals[name] = c.shell.saveVariable(name)
@@ -92,6 +94,16 @@ func localBuiltin(_ context.Context, c *Call) error {
 		}
 		if assigned {
 			env[name] = value
+		}
+		// In "v=value local v", the new binding hides any function
+		// prefix from nested local declarations. A caller or its restore
+		// step may still need the original map.
+		if _, inherited := c.shell.functionAssignments[name]; prefixed && inherited {
+			if !copiedAssignments {
+				c.shell.functionAssignments = maps.Clone(c.shell.functionAssignments)
+				copiedAssignments = true
+			}
+			delete(c.shell.functionAssignments, name)
 		}
 		delete(c.temporaryAssignments, name)
 	}

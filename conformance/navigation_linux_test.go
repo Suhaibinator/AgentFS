@@ -13,6 +13,22 @@ func TestLinuxCacheLocalPwdAndCdDash(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheLocalPwdShadowsFunctionPrefix(t *testing.T) {
+	for _, declaration := range []string{
+		"PWD=dir local PWD", "local PWD; PWD=dir local PWD",
+		"local PWD", "local PWD=dir", "PWD=dir local other",
+	} {
+		t.Run(declaration, func(t *testing.T) {
+			// A prefix on local can hide the function prefix from g.
+			// Check both OLDPWD and whether the guarded write ran.
+			script := `mkdir dir/dir; g() { local PWD; cd dir; }; f() { ` + declaration +
+				`; g; }; PWD=dir f; echo "${OLDPWD-unset}"; cd -- - >/dev/null 2>&1 && echo changed >here; echo "$?"; pwd`
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+	runOracle(t, oracleCase{linuxMatrix: true, script: `v=outside; g() { local v; echo "${v-unset}"; }; h() { v=tmp local v; g; echo "$v"; }; f() { h; g; echo "$v"; }; v=prefix f; echo "$v"`})
+}
+
 func TestLinuxCacheCdDashAfterOptions(t *testing.T) {
 	for _, command := range []string{`cd -- -`, `cd -P -- -`, `cd -- ./-`} {
 		t.Run(command, func(t *testing.T) {
