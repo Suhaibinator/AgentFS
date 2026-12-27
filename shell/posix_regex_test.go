@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 
@@ -121,7 +122,7 @@ func TestLineRegexpWordAssertionSubmatches(t *testing.T) {
 	if matcher.NumSubexp() != 2 {
 		t.Fatalf("NumSubexp = %d, want 2", matcher.NumSubexp())
 	}
-	got := matcher.FindAllSubmatchIndex([]byte("xa alpha beta gab"), -1)
+	got := slices.Collect(matcher.submatchIndices(t.Context(), "xa alpha beta gab", true))
 	want := [][]int{{3, 8, 3, 4, 4, 8}, {9, 13, 9, 10, 10, 13}}
 	if len(got) != len(want) {
 		t.Fatalf("matches = %v, want %v", got, want)
@@ -156,6 +157,35 @@ func runShellScript(t *testing.T, workspace *vfs.FS, script string) (string, str
 		t.Fatalf("Run(%q): %v", script, err)
 	}
 	return stdout.String(), stderr.String(), status
+}
+
+func TestSedLiteralAnchorCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, input string
+	}{
+		{"^|xx", "axx"}, // cancel just after ^
+		{"xx|^", "xxxx"},
+		{"$|xx", "xxa"}, // cancel just before $
+		{"xx|$", "xxxxa"},
+	} {
+		p, err := sedRegexp(tc.pattern, posixDialect{sed: true, extended: true, unicodeClasses: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(p.literal) != "xx" || p.anchor == 0 {
+			t.Fatalf("%q did not select the literal scanner", tc.pattern)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		count := 0
+		for range p.matches(ctx, []byte(tc.input), false) {
+			count++
+			cancel()
+		}
+		cancel()
+		if count != 1 {
+			t.Errorf("%q yielded %d matches after cancellation at the first match", tc.pattern, count)
+		}
+	}
 }
 
 func TestSedGNUExtensions(t *testing.T) {

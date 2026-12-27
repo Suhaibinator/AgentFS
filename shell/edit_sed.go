@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
+	"regexp"
 	"regexp/syntax"
 	"strconv"
 	"strings"
@@ -15,14 +17,22 @@ import (
 	"unicode/utf8"
 )
 
+type sedPattern struct {
+	*lineRegexp
+	literal   []byte
+	anchor    syntax.EmptyOp // optional bare anchor alternative to literal
+	startOnly bool
+	suffix    *regexp.Regexp
+}
+
 type sedAddress struct {
 	line       int
 	last       bool
-	pattern    *lineRegexp
+	pattern    *sedPattern
 	expression bool
 }
 
-func (address sedAddress) matches(line []byte, number int, last func() (bool, error), previous **lineRegexp) (bool, error) {
+func (address sedAddress) matches(line []byte, number int, last func() (bool, error), previous **sedPattern) (bool, error) {
 	switch {
 	case address.line > 0:
 		return address.line == number, nil
@@ -43,7 +53,7 @@ type sedOperation struct {
 	address     sedAddress
 	end         *sedAddress
 	command     byte
-	pattern     *lineRegexp
+	pattern     *sedPattern
 	replacement string
 	maxGroup    int
 	occurrence  int
@@ -317,7 +327,7 @@ func sedField(value string, delimiter byte, replacement bool) (string, string, e
 	return "", "", errors.New("unterminated sed expression")
 }
 
-func sedRegexp(value string, dialect posixDialect) (*lineRegexp, error) {
+func sedRegexp(value string, dialect posixDialect) (*sedPattern, error) {
 	if value == "" {
 		return nil, nil
 	}
@@ -334,14 +344,69 @@ func sedRegexp(value string, dialect posixDialect) (*lineRegexp, error) {
 	}
 	// An earlier substitution can insert newlines into the pattern
 	// space. GNU sed's dot matches them along with other characters.
-	pattern, err := compilePOSIXLineRegexp("(?s)"+translated, dialect.unicodeClasses)
-	if err == nil {
-		if len(t.localeBrackets) == 0 && sedLiteralByteMatches(pattern) {
-			pattern.byteMode, pattern.rejectInvalid = true, false
-		}
-		pattern.Longest()
+	pattern, err := compilePOSIXLineRegexpMode("(?s)"+translated, dialect.unicodeClasses, true)
+	if err != nil {
+		return nil, err
 	}
-	return pattern, err
+	if len(t.localeBrackets) == 0 && sedLiteralByteMatches(pattern) {
+		pattern.byteMode, pattern.rejectInvalid = true, false
+	}
+	pattern.Longest()
+	result := &sedPattern{lineRegexp: pattern, suffix: pattern.re}
+	result.literal, result.anchor = sedLiteral(pattern)
+	// A suffix has the same end as the pattern space, but a different
+	// beginning. For alternatives that inspect their left context, match
+	// one preceding character too. Its noncapturing dot leaves all user
+	// groups unchanged and keeps ^ from matching a newly sliced suffix.
+	result.startOnly = pattern.prog.StartCond()&syntax.EmptyBeginText != 0
+	if result.startOnly || pattern.hasAssertions || result.literal != nil {
+		return result, nil
+	}
+	for _, inst := range pattern.prog.Inst {
+		if inst.Op == syntax.InstEmptyWidth && syntax.EmptyOp(inst.Arg)&^(syntax.EmptyEndText|syntax.EmptyEndLine) != 0 {
+			// If the extra group exceeds a regexp limit, fall back to the VM.
+			result.suffix, err = regexp.Compile("(?s:.)(?:" + pattern.re.String() + ")")
+			if err == nil {
+				result.suffix.Longest()
+			}
+			break
+		}
+	}
+	return result, nil
+}
+
+// sedLiteral recognizes an ASCII literal, optionally paired with a bare
+// ^ or $ in byte mode. Prog.Prefix stops at anchors, unlike LiteralPrefix
+// which can report a complete prefix for ^x$.
+func sedLiteral(pattern *lineRegexp) ([]byte, syntax.EmptyOp) {
+	if pattern.prog == nil || pattern.re.NumSubexp() != 0 {
+		return nil, 0
+	}
+	prog := *pattern.prog // change only the local start instruction
+	var anchor syntax.EmptyOp
+	if alt := prog.Inst[prog.Start]; alt.Op == syntax.InstAlt {
+		if !pattern.byteMode {
+			return nil, 0
+		}
+		boundary, other := alt.Out, alt.Arg
+		if prog.Inst[boundary].Op != syntax.InstEmptyWidth {
+			boundary, other = other, boundary
+		}
+		inst := prog.Inst[boundary]
+		if inst.Op != syntax.InstEmptyWidth || prog.Inst[inst.Out].Op != syntax.InstMatch {
+			return nil, 0
+		}
+		anchor = syntax.EmptyOp(inst.Arg)
+		if anchor != syntax.EmptyBeginText && anchor != syntax.EmptyEndText {
+			return nil, 0
+		}
+		prog.Start = int(other)
+	}
+	literal, complete := prog.Prefix()
+	if !complete || literal == "" || utf8.RuneCountInString(literal) != len(literal) {
+		return nil, 0
+	}
+	return []byte(literal), anchor
 }
 
 // GNU sed can advance one byte after an empty match, even inside a UTF-8
@@ -392,7 +457,7 @@ func decodeSedPatternBytes(value string) (string, bool) {
 	}
 }
 
-func resolveSedRegexp(pattern *lineRegexp, previous **lineRegexp) (*lineRegexp, error) {
+func resolveSedRegexp(pattern *sedPattern, previous **sedPattern) (*sedPattern, error) {
 	if pattern != nil {
 		*previous = pattern
 	}
@@ -407,7 +472,7 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 	lineNumber := 0
 	missingNewline := false
 	firstOutput := true
-	var previous *lineRegexp
+	var previous *sedPattern
 	process := func(raw string, last func() (bool, error)) error {
 		lineNumber++
 		line := []byte(strings.TrimSuffix(raw, "\n"))
@@ -494,7 +559,10 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 				}
 				operation.pattern = pattern
 				var changed bool
-				line, changed = operation.substitute(line)
+				line, changed = operation.substitute(ctx, line)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if changed && operation.print {
 					if err := writeLine(); err != nil {
 						return err
@@ -621,70 +689,240 @@ func sedInputError(c *Call, err error, status int) error {
 	return Exit(status)
 }
 
-func (operation sedOperation) substitute(line []byte) ([]byte, bool) {
+func (p *sedPattern) regexpMatches(ctx context.Context, line []byte, captures bool, yield func([]int) bool) {
+	if p.hasAssertions || p.suffix == nil || p.rejectInvalid && !utf8.Valid(line) {
+		p.submatchIndices(ctx, string(line), captures)(yield)
+		return
+	}
+	if p.byteMode {
+		for _, b := range line {
+			if b >= utf8.RuneSelf {
+				input, offsets := regexpByteInput(string(line), true)
+				find := (*regexp.Regexp).FindStringIndex
+				if captures {
+					find = (*regexp.Regexp).FindStringSubmatchIndex
+				}
+				scanSedMatches(ctx, p, input, find, offsets, nil, yield)
+				return
+			}
+		}
+	}
+	p.scanBytes(ctx, line, captures, nil, yield)
+}
+
+func (p *sedPattern) scanBytes(ctx context.Context, line []byte, captures bool, previous []int, yield func([]int) bool) {
+	find := (*regexp.Regexp).FindIndex
+	if captures {
+		find = (*regexp.Regexp).FindSubmatchIndex
+	}
+	scanSedMatches(ctx, p, line, find, nil, previous, yield)
+}
+
+// Search the original bytes or the encoded C-locale string without copying
+// either. Both are valid UTF-8 here, so continuation bytes never start a match.
+func scanSedMatches[T string | []byte](ctx context.Context, p *sedPattern, line T,
+	find func(*regexp.Regexp, T) []int, offsets byteOffsets, previous []int, yield func([]int) bool,
+) {
+	next := func(pos int) int {
+		pos++
+		for pos < len(line) && !utf8.RuneStart(line[pos]) {
+			pos++
+		}
+		return pos
+	}
+	pos, previousEnd := 0, -1
+	if previous != nil {
+		pos, previousEnd = previous[1], previous[1]
+		if previous[0] == previous[1] {
+			pos = next(pos)
+		}
+	}
+	for pos <= len(line) && ctx.Err() == nil {
+		re, offset := p.re, pos
+		if pos > 0 && p.suffix != p.re {
+			offset--
+			for !utf8.RuneStart(line[offset]) {
+				offset--
+			}
+			re = p.suffix
+		}
+		match := find(re, line[offset:])
+		if match == nil {
+			return
+		}
+		for i, index := range match {
+			if index >= 0 {
+				match[i] += offset
+			}
+		}
+		if offset != pos {
+			match[0] = next(match[0]) // skip the extra left-context rune
+		}
+		start, end := match[0], match[1]
+		if start != end || end != previousEnd {
+			if offsets != nil {
+				for i, index := range match {
+					if index >= 0 {
+						match[i] = offsets.original(index)
+					}
+				}
+			}
+			if !yield(match) || p.startOnly {
+				return
+			}
+		}
+		pos, previousEnd = end, end
+		if start == end {
+			pos = next(pos)
+		}
+	}
+}
+
+// Literal matches can reuse one pair of offsets, even for a line with
+// millions of occurrences. The caller consumes each match before advancing.
+func (p *sedPattern) matches(ctx context.Context, line []byte, captures bool) iter.Seq[[]int] {
+	return func(yield func([]int) bool) {
+		if p.literal == nil {
+			p.regexpMatches(ctx, line, captures, yield)
+			return
+		}
+		var match [2]int
+		pos := 0
+		// At offset zero the nonempty literal wins over ^ in either order.
+		if p.anchor == syntax.EmptyBeginText && !bytes.HasPrefix(line, p.literal) {
+			if ctx.Err() != nil || !yield(match[:]) {
+				return
+			}
+			pos++
+		}
+		for count := 0; pos < len(line); count++ {
+			if (p.anchor != 0 || count%1024 == 0) && ctx.Err() != nil {
+				return
+			}
+			index := bytes.Index(line[pos:], p.literal)
+			if index < 0 {
+				break
+			}
+			match[0] = pos + index
+			pos = match[0] + len(p.literal)
+			match[1] = pos
+			if !yield(match[:]) {
+				return
+			}
+		}
+		// A trailing literal suppresses the adjacent empty end match.
+		if p.anchor == syntax.EmptyEndText && (len(line) == 0 || pos < len(line)) && ctx.Err() == nil {
+			match[0], match[1] = len(line), len(line)
+			yield(match[:])
+		}
+	}
+}
+
+func (operation sedOperation) substitutionMatches(ctx context.Context, line []byte) iter.Seq[[]int] {
+	return func(yield func([]int) bool) {
+		p := operation.pattern
+		if !operation.global || p.suffix == nil || p.suffix == p.re || p.byteMode || !utf8.Valid(line) {
+			p.matches(ctx, line, operation.maxGroup > 0)(yield)
+			return
+		}
+		// Mixed anchors such as ^x|x$ often match just the two ends.
+		// Bound the initial search and resume after its final match so
+		// even a third match near the end never causes a second scan.
+		if ctx.Err() != nil {
+			return
+		}
+		const limit = 3
+		matches := p.re.FindAllSubmatchIndex(line, limit)
+		for _, match := range matches {
+			if ctx.Err() != nil || !yield(match) {
+				return
+			}
+		}
+		if len(matches) == limit {
+			p.scanBytes(ctx, line, operation.maxGroup > 0, matches[limit-1], yield)
+		}
+	}
+}
+
+func (operation sedOperation) substitute(ctx context.Context, line []byte) ([]byte, bool) {
 	// The number selects the first replacement. With g, GNU sed also
 	// replaces every subsequent match in the current pattern space.
 	first := max(1, operation.occurrence)
 	if first > len(line)+1 {
 		return line, false
 	}
-	limit := first
-	if operation.global {
-		limit = -1
-	}
-	matches := operation.pattern.FindAllSubmatchIndex(line, limit)
-	if len(matches) < first {
-		return line, false
-	}
 	var output bytes.Buffer
-	end := 0
+	end, count := 0, 0
 	var literal []byte
-	for _, match := range matches[first-1:] {
+	plain := !strings.ContainsAny(operation.replacement, "&\\")
+	for match := range operation.substitutionMatches(ctx, line) {
+		count++
+		if count < first {
+			continue
+		}
+		if count == first && plain && len(operation.replacement) >= match[1]-match[0] {
+			output.Grow(len(line) - (match[1] - match[0]) + len(operation.replacement))
+		}
 		output.Write(line[end:match[0]])
-		replacement := sedCaseWriter{output: &output}
-		flushLiteral := func() {
-			replacement.write(literal)
-			literal = literal[:0]
+		if plain {
+			output.WriteString(operation.replacement)
+		} else {
+			literal = operation.writeReplacement(&output, line, match, literal)
 		}
-		for i := 0; i < len(operation.replacement); i++ {
-			char := operation.replacement[i]
-			switch {
-			case char == '&':
-				flushLiteral()
-				replacement.write(line[match[0]:match[1]])
-			case char == '\\' && i+1 < len(operation.replacement):
-				i++
-				char = operation.replacement[i]
-				switch {
-				case char >= '0' && char <= '9':
-					flushLiteral()
-					group := int(char-'0') * 2
-					if group+1 < len(match) && match[group] >= 0 {
-						replacement.write(line[match[group]:match[group+1]])
-					}
-				case char == 'U' || char == 'L' || char == 'E':
-					flushLiteral()
-					replacement.mode, replacement.next = char, 0
-				case char == 'u' || char == 'l':
-					flushLiteral()
-					replacement.next = char
-				default:
-					if value, next, ok := sedCharacterEscape(operation.replacement, i); ok {
-						literal = append(literal, byte(value))
-						i = next - 1
-					} else {
-						literal = append(literal, char)
-					}
-				}
-			default:
-				literal = append(literal, char)
-			}
-		}
-		flushLiteral()
 		end = match[1]
+		if !operation.global {
+			break
+		}
+	}
+	if count < first || ctx.Err() != nil {
+		return line, false
 	}
 	output.Write(line[end:])
 	return output.Bytes(), true
+}
+
+func (operation sedOperation) writeReplacement(output *bytes.Buffer, line []byte, match []int, literal []byte) []byte {
+	replacement := sedCaseWriter{output: output}
+	flushLiteral := func() {
+		replacement.write(literal)
+		literal = literal[:0]
+	}
+	for i := 0; i < len(operation.replacement); i++ {
+		char := operation.replacement[i]
+		switch {
+		case char == '&':
+			flushLiteral()
+			replacement.write(line[match[0]:match[1]])
+		case char == '\\' && i+1 < len(operation.replacement):
+			i++
+			char = operation.replacement[i]
+			switch {
+			case char >= '0' && char <= '9':
+				flushLiteral()
+				group := int(char-'0') * 2
+				if group+1 < len(match) && match[group] >= 0 {
+					replacement.write(line[match[group]:match[group+1]])
+				}
+			case char == 'U' || char == 'L' || char == 'E':
+				flushLiteral()
+				replacement.mode, replacement.next = char, 0
+			case char == 'u' || char == 'l':
+				flushLiteral()
+				replacement.next = char
+			default:
+				if value, next, ok := sedCharacterEscape(operation.replacement, i); ok {
+					literal = append(literal, byte(value))
+					i = next - 1
+				} else {
+					literal = append(literal, char)
+				}
+			}
+		default:
+			literal = append(literal, char)
+		}
+	}
+	flushLiteral()
+	return literal
 }
 
 // sedCaseWriter applies GNU sed's \U, \L, \E, \u, and \l conversions to
