@@ -82,8 +82,9 @@ func cd(ctx context.Context, call *Call) error {
 		}
 		target = home
 	}
+	localPWD := call.shell != nil && call.shell.localPWD
 	from, ok := env["PWD"]
-	if !ok {
+	if !ok && !localPWD {
 		from = call.FS.State.Cwd
 	}
 	search := ""
@@ -104,9 +105,13 @@ func cd(ctx context.Context, call *Call) error {
 		call.FS.State.Env = env
 	}
 	env["OLDPWD"] = from
-	// Clear any explicit PWD assignment to expose the new working
-	// directory. Also retain both changes after a prefixed cd.
-	delete(env, "PWD")
+	// An uninitialized local shadows the implicit PWD, so assign it
+	// directly. In the global scope the new working directory suffices.
+	if localPWD {
+		env["PWD"] = call.FS.State.Cwd
+	} else {
+		delete(env, "PWD")
+	}
 	delete(call.temporaryAssignments, "PWD")
 	delete(call.temporaryAssignments, "OLDPWD")
 	if previous {

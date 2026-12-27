@@ -117,6 +117,7 @@ type runner struct {
 	parsed      map[string]*functionDefinition
 	positionals []string
 	locals      map[string]savedVariable
+	localPWD    bool // a function has shadowed the implicit working directory
 	depth       int
 	loopDepth   int
 	sourceDepth int // files being run by . or source
@@ -450,12 +451,9 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		if !specialBuiltins[call.Args[0]] {
 			call.temporaryAssignments = make(map[string]savedVariable, len(assignments))
 			for name := range assignments {
-				value, present := fsys.State.Env[name]
-				call.temporaryAssignments[name] = savedVariable{value, present}
+				call.temporaryAssignments[name] = r.saveVariable(name)
 			}
-			defer func() {
-				restoreVariables(fsys.State.Env, call.temporaryAssignments)
-			}()
+			defer r.restoreVariables(call.temporaryAssignments)
 		}
 		maps.Copy(fsys.State.Env, assignments)
 	}

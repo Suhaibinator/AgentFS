@@ -12,16 +12,29 @@ import (
 )
 
 type savedVariable struct {
-	value   string
-	present bool
+	value       string
+	present     bool
+	implicitPWD bool
 }
 
-func restoreVariables(env map[string]string, saved map[string]savedVariable) {
+func (r *runner) saveVariable(name string) savedVariable {
+	state := r.fsys.State
+	value, present := state.Env[name]
+	if name == "PWD" && !present && !r.localPWD {
+		// A function can change the actual directory while its local PWD
+		// hides the caller's value. Remember that value independently.
+		return savedVariable{value: state.Cwd, implicitPWD: true}
+	}
+	return savedVariable{value: value, present: present}
+}
+
+func (r *runner) restoreVariables(saved map[string]savedVariable) {
+	state := r.fsys.State
 	for name, variable := range saved {
-		if variable.present {
-			env[name] = variable.value
+		if variable.present || variable.implicitPWD && variable.value != state.Cwd {
+			state.Env[name] = variable.value
 		} else {
-			delete(env, name)
+			delete(state.Env, name)
 		}
 	}
 }
@@ -55,14 +68,16 @@ func localBuiltin(_ context.Context, c *Call) error {
 			if outside, prefixed := c.temporaryAssignments[name]; prefixed {
 				c.shell.locals[name] = outside
 			} else {
-				previous, present := env[name]
-				c.shell.locals[name] = savedVariable{previous, present}
+				c.shell.locals[name] = c.shell.saveVariable(name)
 				// A new local normally shadows the outer variable with an
 				// unset value. Assignments preceding the function call are
 				// already local to that invocation, so retain their value.
 				if _, prefixed := c.shell.functionAssignments[name]; !prefixed {
 					delete(env, name)
 				}
+			}
+			if name == "PWD" {
+				c.shell.localPWD = true
 			}
 		}
 		if assigned {

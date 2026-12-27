@@ -105,6 +105,13 @@ func TestLinuxCacheBashDirectories(t *testing.T) {
 		`CDPATH=dir cd sub; cd -; echo "$PWD/$OLDPWD"`,
 		`PWD=custom; echo "$PWD"; pwd; cd dir; echo "$PWD/$OLDPWD"`,
 		`PWD=custom cd dir; echo "$PWD/$OLDPWD"; pwd`,
+		`f() { cd dir; echo "$PWD/$OLDPWD"; }; PWD=custom f; echo "$PWD/$OLDPWD"; pwd`,
+		`f() { local PWD=custom; cd dir; echo "$PWD/$OLDPWD"; }; f; echo "$PWD/$OLDPWD"; pwd`,
+		`f() { local PWD; echo "<$PWD>/${PWD+set}"; cd dir; echo "$PWD/$OLDPWD"; }; f; echo "$PWD"; pwd`,
+		`f() { local PWD; echo "$PWD"; cd dir; echo "$PWD/$OLDPWD"; }; PWD=prefix f; echo "$PWD"; pwd`,
+		`f() { cd dir; local PWD; echo "$PWD/$OLDPWD"; }; PWD=prefix f; echo "$PWD"; pwd`,
+		`g() { echo "${PWD-unset}"; cd dir; }; f() { local PWD; g; echo "$PWD/$OLDPWD"; }; f; echo "$PWD"; pwd`,
+		`g() { local PWD=child; cd dir; }; f() { local PWD; g; echo "${PWD-unset}/$OLDPWD"; }; f; echo "$PWD"; pwd`,
 		`OLDPWD=dir cd -; echo "$PWD/$OLDPWD"`,
 		`OLDPWD= cd -; echo "$PWD/$OLDPWD"`,
 		`cd -P ''; echo "$?/$PWD/$OLDPWD"`,
@@ -115,6 +122,10 @@ func TestLinuxCacheBashDirectories(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
 		})
 	}
+	runOracle(t, oracleCase{linuxMatrix: true, calls: []string{
+		`f() { local PWD; cd dir; }; f`,
+		`echo "$PWD/$OLDPWD"; pwd; cd ..; echo "$PWD/$OLDPWD"`,
+	}})
 }
 
 func TestLinuxCacheBashPatterns(t *testing.T) {

@@ -30,6 +30,7 @@ type expansion struct {
 	fs                 *vfs.FS
 	status             int
 	nounset            bool
+	localPWD           bool
 	bytes              int
 	visits             int
 	assigned           map[string]string
@@ -83,7 +84,7 @@ func (e *expansion) lookupParameter(name string) (string, bool) {
 		return value, true
 	}
 	value, ok := e.fs.State.Env[name]
-	if !ok && name == "PWD" {
+	if !ok && name == "PWD" && !e.localPWD {
 		return e.fs.State.Cwd, true
 	}
 	return value, ok
