@@ -53,7 +53,6 @@ type textSearch struct {
 	sources                              []patternSource
 	paths                                []string
 	hidden                               bool
-	noIgnore                             bool
 	help                                 bool
 	countMatches                         bool
 	includeZero                          bool
@@ -240,6 +239,12 @@ func (o *textSearch) resetMode() {
 	delete(o.flags, 'L')
 }
 
+// --[no-]ignore sets each implicit ignore source in argument order.
+// Explicit --ignore-file rules and --require-git are independent.
+func (o *textSearch) setNoIgnore(disabled bool) {
+	o.noDot, o.noVCS, o.noExclude, o.noParent = disabled, disabled, disabled, disabled
+}
+
 func (o *textSearch) setLong(arg string, rg bool) bool {
 	flag := searchAliases[arg]
 	if flag == 0 {
@@ -347,7 +352,7 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 	case "--no-hidden":
 		o.hidden = false
 	case "--ignore", "--no-ignore":
-		o.noIgnore = arg == "--no-ignore"
+		o.setNoIgnore(arg == "--no-ignore")
 	case "--no-fixed-strings":
 		delete(o.flags, 'F')
 	case "--no-text":
@@ -408,12 +413,15 @@ func (o *textSearch) setShort(flag byte, ripgrep bool) {
 			o.hidden = true
 			return
 		case 'u':
+			// Each occurrence changes only its own setting. For example,
+			// -u --ignore -u includes hidden files and keeps ignore rules.
 			o.unrestricted++
-			o.noIgnore = true
-			if o.unrestricted >= 2 {
+			switch o.unrestricted {
+			case 1:
+				o.setNoIgnore(true)
+			case 2:
 				o.hidden = true
-			}
-			if o.unrestricted >= 3 {
+			case 3:
 				o.binary = true
 			}
 			return
