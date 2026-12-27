@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
@@ -12,6 +13,34 @@ import (
 // name leaves existing descriptors open but frees it for a new file.
 type openFiles map[string]*redirectFile
 
+// Keep a utility's partially filled output block private to that invocation.
+// Publishing every line immediately lets it consume its own output, while
+// delaying until the redirect closes hides completed writes inside groups.
+// Pipes and host streams keep their usual streaming behavior.
+type bufferedFileOutput struct {
+	*bufio.Writer
+	dst io.Writer
+}
+
+func bufferFileOutput(command Command, size int) Command {
+	return func(ctx context.Context, call *Call) error {
+		dst := call.Stdout
+		if outputRedirect(dst) == nil {
+			return command(ctx, call)
+		}
+		out := &bufferedFileOutput{bufio.NewWriterSize(dst, size), dst}
+		call.Stdout = out
+		err := command(ctx, call)
+		call.Stdout = dst
+		if !isLimitError(err) && !isContextInterruption(err) {
+			if writeErr := out.Flush(); writeErr != nil {
+				return writeErr
+			}
+		}
+		return err
+	}
+}
+
 // The final stage of a pipeline can inherit a redirect outside the pipe.
 func outputRedirect(w io.Writer) *redirectWriter {
 	for {
@@ -20,6 +49,8 @@ func outputRedirect(w io.Writer) *redirectWriter {
 			w = out.writer
 		case stageOutput:
 			w = out.writer
+		case *bufferedFileOutput:
+			w = out.dst
 		case *redirectWriter:
 			return out
 		default:

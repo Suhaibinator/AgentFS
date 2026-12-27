@@ -66,6 +66,31 @@ func TestLinuxCacheRedirectOutput(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheBufferedUtilityOutput(t *testing.T) {
+	for _, script := range []string{
+		"echo x >f; head -n 3 <f >>f; cat f",
+		"echo x >f; sed -n '1,3p' <f >>f; cat f",
+		"printf 'a\\na\\nb\\na\\n' >f; uniq -d <f >>f; cat f",
+		"echo x >f; { head -n 3; wc -c; } <f >>f; cat f",
+		"echo x >f; { head -n 3; head -n 1; } <f >>f; cat f",
+		"echo foo >a; touch z; sed -n p a z >z; cat z",
+		"echo foo >a; head -n 1 a z >z; cat z",
+		"echo foo >a; tail -n 1 a z >z; cat z",
+		"echo foo >a; cut -c1 a z >z; cat z",
+		"echo foo >a; nl a z >z; cat z",
+		"echo foo >a; find a z -size +0c -print -delete >z; cat z",
+		"echo foo >a; { echo saved; find a z -size +0c -print; } >z; cat z",
+		"echo foo >a; find a z -print -exec wc -c z \\; >z; cat z",
+		"echo foo >a; find a z -print -exec wc -c z {} + >z; cat z",
+		"echo foo >a; find a z -print -exec cat z \\; >z; cat z",
+		"echo x >f; sed -n p f missing >out 2>&1; cat out",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheRedirectModificationOrder(t *testing.T) {
 	// Check the reverse order so that equal stamps on a coarse native
 	// filesystem are harmless. Closing a descriptor is not another write.

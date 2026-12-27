@@ -81,6 +81,12 @@ func New() *Engine {
 	for _, commands := range []map[string]Command{navigationCommands(), textCommands(), editCommands(), gitCommands(), builtinCommands()} {
 		maps.Copy(engine.Commands, commands)
 	}
+	// These utilities read inputs as they produce output. A regular file
+	// uses a 4 KiB stdio buffer on the Linux reference, or 8 KiB for rg.
+	for _, name := range []string{"head", "tail", "cut", "nl", "uniq", "sed", "grep", "find"} {
+		engine.Commands[name] = bufferFileOutput(engine.Commands[name], 4<<10)
+	}
+	engine.Commands["rg"] = bufferFileOutput(engine.Commands["rg"], 8<<10)
 	engine.Commands["help"] = engine.help
 	engine.Commands["timeout"] = timeoutCommand
 	return engine
