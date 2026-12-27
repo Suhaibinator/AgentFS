@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"io"
 	"io/fs"
 	"reflect"
@@ -84,8 +85,55 @@ func TestGitSwitchIgnoredTargetCollisions(t *testing.T) {
 	}
 }
 
+func TestGitSwitchPreservesIgnoredWorkingDirectory(t *testing.T) {
+	f := ignoredSwitchFixture(t, scm.Change{Path: "sibling"})
+	if err := f.fs.Chdir(f.ctx, "cache/nested"); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("switch", "--detach", "v1.0")
+	if data, err := f.fs.ReadFile(f.ctx, "data"); err != nil || string(data) != "private\n" {
+		t.Fatalf("ignored file = %q, %v", data, err)
+	}
+}
+
+func TestGitSwitchWorkingDirectoryCollisions(t *testing.T) {
+	for _, change := range []scm.Change{
+		{Path: "new/sub"}, {Path: "new"},
+		{Path: "new", Mode: fs.ModeSymlink | 0777, Data: []byte("/other")},
+	} {
+		f := newSwitchFixture(t)
+		if _, err := f.provider.Publish(f.ctx, "project", "other", f.base, []scm.Change{change}, "conflict"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.fs.Mkdir(f.ctx, "new/sub", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.fs.Chdir(f.ctx, "new/sub"); err != nil {
+			t.Fatal(err)
+		}
+		before := f.fs.State.Clone()
+		if _, _, err := f.git("switch", "other"); err == nil || !strings.Contains(err.Error(), "does not contain the current directory") || !reflect.DeepEqual(before, f.fs.State) {
+			t.Fatalf("directory conflict with %s (%v) did not preserve state: %v", change.Path, change.Mode, err)
+		}
+	}
+}
+
+func TestGitSwitchPreservesSuspendedWorkingDirectories(t *testing.T) {
+	for _, tc := range []struct{ script, want string }{
+		{"cd new; result=$(cd ..; git switch -q --detach v1.0); test -d . && cat ../file.txt", "base\n"},
+		{"{ cd new; pages 2; test -d . && cat ../file.txt; } | { git switch -q --detach v1.0; cat; }", "page 1\npage 2\nbase\n"},
+	} {
+		f := newSwitchFixture(t)
+		var out, diagnostic bytes.Buffer
+		status, err := pipeEngine(new(int)).Run(t.Context(), f.fs, tc.script, &out, &diagnostic)
+		if err != nil || status != 0 || out.String() != tc.want || diagnostic.Len() != 0 || f.mount().Commit != f.base {
+			t.Fatalf("%q: status %d, error %v, stdout %q, stderr %q", tc.script, status, err, out.String(), diagnostic.String())
+		}
+	}
+}
+
 func TestGitSwitchIgnoredGuards(t *testing.T) {
-	for _, guard := range []string{"tracked", "untracked", "negated", "staged", "pending", "cwd", "tree", "host", "provider", "repository"} {
+	for _, guard := range []string{"tracked", "untracked", "negated", "staged", "pending", "tree", "host", "provider", "repository"} {
 		t.Run(guard, func(t *testing.T) {
 			f := ignoredSwitchFixture(t, scm.Change{Path: "cache/nested/sibling"})
 			write := func(p string) {
@@ -107,10 +155,6 @@ func TestGitSwitchIgnoredGuards(t *testing.T) {
 				write("ordinary")
 			case "negated":
 				write("visible.local")
-			case "cwd":
-				if err := f.fs.Chdir(f.ctx, "cache/nested"); err != nil {
-					t.Fatal(err)
-				}
 			case "tree":
 				f.failReadIn = true
 			}
@@ -129,8 +173,6 @@ func TestGitSwitchIgnoredGuards(t *testing.T) {
 				}
 				r := gitRepo{call, "/project", f.mount(), f.provider}
 				err = r.switchMount(f.ctx, next, gitKeepIgnored, nil)
-			case "cwd":
-				_, _, err = f.git("switch", "--detach", "v1.0")
 			default:
 				_, _, err = f.git("switch", "target")
 			}
