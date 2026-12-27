@@ -65,6 +65,19 @@ func TestLinuxCacheHeadOmitLast(t *testing.T) {
 		"seq 1 25 | head -n -3 | tail -n 4",
 		"seq 1 6 | head -n -4 -n 2",
 		"seq 1 6 | tail -n +4 -n -2",
+		"printf '%4096s' x >f; { head -n -1; wc -c; } <f",
+		"printf '%4097s' x >f; { head -n -1; wc -c; } <f",
+		"printf '%8193s\\n' x >f; { head -n -1; wc -c; } <f",
+		"printf 'one\\n%18000s' x >f; { read line; head -n -1; wc -c; } <f",
+		"printf 'one\\n%18000s' x >f; { head -n -1; wc -c; } <f",
+		"printf '%22500s' x >f; { head -n -1 - - >/dev/null; wc -c; } <f",
+		"printf '%16384s' x >f; { head -n -1; cat | wc -c; } <f",
+		"printf 'one\\n%16380s' x >f; { head -n -1; cat | wc -c; } <f",
+		"seq 1 2000 >f; { head -n -1 - - >/dev/null; wc -c; } <f",
+		"seq 1 2000 >f; { head -n -2000; wc -c; } <f",
+		"printf '%5000s' x >f; { head -n -18446744073709551614; wc -c; } <f",
+		"printf '%5000s' x >f; { head -n -18446744073709551615; wc -c; } <f",
+		"printf 'one\\ntwo\\n' | { head -n -99999999999999999999; wc -c; }",
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script})

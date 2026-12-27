@@ -699,21 +699,22 @@ type fileInput struct {
 	file *redirectFile
 }
 
-// Leave seekable input after the bytes a utility processed. Only redirected
-// files and already-open host inputs can seek. A short here-document uses
-// a strings.Reader for storage but behaves like a pipe.
-func restoreReadAhead(stdin io.Reader, unread int64) {
-	if unread == 0 {
-		return
-	}
-	var file io.Seeker
+// Only redirected files and already-open host inputs can seek. A short
+// here-document uses a strings.Reader for storage but behaves like a pipe.
+func sharedInputSeeker(stdin io.Reader) io.Seeker {
 	switch input := stdin.(type) {
 	case *fileInput:
-		file = input
+		return input
 	case *scriptInput:
-		file, _ = input.input.(io.Seeker)
+		file, _ := input.input.(io.Seeker)
+		return file
 	}
-	if file != nil {
+	return nil
+}
+
+// Leave seekable input after the bytes a utility processed.
+func restoreReadAhead(stdin io.Reader, unread int64) {
+	if file := sharedInputSeeker(stdin); unread > 0 && file != nil {
 		// A host pipe can implement Seek but reject it with ESPIPE.
 		_, _ = file.Seek(-unread, io.SeekCurrent)
 	}

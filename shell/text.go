@@ -336,16 +336,17 @@ func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 		if strings.HasPrefix(value, "+") || strings.HasPrefix(value, "-") {
 			digits = digits[1:]
 		}
-		n, err := strconv.Atoi(digits)
-		if errors.Is(err, strconv.ErrRange) && digits != "" && strings.Trim(digits, "0123456789") == "" {
-			// Current GNU coreutils and uutils treat a count beyond the
-			// integer range as unlimited. Nothing here allocates by count.
-			n, err = math.MaxInt, nil
-		}
-		if err != nil || n < 0 || strings.HasPrefix(digits, "-") || strings.HasPrefix(digits, "+") {
+		n, err := strconv.ParseUint(digits, 10, 64)
+		if err != nil && (!errors.Is(err, strconv.ErrRange) || strings.Trim(digits, "0123456789") != "") {
 			return 0, false, nil, usageErrorf("invalid line count %q", value)
 		}
-		count = n
+		// GNU head treats an omitted count saturated at UINTMAX_MAX
+		// as zero lines requested, without consuming even a pipe.
+		if !tail && !fromStart && n == math.MaxUint64 {
+			count, fromStart = 0, true
+		} else {
+			count = int(min(n, math.MaxInt))
+		}
 	}
 	return count, fromStart, paths, nil
 }
@@ -458,6 +459,11 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 	return status
 }
 
+const (
+	headSeekThreshold = 4 << 10 // One filesystem block on the Linux reference.
+	headReadSize      = 8 << 10
+)
+
 func headCommand(ctx context.Context, c *Call) error {
 	count, fromStart, paths, err := lineCountArgs(c.Args, false)
 	if err != nil {
@@ -467,15 +473,31 @@ func headCommand(ctx context.Context, c *Call) error {
 		return lineInputs(ctx, c, paths, "head", readLines, func(r io.Reader) error {
 			last := lineWindow{limit: count}
 			var omitted int64
-			if err := textLines(ctx, r, func(line string) error {
+			printed := false
+			input := r
+			if file, ok := r.(*fileInput); ok && file.Size() > headSeekThreshold {
+				// GNU head locates the suffix in the original file before
+				// copying the prefix, even if stdout appends to that file.
+				input = io.LimitReader(file, int64(file.Len()))
+			}
+			if err := textLines(ctx, input, func(line string) error {
 				out := last.push(line)
 				omitted += int64(len(line) - len(out))
 				if out == "" {
 					return nil
 				}
+				printed = true
 				return writeText(c.Stdout, out)
 			}); err != nil {
 				return err
+			}
+			// Above one filesystem block GNU head scans backwards. If
+			// there is no prefix to copy, the descriptor stays just after
+			// the first read block relative to the initial position.
+			if file := sharedInputSeeker(r); !printed && omitted > 0 && file != nil {
+				if end, err := file.Seek(0, io.SeekCurrent); err == nil && end > headSeekThreshold {
+					omitted = max(0, omitted-headReadSize)
+				}
 			}
 			restoreReadAhead(r, omitted)
 			return nil
@@ -489,7 +511,7 @@ func headCommand(ctx context.Context, c *Call) error {
 		remaining := count
 		// GNU head reads 8 KiB at a time. On a pipe those extra bytes
 		// stay consumed when the line limit is reached.
-		input := bufio.NewReaderSize(r, 8<<10)
+		input := bufio.NewReaderSize(r, headReadSize)
 		err := textLines(ctx, input, func(line string) error {
 			if err := writeText(c.Stdout, line); err != nil {
 				return err

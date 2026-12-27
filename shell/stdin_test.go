@@ -41,6 +41,22 @@ func TestEngineStdinFeedsCommandsWithoutInput(t *testing.T) {
 	}
 }
 
+func TestHeadOmittedHostInput(t *testing.T) {
+	// GNU head leaves the first 8 KiB consumed when a backward scan
+	// finds no prefix. The read starts at the host's original offset.
+	input := strings.NewReader("skip\n" + strings.Repeat("x", 9000))
+	if _, err := input.Seek(5, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	engine := New()
+	engine.Stdin = func(string, io.Writer) io.Reader { return input }
+	var out, diag bytes.Buffer
+	status, err := engine.Run(t.Context(), syntaxWorkspace(t), "head -n -1; wc -c", &out, &diag)
+	if err != nil || status != 0 || out.String() != "808\n" || diag.Len() != 0 {
+		t.Fatalf("status %d, error %v, stdout %q, stderr %q", status, err, out.String(), diag.String())
+	}
+}
+
 func TestEngineStdinOffsets(t *testing.T) {
 	const header = "==> standard input <==\n"
 	for _, tc := range []struct {
