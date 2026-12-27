@@ -55,6 +55,35 @@ func TestLinuxCacheMissingEditOperands(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheMoveWorkingDirectory(t *testing.T) {
+	for _, script := range []string{
+		"cd dir/sub; mv ../../dir ../../renamed; cat ../a.txt; pwd -P",
+		"cd dir; mv ../dir ../emptydir; cat a.txt; echo \"$PWD\"; pwd -P",
+		"base=$PWD; cd dir; mv ../dir \"$base/b.txt\" ../emptydir; cat ../b.txt; pwd -P",
+		"cd dir; mv ../dir ../new; mv ../new ../again; cat a.txt; pwd; pwd -P; echo \"$PWD\"",
+		"cd dir/sub; mv ../../dir ../../moved; pwd -PL; echo \"$(pwd -P)\"; pwd; pwd -P | cat; pwd; pwd -LP; pwd; echo \"$PWD\"",
+		"cd dir; PWD=custom; mv ../dir ../moved; echo \"$PWD\"; pwd -P; cd ..; echo \"$OLDPWD\"",
+		"cd dir/sub; mv ../../dir ../../moved; cd ..; cat a.txt; echo \"$PWD/$OLDPWD\"",
+		"cd dir; { read first; mv ../dir ../moved; echo replaced >a.txt; cat; } <a.txt; pwd -P",
+		"cd dir; result=$(cd ..; mv dir moved; cat moved/a.txt); echo \"$result\"; cat a.txt; pwd -P",
+		"cd dir; { cd ..; mv dir moved; echo ready; } | { read line; cat a.txt; }; cat a.txt; pwd -P",
+		"cd dir; mv ../dir ../moved | cat; cat a.txt; pwd -P",
+		"cd dir; timeout 5 mv ../dir ../moved; cat a.txt; pwd -P",
+		"cd dir; mv ../dir ../moved; cd .; echo \"$PWD/$OLDPWD\"",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+	t.Run("restored", func(t *testing.T) {
+		runOracle(t, oracleCase{linuxMatrix: true, calls: []string{
+			"cd dir/sub; mv ../../dir ../../moved",
+			"cat ../a.txt; echo \"$PWD\"; pwd -P; echo write >file",
+			"cat file; cd ../..; cat moved/sub/file",
+		}})
+	})
+}
+
 func TestLinuxCacheCopyModes(t *testing.T) {
 	for _, script := range []string{
 		"cp wide new", "cp -f wide new", "cp open-exe new",

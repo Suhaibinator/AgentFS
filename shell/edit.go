@@ -131,6 +131,13 @@ func remove(ctx context.Context, c *Call) error {
 				}
 				continue
 			}
+			if entry.Mode.IsDir() && c.shell != nil {
+				for cwd := range c.shell.savedCwds {
+					if pathInDirectory(*cwd, c.FS.Abs(name)) {
+						return fmt.Errorf("cannot remove %q: directory contains the working directory", name)
+					}
+				}
+			}
 			if err := c.FS.Remove(ctx, name, recursive); err != nil {
 				return err
 			}
@@ -173,7 +180,9 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 	destination := c.FS.Abs(destinationName)
 	requireDirectory := strings.HasSuffix(destinationName, "/") || path.Base(destinationName) == "."
 	sources := paths[:len(paths)-1]
-	return atomicEdit(c, func() error {
+	oldCwd := c.FS.State.Cwd
+	moved := make(directoryMoves)
+	err = atomicEdit(c, func() error {
 		entry, err := c.FS.Stat(ctx, destinationName)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -205,6 +214,11 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 			// Diagnostics use the caller's spelling, while all boundary
 			// checks compare canonical paths in the virtual workspace.
 			display := destinationName
+			if move {
+				// mv opens its destination once. A preceding source may
+				// already have relocated our working directory.
+				display = destination
+			}
 			if isDir {
 				display = strings.TrimSuffix(display, "/") + "/" + leaf
 			}
@@ -219,6 +233,11 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 				return err
 			}
 			if move {
+				if entry.Mode.IsDir() {
+					if err := moved.rename(c, source, target); err != nil {
+						return err
+					}
+				}
 				if err := c.FS.Remove(ctx, source, true); err != nil {
 					return err
 				}
@@ -226,6 +245,61 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 		}
 		return nil
 	})
+	if err != nil || c.shell == nil {
+		return err
+	}
+	if oldCwd != c.FS.State.Cwd {
+		c.shell.rememberMovedCwd(c.FS.State.Env, oldCwd)
+	}
+	for cwd, target := range moved {
+		saved := c.shell.savedCwds[cwd]
+		saved.shell.rememberMovedCwd(saved.env, *cwd)
+		*cwd = target
+	}
+	return nil
+}
+
+func pathInDirectory(name, dir string) bool {
+	return name == dir || dir == "/" || strings.HasPrefix(name, dir+"/")
+}
+
+// The active directory lives in the staged overlay. Suspended shells
+// keep theirs on the stack, so delay updating them until the edit commits.
+type directoryMoves map[*string]string
+
+func (moves directoryMoves) rename(c *Call, source, target string) error {
+	relocate := func(cwd string) (string, error) {
+		if pathInDirectory(cwd, target) {
+			return "", fmt.Errorf("cannot replace %q: directory contains the working directory", target)
+		}
+		if !pathInDirectory(cwd, source) {
+			return cwd, nil
+		}
+		if !c.sameMount(source, target) {
+			return "", fmt.Errorf("cannot move working directory %q across mounts", cwd)
+		}
+		return target + strings.TrimPrefix(cwd, source), nil
+	}
+	if c.shell != nil {
+		for cwd := range c.shell.savedCwds {
+			name, ok := moves[cwd]
+			if !ok {
+				name = *cwd
+			}
+			next, err := relocate(name)
+			if err != nil {
+				return err
+			}
+			if next != name {
+				moves[cwd] = next
+			}
+		}
+	}
+	next, err := relocate(c.FS.State.Cwd)
+	if err == nil {
+		c.FS.State.Cwd = next
+	}
+	return err
 }
 
 type copyOptions struct {

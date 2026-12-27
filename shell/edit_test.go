@@ -230,6 +230,44 @@ func TestRemoveSkipsDotOperands(t *testing.T) {
 	}
 }
 
+func TestWorkingDirectoryGuardsAndRollback(t *testing.T) {
+	for _, script := range []string{
+		"mv ../dir /scratch",
+		"result=$(cd ..; mv dir /scratch)",
+		"mv ../dir ../missing ../dest",
+		"result=$(cd ..; mv dir missing dest)",
+		"rm -rf ../dir",
+		"result=$(cd ..; rm -rf dir)",
+		"mv .. ../moved",
+		"mv . ../moved",
+	} {
+		t.Run(script, func(t *testing.T) {
+			ws, _, _ := gitFixture(t)
+			if err := ws.Mkdir(t.Context(), "dest", false); err != nil {
+				t.Fatal(err)
+			}
+			stamp := ws.State.ModificationClock
+			status, out, diag := runScript(t, ws, "cd dir; "+script+"; echo $?; pwd; echo \"$PWD\"; cat file.txt")
+			if status != 0 || out != "1\n/project/dir\n/project/dir\nold\n" || diag == "" {
+				t.Fatalf("status %d, stdout %q, stderr %q", status, out, diag)
+			}
+			if ws.State.Cwd != "/project/dir" || ws.State.ModificationClock != stamp {
+				t.Fatalf("failed edit changed directory or tree: cwd=%q clock=%d, want %d", ws.State.Cwd, ws.State.ModificationClock, stamp)
+			}
+		})
+	}
+}
+
+func TestMoveCannotDisplaceOpenDirectory(t *testing.T) {
+	for _, script := range []string{"mv ../../dir ..", "result=$(cd ../..; mv dir dest)"} {
+		ws, _, _ := gitFixture(t)
+		status, out, diag := runScript(t, ws, "mkdir -p dest/dir; cd dest/dir; "+script+"; echo $?; cat ../../dir/file.txt")
+		if status != 0 || out != "1\nold\n" || diag == "" || ws.State.Cwd != "/project/dest/dir" {
+			t.Fatalf("%q: status %d, stdout %q, stderr %q, cwd %q", script, status, out, diag, ws.State.Cwd)
+		}
+	}
+}
+
 func TestCopyForceRollbackAndEmptyOperands(t *testing.T) {
 	ctx := t.Context()
 	ws := syntaxWorkspace(t)
