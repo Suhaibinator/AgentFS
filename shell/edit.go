@@ -110,7 +110,7 @@ func remove(ctx context.Context, c *Call) error {
 	recursive := options['r'] || options['R']
 	// rm refuses a "." or ".." operand, as with "rm -rf .*", but still
 	// removes the other operands and then exits with status 1.
-	refused := false
+	var refused []string
 	err = atomicEdit(c, func() error {
 		for _, name := range paths {
 			entry, err := c.statEditPath(ctx, name)
@@ -130,10 +130,7 @@ func remove(ctx context.Context, c *Call) error {
 				return fmt.Errorf("cannot remove %s: Is a directory", c.quotePath(name))
 			}
 			if leaf := path.Base(name); leaf == "." || leaf == ".." {
-				refused = true
-				if err := writeText(c.Stderr, fmt.Sprintf("rm: refusing to remove '.' or '..' directory: skipping %s\n", c.quotePath(name))); err != nil {
-					return err
-				}
+				refused = append(refused, name)
 				continue
 			}
 			if err := c.removePath(ctx, name, recursive); err != nil {
@@ -142,7 +139,14 @@ func remove(ctx context.Context, c *Call) error {
 		}
 		return nil
 	})
-	if err == nil && refused {
+	// Redirected diagnostics are writes to the live workspace. Send them
+	// after the staged edit so its commit cannot undo their timestamps.
+	for _, name := range refused {
+		if writeErr := writeText(c.Stderr, fmt.Sprintf("rm: refusing to remove '.' or '..' directory: skipping %s\n", c.quotePath(name))); writeErr != nil {
+			return writeErr
+		}
+	}
+	if err == nil && len(refused) != 0 {
 		return Exit(1)
 	}
 	return err

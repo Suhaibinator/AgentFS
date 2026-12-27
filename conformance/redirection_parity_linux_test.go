@@ -53,6 +53,10 @@ func TestLinuxCacheRedirectOutput(t *testing.T) {
 		"{ echo first; cp a.txt out; echo last; } >out; cat out",
 		"{ echo first; sed -i s/first/changed/ out; echo last; } >out; cat out",
 		"{ echo first; find out -delete; echo last; } >out; test ! -e out",
+		"rm -r . 2>err; cat err",
+		"rm -r ./dir/.. b.txt 2>err; cat err",
+		"{ rm -r . b.txt; echo after >&2; } 2>>a.txt; cat a.txt",
+		"rm -r . missing 2>out; cat out",
 		"{ echo first; echo next | tee -a out >/dev/null; echo last; } >>out; cat out",
 		"{ echo first; echo next | tee out >/dev/null; echo last; } >out; cat out",
 	} {
