@@ -547,8 +547,6 @@ func (r gitRepo) replacedOpenFiles(ctx context.Context, next vfs.Mount, keep map
 	if r.call.shell == nil || sameRepo && r.mount.Commit == next.Commit {
 		return nil, nil
 	}
-	target := r
-	target.mount = next
 	var replaced []string
 	for p := range r.call.shell.files {
 		if keep[p] || !r.owns(p) {
@@ -558,19 +556,44 @@ func (r gitRepo) replacedOpenFiles(ctx context.Context, next vfs.Mount, keep map
 			replaced = append(replaced, p)
 			continue
 		}
-		old, err := r.base(ctx, p)
+		changed, err := r.openFileChanged(ctx, next, p)
 		if err != nil {
 			return nil, err
 		}
-		file, err := target.localFile(ctx, nil, p)
-		if err != nil {
-			return nil, err
-		}
-		if gitChange(old, file) != ' ' {
+		if changed {
 			replaced = append(replaced, p)
 		}
 	}
 	return replaced, nil
+}
+
+// Within one repository, matching IDs and modes prove a regular file is
+// unchanged. Different or unknown IDs still require comparing the bytes.
+func (r gitRepo) openFileChanged(ctx context.Context, next vfs.Mount, p string) (bool, error) {
+	base, err := r.call.FS.BaseTreeStat(ctx, p)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	target, found, lookupErr := scm.LookupTreeEntry(ctx, r.provider, next.Repository, next.Commit, r.relative(path.Dir(p)), path.Base(p))
+	if lookupErr == nil && found && base.Mode.IsRegular() && base.Mode == target.Mode && base.OID != "" && base.OID == target.OID {
+		return false, nil
+	}
+	// Preserve the old read error first and reuse both metadata lookups.
+	old, err := r.baseEntry(ctx, p, base.Entry())
+	if err != nil {
+		return false, err
+	}
+	if errors.Is(lookupErr, fs.ErrNotExist) {
+		return old.found, nil
+	}
+	if lookupErr != nil || !found {
+		return old.found, lookupErr
+	}
+	file, err := r.remoteFile(ctx, next.Commit, r.relative(p), target.Entry())
+	if err != nil {
+		return false, err
+	}
+	return gitChange(old, file) != ' ', nil
 }
 
 // switchMount moves the mount's HEAD to next if no working changes, staged
