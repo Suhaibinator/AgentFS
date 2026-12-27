@@ -1008,6 +1008,7 @@ var posixClassNames = map[string]bool{
 }
 
 var errUnmatchedBracket = errors.New("unmatched [, [^, [:, [., or [=")
+var errInvalidRangeEnd = errors.New("invalid range end")
 
 // posixBracketEnd returns the offset after the bracket expression opening at
 // start, without validating its contents.
@@ -1035,11 +1036,6 @@ func posixBracketEnd(p string, start int) (int, bool) {
 	}
 	return 0, false
 }
-
-// Keep both endpoints for tools such as ripgrep that identify them.
-type reversedRange struct{ low, high rune }
-
-func (reversedRange) Error() string { return "invalid range end" }
 
 // posixBracketDialect translates a bracket expression for the caller's syntax.
 func posixBracketDialect(p string, start int, dialect posixDialect) (string, int, error) {
@@ -1217,7 +1213,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 		hasRange := i+1 < len(p) && p[i] == '-' && p[i+1] != ']'
 		if !isChar && !collating {
 			if !dialect.shellGlob && hasRange {
-				return "", 0, errors.New("invalid range end")
+				return "", 0, errInvalidRangeEnd
 			}
 			continue
 		}
@@ -1227,7 +1223,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 		if hasRange {
 			i++
 			if !dialect.shellGlob && p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
-				return "", 0, errors.New("invalid range end")
+				return "", 0, errInvalidRangeEnd
 			}
 			highCollating := foldFind && strings.HasPrefix(p[i:], "[.")
 			high, validHigh, err := member(true)
@@ -1258,7 +1254,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				continue
 			}
 			if !dialect.gitWildmatch {
-				return "", 0, reversedRange{low, high}
+				return "", 0, errInvalidRangeEnd
 			}
 		} else if !isChar {
 			continue
