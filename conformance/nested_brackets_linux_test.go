@@ -1,0 +1,24 @@
+package conformance
+
+import "testing"
+
+func TestLinuxCacheNestedBrackets(t *testing.T) {
+	for _, locale := range []string{"C", "C.UTF-8"} {
+		for _, script := range []string{
+			// An early match leaves the second bracket in the suffix.
+			// A failed equivalence test reads its contents as more members.
+			`case Z in [X[=a=]]Z[ac]) echo matched;; esac`,
+			`for p in '[X[=a=]]Z[ac]' '[X[=a=]]Z[b-d]' '[X[=a=]]Z[!ac]' '[X[=a=]]Z*[ac]'; do for x in X a c Z '[' ']' XZa aZc aZb ZZa XZbc; do case "$x" in $p) printf '<%s:%s>' "$p" "$x";; esac; done; done`,
+			// The dash makes the closing bracket a range endpoint.
+			`for x in X-a a-c ']' '[' -; do case "$x" in [X[=a=]]-[ac]) echo "$x";; esac; done`,
+			// The range consumes the first '[' literally. A match on '='
+			// then encounters an invalid [= while skipping the rest.
+			`set -o pipefail; mkdir d; cd d; touch X x 'X]' '[]' '=]'; find . -name '[Xb-[=[=]]' | sort`,
+			`set -o pipefail; mkdir d; cd d; touch X x 'Xz]' '[z]' '=z]'; find . -iname '[Xb-[=[=]z]' | sort`,
+		} {
+			t.Run(locale+"/"+script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: locale != "C", script: script})
+			})
+		}
+	}
+}

@@ -1098,8 +1098,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				// A negated expression must take this path to match.
 				if !dialect.fnmatch && i < len(p) && p[i] == ']' {
 					rest := p[i+1:]
-					end := strings.IndexAny(rest, "[]\\")
-					if negated || matched.offset == 0 && end >= 0 && rest[end] == ']' {
+					if negated || matched.offset == 0 && matched.continuesAfterEquivalence(rest, dialect) {
 						if !negated {
 							matched.offset, matched.resume = class.Len(), i+1
 						}

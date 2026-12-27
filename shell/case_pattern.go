@@ -115,18 +115,26 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 // can resume at a different ']' on this path than when reading members.
 // Keep both endings when a nested bracket makes that distinction visible.
 type bracketMatch struct {
-	offset int // expression length before the nested member
-	resume int // next pattern byte after a match, -1 for no match
+	offset   int    // expression length before the nested member
+	resume   int    // next pattern byte after a match, -1 for no match
+	exclude  int    // expression length through rejected members
+	trailing string // suffix containing a bracket on the early path
 }
 
 func (m *bracketMatch) nested(p string, i, offset int, rangeEnd, fnmatch bool) {
-	if m.offset != 0 || offset <= 1 {
+	if offset <= 1 {
 		return
 	}
 	kind := p[i+1]
 	value, n := utf8.DecodeRuneInString(p[i+2:])
 	end := i + 2 + n
 	switch {
+	case m.offset != 0:
+		// A range can expose a malformed [= inside a valid [=x=].
+		// fnmatch rejects intervening matches that skip that opener.
+		if fnmatch && i < m.resume && kind == '=' && !strings.HasPrefix(p[end:], "=]") {
+			m.exclude = offset
+		}
 	case kind == '=' && fnmatch:
 		// fnmatch validates even a skipped equivalence member.
 		if !strings.HasPrefix(p[end:], "=]") {
@@ -156,6 +164,32 @@ func (m *bracketMatch) nested(p string, i, offset int, rangeEnd, fnmatch bool) {
 	}
 }
 
+// Bash continues past a failed equivalence test up to the next closing
+// bracket. A plain bracket in that span remains a pattern on the early path.
+func (m *bracketMatch) continuesAfterEquivalence(rest string, dialect posixDialect) bool {
+	i := strings.IndexAny(rest, "[]\\")
+	if i < 0 || rest[i] == '\\' {
+		return false
+	}
+	if rest[i] == ']' {
+		return true
+	}
+	// Leave ranges starting at ']' and overlapping POSIX delimiters
+	// to the normal parser. Only split at a self-contained bracket.
+	body := rest[i+1:]
+	end := strings.IndexAny(body, "[]\\:=.")
+	if rest[0] == '-' || end <= 0 || body[end] != ']' {
+		return false
+	}
+	// Limiting the input to a single plain bracket prevents nested parsing.
+	part, _, err := posixBracketDialect(rest[:i+end+2], i, dialect)
+	if err != nil {
+		return false
+	}
+	m.trailing = bracketSuffix(rest[:i]) + part
+	return true
+}
+
 func (m bracketMatch) pattern(p string, class string, next int) (string, int) {
 	if m.resume == next {
 		// Member parsing stopped at the inner ']' but the skip scan
@@ -167,20 +201,28 @@ func (m bracketMatch) pattern(p string, class string, next int) (string, int) {
 		m.resume = next + k + 1
 	}
 	early := class[:m.offset] + "]"
-	late := bracketDifference(class, early)
+	excluded := early
+	if m.exclude > m.offset {
+		excluded = class[:m.exclude] + "]"
+	}
+	late := bracketDifference(class, excluded)
 	if m.resume < 0 {
 		return late, next
+	}
+	if m.trailing != "" {
+		return "(?:" + early + m.trailing + "|" + late + ")", next
 	}
 	end := max(next, m.resume)
 	if strings.ContainsAny(p[min(next, m.resume):end], "[\\") {
 		return class, next
 	}
-	suffix := func(at int) string {
-		text := regexp.QuoteMeta(p[at:end])
-		text = strings.ReplaceAll(text, `\*`, ".*")
-		return strings.ReplaceAll(text, `\?`, ".")
-	}
-	return "(?:" + early + suffix(m.resume) + "|" + late + suffix(next) + ")", end
+	return "(?:" + early + bracketSuffix(p[m.resume:end]) + "|" + late + bracketSuffix(p[next:end]) + ")", end
+}
+
+func bracketSuffix(pattern string) string {
+	text := regexp.QuoteMeta(pattern)
+	text = strings.ReplaceAll(text, `\*`, ".*")
+	return strings.ReplaceAll(text, `\?`, ".")
 }
 
 // A character that already matched cannot backtrack into a second
