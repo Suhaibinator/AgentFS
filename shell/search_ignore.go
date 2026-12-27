@@ -260,7 +260,9 @@ func splitIgnoreLine(line string, ripgrep bool) (display, pattern string, negate
 		return "", "", false, false
 	}
 	pattern, negate = strings.CutPrefix(line, "!")
-	if !negate && len(line) > 1 && line[0] == '\\' && (line[1] == '#' || line[1] == '!') {
+	// Git counts the escape as the first metacharacter when deciding
+	// whether a later ** can cross directories. Leave it for ignoreGlob.
+	if ripgrep && len(line) > 1 && line[0] == '\\' && (line[1] == '#' || line[1] == '!') {
 		pattern = line[1:]
 	}
 	pattern, dirOnly = strings.CutSuffix(pattern, "/")
