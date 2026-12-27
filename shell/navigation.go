@@ -110,15 +110,14 @@ func cd(ctx context.Context, call *Call) error {
 	if err != nil {
 		return err
 	}
-	previous := false
 	if len(args) != 0 && args[0] == "--" {
 		args = args[1:]
-	} else if len(args) > 0 && args[0] == "-" {
-		previous = true
 	}
 	if len(args) > 1 {
 		return usageErrorf("expected at most one path")
 	}
+	// In Bash, "-" selects OLDPWD even after the option terminator.
+	previous := len(args) == 1 && args[0] == "-"
 	env := call.FS.State.Env
 	fail := func(message string) error {
 		if call.Stderr == nil {

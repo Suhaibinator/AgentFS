@@ -13,6 +13,17 @@ func TestLinuxCacheLocalPwdAndCdDash(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheCdDashAfterOptions(t *testing.T) {
+	for _, command := range []string{`cd -- -`, `cd -P -- -`, `cd -- ./-`} {
+		t.Run(command, func(t *testing.T) {
+			script := `mkdir dir/-; echo keep >dir/-/private; cd dir; ` + command +
+				` && rm -f private; echo "$?/$PWD/$OLDPWD"; pwd`
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+	runOracle(t, oracleCase{linuxMatrix: true, script: `mkdir -- -; cd -- -`})
+}
+
 func TestLinuxCacheEmptyCdAfterMove(t *testing.T) {
 	const move = `base=$PWD; mkdir spot; cd spot; mv ../spot ../moved; `
 	for _, command := range []string{
