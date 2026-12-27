@@ -83,6 +83,27 @@ func TestLinuxCacheRipgrepSharedContext(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheRipgrepContextReadAhead(t *testing.T) {
+	// In multiline mode an LF line anchor makes ripgrep consume the
+	// whole stream, including when only one alternative uses the anchor.
+	for _, script := range []string{
+		"{ rg -Um1 -A1 '^x'; wc -c; } <lines",
+		"{ rg -Um1 -A1 'x$'; wc -c; } <lines",
+		"{ rg -Um1 -A1 'x|^qqq'; wc -c; } <lines",
+		"{ rg -Uxm1 -A1 x; wc -c; } <lines",
+		"{ rg -Um1 -A1 x; wc -c; } <lines",
+		"{ rg -Uwm1 -A1 x; wc -c; } <lines",
+		"{ rg -Um1 -A1 --null-data '^x'; wc -c; } <records",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "lines", data: "x\ny\n" + strings.Repeat("z", 8192)},
+				{name: "records", data: "x\x00y\x00" + strings.Repeat("z", 8192)},
+			}})
+		})
+	}
+}
+
 func TestLinuxCacheRipgrepBuffer(t *testing.T) {
 	for _, args := range []string{
 		"--no-filename short", "--no-filename exact", "--no-filename long",

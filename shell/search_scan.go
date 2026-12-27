@@ -314,7 +314,8 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		// on redirected stdin, ripgrep can read its newly published
 		// output while collecting trailing context.
 		follow := s.ripgrep && input != nil && showContext && options.after > 0 &&
-			mode == binaryAsText && !bom && options.encoding.fallback == nil && reportJSON == nil
+			mode == binaryAsText && !bom && options.encoding.fallback == nil && reportJSON == nil &&
+			!(flags['U'] && options.recordEnd == "\n" && s.patterns[0].hasLineAnchor())
 		offset := 0
 		for i := 0; ; i++ {
 			if err := ctx.Err(); err != nil {
