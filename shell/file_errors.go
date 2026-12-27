@@ -109,18 +109,48 @@ func (c *Call) quotePath(name string) string {
 				text.WriteString("'$'")
 			}
 			escaped = true
-			for _, b := range []byte(name[:n]) {
-				if i := strings.IndexByte("\a\b\f\n\r\t\v", b); i >= 0 {
-					text.WriteByte('\\')
-					text.WriteByte("abfnrtv"[i])
-				} else {
-					fmt.Fprintf(&text, "\\%03o", b)
-				}
-			}
+			writePathEscapes(&text, name[:n])
 		}
 		name = name[n:]
 	}
 	text.WriteByte('\'')
+	return text.String()
+}
+
+func writePathEscapes(text *strings.Builder, raw string) {
+	for _, b := range []byte(raw) {
+		if i := strings.IndexByte("\a\b\f\n\r\t\v", b); i >= 0 {
+			text.WriteByte('\\')
+			text.WriteByte("abfnrtv"[i])
+		} else {
+			fmt.Fprintf(text, "\\%03o", b)
+		}
+	}
+}
+
+// GNU find uses locale quotation marks and backslash escapes in diagnostic
+// paths. Only the closing quotation mark needs to be escaped.
+func (c *Call) quoteFindPath(name string) string {
+	wide := usesUTF8Locale(c.FS.State.Env)
+	left, right := '\'', '\''
+	if wide {
+		left, right = '‘', '’'
+	}
+	var text strings.Builder
+	text.WriteRune(left)
+	for len(name) > 0 {
+		r, n := utf8.DecodeRuneInString(name)
+		if printablePathRune(r, n, wide) {
+			if r == '\\' || r == right {
+				text.WriteByte('\\')
+			}
+			text.WriteString(name[:n])
+		} else {
+			writePathEscapes(&text, name[:n])
+		}
+		name = name[n:]
+	}
+	text.WriteRune(right)
 	return text.String()
 }
 

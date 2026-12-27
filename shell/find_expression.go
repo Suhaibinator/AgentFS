@@ -79,9 +79,9 @@ func find(ctx context.Context, call *Call) error {
 
 	w := findWalker{parser: p, expr: expr}
 	for _, root := range roots {
-		entry, err := call.FS.Stat(ctx, root)
+		entry, err := call.statEditPath(ctx, root)
 		if err != nil {
-			if err := w.diagnostic(ctx, err); err != nil {
+			if err := w.pathError(ctx, root, err); err != nil {
 				return err
 			}
 			continue
@@ -429,14 +429,14 @@ func findDelete(e *findEntry) (bool, error) {
 			return true, nil
 		}
 		if path.Base(e.target) == "." {
-			return false, e.walker.diagnostic(e.ctx, fmt.Errorf("cannot delete '%s': Invalid argument", e.target))
+			return false, e.walker.diagnostic(e.ctx, fmt.Errorf("cannot delete %s: Invalid argument", call.quoteFindPath(e.target)))
 		}
 		children, err := filesystem.ReadDir(e.ctx, e.target)
 		if err != nil {
 			return false, err
 		}
 		if len(children) != 0 || path.Base(e.target) == ".." {
-			err := fmt.Errorf("cannot delete '%s': Directory not empty", e.target)
+			err := fmt.Errorf("cannot delete %s: Directory not empty", call.quoteFindPath(e.target))
 			return false, e.walker.diagnostic(e.ctx, err)
 		}
 	}
@@ -476,7 +476,7 @@ func (w *findWalker) walk(ctx context.Context, target string, node scm.Entry, de
 	if node.Mode.IsDir() && (p.depthFirst || !e.pruned) && (p.maxDepth < 0 || depth < p.maxDepth) {
 		children, err := p.call.FS.ReadDir(ctx, target)
 		if err != nil {
-			return w.diagnostic(ctx, err)
+			return w.pathError(ctx, target, err)
 		}
 		prefix := target
 		if !strings.HasSuffix(prefix, "/") {
@@ -494,6 +494,14 @@ func (w *findWalker) walk(ctx context.Context, target string, node scm.Entry, de
 	return nil
 }
 
+func (w *findWalker) pathError(ctx context.Context, name string, err error) error {
+	if isLimitError(err) || isContextInterruption(err) {
+		return err
+	}
+	reason, _ := linuxError(err)
+	return w.diagnostic(ctx, fmt.Errorf("%s: %s", w.parser.call.quoteFindPath(name), reason))
+}
+
 func (w *findWalker) diagnostic(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
@@ -502,7 +510,7 @@ func (w *findWalker) diagnostic(ctx context.Context, err error) error {
 		return err
 	}
 	w.failed = true
-	return writeText(w.parser.call.Stderr, fmt.Sprintf("find: %v\n", err))
+	return reportTextOperand(w.parser.call, "find", err)
 }
 
 type findExec struct {

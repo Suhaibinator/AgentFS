@@ -111,6 +111,20 @@ func TestLinuxCacheBufferedDiagnostics(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheFindBufferedDiagnostics(t *testing.T) {
+	for _, locale := range []string{"C", "C.UTF-8"} {
+		for _, script := range []string{
+			"echo x >a; find a missing out -size +0c -print >out; echo $?; cat out",
+			"echo x >a; find a missing a -print >out 2>&1; echo $?; cat out",
+			"find a.txt 'é' \"a'b\" 'x\\y' 'x\ny' 'a’b' a.txt/child '' -print >out 2>&1; echo $?; cat out",
+		} {
+			t.Run(locale+"/"+script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: locale != "C", script: script})
+			})
+		}
+	}
+}
+
 func TestLinuxCacheRedirectModificationOrder(t *testing.T) {
 	// Check the reverse order so that equal stamps on a coarse native
 	// filesystem are harmless. Closing a descriptor is not another write.
