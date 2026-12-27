@@ -71,3 +71,28 @@ func TestLinuxCacheHeadOmitLast(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheLegacyLineCounts(t *testing.T) {
+	for _, script := range []string{
+		"{ tail -0 - b.txt -; cat; } <a.txt",
+		"{ tail -1 - -; cat; } <a.txt",
+		"tail -1 -- - <a.txt",
+		"tail +2 -- - <a.txt",
+		"tail +2 -- <a.txt",
+		"tail -2l -- a.txt",
+		"tail -1 -- a.txt b.txt",
+		"tail -1 missing b.txt",
+		"tail -n1 missing b.txt",
+		"tail +2 -- a.txt b.txt",
+		"tail +2 -n1 <a.txt",
+		"tail a.txt -1",
+		"head -1l a.txt b.txt",
+		"head -1 -n2 a.txt",
+		"head -n1 -2 a.txt",
+		"head a.txt -1",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}

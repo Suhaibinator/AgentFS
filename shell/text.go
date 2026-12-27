@@ -283,6 +283,7 @@ func (r textContextReader) Read(p []byte) (int, error) {
 func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 	count := 10
 	fromStart := !tail
+	argc := len(args)
 	var paths []string
 	for len(args) > 0 {
 		arg := args[0]
@@ -311,6 +312,14 @@ func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 			if arg[1] < '0' || arg[1] > '9' {
 				return 0, false, nil, usageErrorf("unsupported option %q", arg)
 			}
+			if tail {
+				// Valid obsolete tail forms were converted to -n already.
+				return 0, false, nil, fmt.Errorf("option used in invalid context -- %c", arg[1])
+			}
+			if len(args) != argc-1 {
+				return 0, false, nil, fmt.Errorf("invalid trailing option -- %c\nTry 'head --help' for more information.", arg[1])
+			}
+			value = strings.TrimRight(value, "l")
 		}
 		if tail {
 			// GNU tail remembers a leading + across later -n options.
@@ -492,19 +501,37 @@ func headCommand(ctx context.Context, c *Call) error {
 	})
 }
 
-// tailObsoleteOffset matches the obsolescent "tail +N" form, which GNU and BSD
-// tail accept as the first argument when at most one file operand follows.
-var tailObsoleteOffset = regexp.MustCompile(`^\+([0-9]+)([bcl]?)(f?)$`)
+// GNU tail accepts a leading +N or -N only before at most one file
+// operand. A lone "-" is stdin, and "--" ends option processing.
+var tailObsoleteOffset = regexp.MustCompile(`^([+-][0-9]+)([bcl]?)(f?)$`)
+
+func tailOffsetArgs(args []string) ([]string, error) {
+	if len(args) == 0 {
+		return args, nil
+	}
+	match := tailObsoleteOffset.FindStringSubmatch(args[0])
+	if match == nil {
+		return args, nil
+	}
+	paths := args[1:]
+	if len(paths) > 0 && paths[0] == "--" {
+		paths = paths[1:]
+	} else if len(paths) > 0 && paths[0] != "-" && strings.HasPrefix(paths[0], "-") {
+		return args, nil
+	}
+	if len(paths) > 1 {
+		return args, nil
+	}
+	if match[2] == "b" || match[2] == "c" || match[3] != "" {
+		return nil, usageErrorf("unsupported obsolete option %q. Use tail -n +N for a line offset", args[0])
+	}
+	return append([]string{"-n", match[1], "--"}, paths...), nil
+}
 
 func tailCommand(ctx context.Context, c *Call) error {
-	args := c.Args
-	if len(args) > 0 && len(args) <= 2 {
-		if match := tailObsoleteOffset.FindStringSubmatch(args[0]); match != nil {
-			if match[2] == "b" || match[2] == "c" || match[3] != "" {
-				return usageErrorf("unsupported obsolete option %q. Use tail -n +N for a line offset", args[0])
-			}
-			args = append([]string{"-n", "+" + match[1], "--"}, args[1:]...)
-		}
+	args, err := tailOffsetArgs(c.Args)
+	if err != nil {
+		return err
 	}
 	count, fromStart, paths, err := lineCountArgs(args, true)
 	if err != nil {

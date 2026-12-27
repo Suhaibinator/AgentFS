@@ -117,7 +117,9 @@ func TestTextCommands(t *testing.T) {
 		{command: "tail", args: []string{"--lines=+2", "notes.txt"}, want: "Special note\ntext not ending with a newline"},
 		{command: "tail", args: []string{"-n", "+0"}, stdin: "one\ntwo", want: "one\ntwo"},
 		{command: "tail", args: []string{"-n", "-1"}, stdin: "one\ntwo", want: "two"},
-		{command: "tail", args: []string{"-1", "missing", "sub/log"}, want: "==> sub/log <==\nSpecial child\n", exit: 1},
+		// GNU tail rejects the obsolete -1 form with multiple files before
+		// opening any operand. Use -n1 to exercise continuation after ENOENT.
+		{command: "tail", args: []string{"-n1", "missing", "sub/log"}, want: "==> sub/log <==\nSpecial child\n", exit: 1},
 		{command: "grep", args: []string{"-in", "special"}, stdin: "a\nSpecial\n", want: "2:Special\n"},
 		{command: "grep", args: []string{"a+b", "-n"}, stdin: "aaab\na+b\n", want: "2:a+b\n"},
 		{command: "grep", args: []string{`a^b$`}, stdin: "a^b\nab\na^bc\n", want: "a^b\n"},
