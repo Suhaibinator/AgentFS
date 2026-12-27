@@ -60,6 +60,9 @@ func TestLinuxCacheBashFields(t *testing.T) {
 		`f() { IFS=': '; printf '<%s>' $*; echo; printf '<%s>' $@; echo; }; f '  a' ' ' bc; f 'a' '  ' ''; f 'a' ' :: b '`,
 		`f() { IFS=''; printf '<%s>' $*; echo; printf '<%s>' $@; echo; }; f '  a' ' ' bc; f '' x '' y`,
 		`f() { IFS=:; printf '<%s>' "$@"; echo; printf '<%s>' "$*"; echo; }; f a '' b; f; f '' ''`,
+		`f() { printf '<%s>' ""$* ""$@ ""; echo; }; f '' '' b; f ' a' 'b '; f`,
+		`f() { echo "$#"; printf '<%s>' "$@"; echo; }; v=' '; f ""$v; f ""$v""; f $v""$v; f $v`,
+		`IFS=' :'; empty=; v='  a : : b  '; printf '<%s>' "$empty"$v"$empty" $v ""$v""`,
 		`v=é; f() { echo "$l"; }; LC_ALL=C.UTF-8 l=${#v} f; echo "${#v}"`,
 	} {
 		t.Run(script, func(t *testing.T) {

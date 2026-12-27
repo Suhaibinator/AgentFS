@@ -135,7 +135,9 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 	present, glob := false, false
 	pendingWhitespace := false
 	flush := func(keepEmpty bool) {
-		if value.Len() != 0 || keepEmpty {
+		// An explicit empty quote contributes a field even if the next
+		// expansion starts or ends with IFS whitespace.
+		if present || keepEmpty {
 			fields = append(fields, field{value.String(), pattern.String(), glob})
 		}
 		value.Reset()
@@ -193,7 +195,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 		if part.startsArgument {
 			switch {
 			case part.quoted || ifs == "":
-				flush(present && !pendingWhitespace)
+				flush(false)
 			case strings.ContainsRune(" \t\n", rune(ifs[0])):
 				// A whitespace separator can combine with an IFS delimiter
 				// at the start of the following argument.
@@ -208,7 +210,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 	}); err != nil {
 		return nil, err
 	}
-	flush(!split || present && !pendingWhitespace)
+	flush(!split)
 	return fields, nil
 }
 
