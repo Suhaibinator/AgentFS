@@ -7,7 +7,9 @@ import (
 	"io"
 	"io/fs"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
 )
 
 func TestTeeDestinations(t *testing.T) {
@@ -58,6 +60,32 @@ func TestTeeLimitsAndEarlyReader(t *testing.T) {
 	data, err := workspace.ReadFile(t.Context(), "prefix")
 	if code != 141 || out != "1\n" || diag != "" || err != nil || !bytes.HasPrefix(data, []byte("1\n2\n")) || len(data) > pipeCapacity {
 		t.Fatalf("early reader = %d, %q, %q, %d cached bytes, %v", code, out, diag, len(data), err)
+	}
+}
+
+func TestTeeReadFailureKeepsForwardedBytes(t *testing.T) {
+	for _, script := range []string{"tee saved", "tee -a a.txt saved"} {
+		t.Run(script, func(t *testing.T) {
+			ws := syntaxWorkspace(t)
+			engine := New()
+			engine.Stdin = func(string, io.Writer) io.Reader {
+				return io.MultiReader(strings.NewReader("partial\n"), iotest.ErrReader(syscall.EIO))
+			}
+			var out, diag strings.Builder
+			code, err := engine.Run(t.Context(), ws, script, &out, &diag)
+			if err != nil || code != 1 || out.String() != "partial\n" || diag.String() != "tee: read error: Input/output error\n" {
+				t.Errorf("tee = %d, %v, stdout %q, stderr %q", code, err, out.String(), diag.String())
+			}
+			original := "alpha\n"
+			if strings.HasPrefix(script, "tee -a") {
+				original += "partial\n"
+			}
+			for name, want := range map[string]string{"saved": "partial\n", "a.txt": original} {
+				if data, err := ws.ReadFile(t.Context(), name); err != nil || string(data) != want {
+					t.Errorf("%s = %q, %v, want %q", name, data, err, want)
+				}
+			}
+		})
 	}
 }
 

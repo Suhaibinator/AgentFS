@@ -2,11 +2,9 @@ package shell
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"syscall"
 
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
@@ -48,9 +46,9 @@ func teeCommand(ctx context.Context, c *Call) (result error) {
 		remaining: max(32<<20, r.limit), fail: fail,
 	}
 	defer func() {
-		// A downstream reader may have stopped early. Keep the blocks
-		// already forwarded, then propagate the broken pipe.
-		flush := result == nil || isBrokenPipe(result)
+		// A read error or a downstream pipe closing cannot undo blocks
+		// already forwarded. Only an interrupted execution discards them.
+		flush := !isLimitError(result) && !isContextInterruption(result)
 		for _, target := range out.targets {
 			if err := r.files.closeOutput(ctx, target.file, flush); err != nil {
 				if err := fail(target.name, err); err != nil {
@@ -103,11 +101,20 @@ func teeCommand(ctx context.Context, c *Call) (result error) {
 	if len(out.targets) != 0 {
 		dst = io.MultiWriter(dst, &out)
 	}
-	_, err = io.CopyBuffer(dst, textContextReader{ctx, c.Stdin}, make([]byte, teeBlockSize))
-	if errors.Is(err, syscall.EISDIR) {
-		return errors.New("read error: Is a directory")
-	}
+	_, err = io.CopyBuffer(dst, teeInput{textContextReader{ctx, c.Stdin}}, make([]byte, teeBlockSize))
 	return err
+}
+
+// Diagnose input failures separately from errors writing the same block.
+type teeInput struct{ textContextReader }
+
+func (r teeInput) Read(p []byte) (int, error) {
+	n, err := r.textContextReader.Read(p)
+	if err != nil && err != io.EOF && !isContextInterruption(err) && !isLimitError(err) && !isBrokenPipe(err) {
+		reason, _ := linuxError(err)
+		return n, fmt.Errorf("read error: %s", reason)
+	}
+	return n, err
 }
 
 type teeTarget struct {
