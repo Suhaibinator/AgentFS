@@ -316,17 +316,21 @@ func compileFindGlob(value string, fold, utf8 bool) (func(string) bool, error) {
 	if !strings.ContainsAny(value, "?[") {
 		return primary.MatchString, nil
 	}
-	fallback, err := compileGlobPattern(patternBytes(value), posixDialect{fnmatch: true, ignoreCase: fold})
+	bytePattern := patternBytes(value)
+	fallback, err := compileGlobPattern(bytePattern, posixDialect{fnmatch: true, ignoreCase: fold})
 	if err != nil {
 		// A valid character range can be invalid when split into bytes.
 		return primary.MatchString, nil
 	}
+	// A multibyte bracket member can change the pattern's meaning
+	// even when the path itself contains only ASCII bytes.
+	differentPattern := bytePattern != value
 	return func(name string) bool {
 		if primary.MatchString(name) {
 			return true
 		}
 		input := patternBytes(name)
-		return input != name && fallback.MatchString(input)
+		return (differentPattern || input != name) && fallback.MatchString(input)
 	}, nil
 }
 

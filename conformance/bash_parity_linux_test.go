@@ -156,6 +156,8 @@ func TestLinuxCacheBashPatterns(t *testing.T) {
 		`for p in '[[=a=]' '[[.a.]' '[[:alpha:]' '[[::]' '[[:a]'; do for x in '[a' '[=' '[:' '[.' 'a' '[' ':'; do case "$x" in $p) printf '<%s:%s>' "$p" "$x";; esac; done; done`,
 		`for p in '[a-[:alpha:]]' '[!a-[:digit:]]' '[a-[=z=]]'; do for x in 'a]' 'd]' '=]' 'z]' '[]' a z; do case "$x" in $p) printf '<%s:%s>' "$p" "$x";; esac; done; done`,
 		`touch 'x[a.txt' 'x[:.txt' 'xa].txt'; printf '<%s>\n' x[[=a=].txt x[[:alpha:].txt x[a-[:alpha:]].txt`,
+		`for x in a b c ']' '[!a]'; do case "$x" in [![=a=]]) printf 'last <%s>' "$x";; esac; [[ $x == [![=a=]b] ]] && printf 'first <%s>' "$x"; done`,
+		`touch xa.txt xb.txt; printf '<%s>\n' x[![=a=]].txt x[![.a.]].txt`,
 		`case a in [[=a=]]) echo matched;; *) echo missed;; esac`,
 		`case a in [[.a.]]) echo matched;; *) echo missed;; esac`,
 		`case b in [a[=b=]]) echo matched;; *) echo missed;; esac`,

@@ -1082,6 +1082,13 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				}
 				i += width + 4
 				fmt.Fprintf(&class, `\x{%X}`, r)
+				// After a failed equivalence test Bash reads the next
+				// character as another member, even a closing bracket.
+				// A negated expression must take this path to match.
+				if negated && !dialect.fnmatch && i < len(p) && p[i] == ']' {
+					class.WriteString(`\x{5D}`)
+					i++
+				}
 				return 0, false, nil
 			}
 			var end int
