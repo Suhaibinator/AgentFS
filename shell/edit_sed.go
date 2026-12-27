@@ -406,6 +406,7 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 	ranges := make([]bool, len(operations))
 	lineNumber := 0
 	missingNewline := false
+	firstOutput := true
 	var previous *lineRegexp
 	process := func(raw string, last func() (bool, error)) error {
 		lineNumber++
@@ -417,11 +418,30 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 		// GNU sed ends each output of an unterminated last line with a
 		// newline when more output follows it.
 		writeLine := func() error {
+			prependNewline := missingNewline
+			missingNewline = ending == ""
+			if out, ok := c.Stdout.(*bufferedUtilityOutput); ok {
+				// sed uses fwrite for the body and a separate putc for
+				// the terminator. Only the body can publish a full block
+				// when the first line exactly fills the buffer.
+				if prependNewline {
+					if err := out.WriteByte('\n'); err != nil {
+						return err
+					}
+				}
+				if err := writeGNUBlock(out, line, firstOutput); err != nil {
+					return err
+				}
+				firstOutput = false
+				if !missingNewline {
+					return out.WriteByte('\n')
+				}
+				return nil
+			}
 			text := string(line) + ending
-			if missingNewline {
+			if prependNewline {
 				text = "\n" + text
 			}
-			missingNewline = ending == ""
 			return writeText(c.Stdout, text)
 		}
 		for j, operation := range operations {
@@ -502,6 +522,15 @@ func sedInputs(ctx context.Context, c *Call, paths []string, process func(string
 	var input *bufio.Reader
 	var name string
 	var status error
+	output := outputRedirect(c.Stdout)
+	var alias *fileInput
+	closeAlias := func() {
+		if alias != nil {
+			c.shell.files.closeInput(alias)
+			alias = nil
+		}
+	}
+	defer closeAlias()
 	// Advance to the next available byte, crossing empty operands. GNU
 	// sed treats a directory as empty when evaluating $, but a normal
 	// attempt to read the same operand fails.
@@ -524,6 +553,7 @@ func sedInputs(ctx context.Context, c *Call, paths []string, process func(string
 					return err
 				}
 			}
+			closeAlias()
 			if len(paths) == 0 {
 				return nil
 			}
@@ -532,8 +562,13 @@ func sedInputs(ctx context.Context, c *Call, paths []string, process func(string
 				name, input = "stdin", bufio.NewReader(stdin)
 				continue
 			}
-			data, err := readTextFile(ctx, c.FS, name)
+			path, data, err := readResolvedTextFile(ctx, c.FS, name)
 			switch {
+			case err == nil && output != nil && output.file.path == path:
+				// A named input has its own position but sees full blocks
+				// as they are appended, just like redirected stdin.
+				alias = output.file.openInput(data)
+				input = bufio.NewReader(alias)
 			case err == nil:
 				input = bufio.NewReader(bytes.NewReader(data))
 			case errors.Is(err, syscall.EISDIR):

@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -129,6 +130,32 @@ func TestLinuxCacheMergedUtilityDiagnostics(t *testing.T) {
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
+func TestLinuxCacheSedBlockOutput(t *testing.T) {
+	for _, script := range []string{
+		"sed -n p exact missing 2>&1",
+		"sed -n p exact missing 2>&1 | head -n1 | wc -c",
+		"sed -n p terminated missing 2>&1",
+		"sed -n p prefix missing 2>&1",
+		"sed -n '1,3p' exact z >z",
+		"sed -n '1,3p' terminated z >z",
+		"sed -n '1,3p' long >>long",
+		"sed -n '1,3p' <long >>long",
+		"sed -n '1,3p' exact >>exact",
+		"sed -n '1,3p' terminated >>terminated",
+		"sed -n '1,3p' long z >z",
+		"sed -n '1,3p' long z missing 2>&1 >z",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "exact", data: strings.Repeat("x", 4096)},
+				{name: "terminated", data: strings.Repeat("x", 4095) + "\n"},
+				{name: "long", data: strings.Repeat("x", 4096) + "\n"},
+				{name: "prefix", data: "x\n" + strings.Repeat("y", 8190)},
+			}})
 		})
 	}
 }

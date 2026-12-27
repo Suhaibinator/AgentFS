@@ -496,7 +496,7 @@ const (
 	headReadSize   = 8 << 10
 )
 
-// GNU head and grep pass blocks to fwrite. Its first write and writes that
+// GNU head, grep and sed pass blocks to fwrite. Its first write and writes that
 // overflow the stdio buffer publish whole blocks, keeping any trailing
 // bytes private. A later write that just fills the buffer stays pending.
 func writeGNUBlock(w io.Writer, block []byte, first bool) error {
