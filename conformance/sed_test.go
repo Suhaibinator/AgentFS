@@ -30,6 +30,7 @@ func TestUnixSed(t *testing.T) {
 		"sed 's/alpha/\\n/' a.txt",
 		"sed 's/a/A/gg' a.txt",
 		"sed 's/a/A/0' a.txt",
+		"sed 's/a/A/2' a.txt", "sed -n 's/a/A/2p' a.txt",
 		"sed 's/^/X/g;s/$/X/g' b.txt", "sed 's/a*/X/g' a.txt",
 		"sed 's/a\\{0,2\\}/X/g' a.txt", "sed -E 's/(a|al)/X/g' a.txt",
 		"sed -n '/alpha/ s//changed/p' a.txt", "sed 's/a/A/;s//a/' a.txt",
@@ -42,6 +43,11 @@ func TestUnixSed(t *testing.T) {
 }
 
 func TestUnixSedDialect(t *testing.T) {
+	t.Run("invalid_occurrence", func(t *testing.T) {
+		for _, flag := range []string{"0", "2g3", "1 2", "9999999999999999999999"} {
+			requireUnchangedFailure(t, "sed -i 's/a/A/"+flag+"' a.txt")
+		}
+	})
 	t.Run("repeated_print_flag", func(t *testing.T) {
 		// A repeated p is idempotent in AgentFS and BSD sed. GNU sed
 		// rejects it, so use its equivalent single-print expression.

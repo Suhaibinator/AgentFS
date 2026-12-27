@@ -59,6 +59,25 @@ func TestLinuxCacheSedPatternSpace(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheSedOccurrences(t *testing.T) {
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`printf 'x\ny\n' | sed 's/x/a\nb/;s/./X/2'`,
+			`printf 'x\ny\n' | sed -n 's/x/a\nb/;s/./X/2gp'`,
+			`printf 'a1b2c3\n' | sed -En 's/([a-z])([0-9])/\2\1/g 2 p'`,
+			`printf 'aaba\nbbb\n' | sed 's/a*/X/2g'`,
+			`printf 'é界x\n' | sed 's/./<&>/02'`,
+			`sed -n '/a/s//X/p2' a.txt`,
+			`sed -i 's/a/A/2' a.txt; cat a.txt`,
+			`sed -n 's/a/A/2147483647p' a.txt`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, utf8: utf8, script: script})
+			})
+		}
+	}
+}
+
 func TestLinuxCacheRipgrepWordLineOrder(t *testing.T) {
 	for _, script := range []string{
 		`rg -xw alpha lines`, `rg -wx alpha lines`,

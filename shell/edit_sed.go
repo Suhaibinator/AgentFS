@@ -45,6 +45,7 @@ type sedOperation struct {
 	pattern     *lineRegexp
 	replacement string
 	maxGroup    int
+	occurrence  int
 	global      bool
 	print       bool
 }
@@ -210,13 +211,9 @@ func parseSed(script string, dialect posixDialect) ([]sedOperation, error) {
 			if operation.pattern != nil && operation.maxGroup > operation.pattern.NumSubexp() {
 				return nil, fmt.Errorf("sed: replacement refers to undefined group %d", operation.maxGroup)
 			}
-			for script != "" && (script[0] == 'g' || script[0] == 'p') {
-				if script[0] == 'g' && operation.global {
-					return nil, errors.New("repeated sed substitution flag 'g'")
-				}
-				operation.global = operation.global || script[0] == 'g'
-				operation.print = operation.print || script[0] == 'p'
-				script = script[1:]
+			script, err = operation.parseSubstitutionFlags(script)
+			if err != nil {
+				return nil, err
 			}
 		default:
 			return nil, fmt.Errorf("unsupported sed command %q", operation.command)
@@ -227,6 +224,37 @@ func parseSed(script string, dialect posixDialect) ([]sedOperation, error) {
 		}
 		operations = append(operations, operation)
 	}
+}
+
+func (operation *sedOperation) parseSubstitutionFlags(script string) (string, error) {
+	for script != "" {
+		switch script[0] {
+		case ' ', '\t':
+		case 'g':
+			if operation.global {
+				return "", errors.New("repeated sed substitution flag 'g'")
+			}
+			operation.global = true
+		case 'p':
+			operation.print = true
+		default:
+			digits, rest := decimalDigits(script)
+			if digits == "" {
+				return script, nil
+			}
+			if operation.occurrence != 0 {
+				return "", errors.New("repeated sed substitution number")
+			}
+			number, err := strconv.Atoi(digits)
+			if err != nil || number == 0 {
+				return "", fmt.Errorf("invalid sed substitution number %q", digits)
+			}
+			operation.occurrence, script = number, rest
+			continue
+		}
+		script = script[1:]
+	}
+	return script, nil
 }
 
 func parseSedAddress(script string, dialect posixDialect) (sedAddress, string, error) {
@@ -512,18 +540,24 @@ func sedInputError(c *Call, err error, status int) error {
 }
 
 func (operation sedOperation) substitute(line []byte) ([]byte, bool) {
-	limit := 1
+	// The number selects the first replacement. With g, GNU sed also
+	// replaces every subsequent match in the current pattern space.
+	first := max(1, operation.occurrence)
+	if first > len(line)+1 {
+		return line, false
+	}
+	limit := first
 	if operation.global {
 		limit = -1
 	}
 	matches := operation.pattern.FindAllSubmatchIndex(line, limit)
-	if len(matches) == 0 {
+	if len(matches) < first {
 		return line, false
 	}
 	var output bytes.Buffer
 	end := 0
 	var literal []byte
-	for _, match := range matches {
+	for _, match := range matches[first-1:] {
 		output.Write(line[end:match[0]])
 		replacement := sedCaseWriter{output: &output}
 		flushLiteral := func() {
