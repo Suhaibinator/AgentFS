@@ -320,15 +320,14 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		follow := s.ripgrep && input != nil && showContext && options.after > 0 &&
 			mode == binaryAsText && !bom && options.encoding.fallback == nil && reportJSON == nil &&
 			!(flags['U'] && options.recordEnd == "\n" && s.patterns[0].hasLineAnchor())
-		// Start at the first possible match's record, keeping the full
-		// text for offsets and context. Binary inputs pass only a fragment.
+		// A record boundary near the first required literal lets us skip
+		// earlier records. Use a small forward search to keep the cost low
+		// on long lines. Keep the full text for offsets and context.
 		offset, firstLine := 0, 0
 		if mode == binaryAsText && first > 0 {
-			// Bound the backward scan on very long records. If no delimiter
-			// is nearby, fall back to the ordinary forward scan.
-			const lookback = 4 << 10
+			const lookback = 256
 			from := max(0, first-lookback)
-			if end := bytes.LastIndexByte(text[from:first], options.recordEnd[0]); end >= 0 {
+			if end := bytes.IndexByte(text[from:first], options.recordEnd[0]); end >= 0 {
 				offset = from + end + 1
 				if flags['n'] || showContext {
 					firstLine = bytes.Count(text[:offset], []byte(options.recordEnd))

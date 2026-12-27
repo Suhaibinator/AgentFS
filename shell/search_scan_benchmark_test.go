@@ -19,6 +19,7 @@ func BenchmarkRipgrepLiteralPrefix(b *testing.B) {
 		{"first", "-F", hit + rest, hit},
 		{"dense", "-Fc", strings.Repeat(hit, 100_000), "100000\n"},
 		{"miss", "-F", rest + plain, ""},
+		{"single-line-4KiB", "-Fc", strings.Repeat("x", 4096) + "needle\n", "1\n"},
 		{"single-line", "-Fc", strings.Repeat("x", len(rest)) + hit, "1\n"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {

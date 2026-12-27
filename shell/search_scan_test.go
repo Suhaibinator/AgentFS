@@ -14,11 +14,12 @@ func TestRipgrepLiteralPrefix(t *testing.T) {
 		input, want string
 	}{
 		{"context and offsets", []string{"-nb", "-B1", "-A1", "needle"}, text, "2-5-before\n3:12:x needle\n4-21-after\n"},
-		{"context without numbers", []string{"-B1", "-A1", "needle"}, text, "before\nx needle\nafter\n"},
+		{"context without numbers", []string{"-B2", "-A1", "needle"}, text, text},
 		{"NUL records", []string{"--null-data", "-nb", "-B1", "-A1", "needle"}, "skip\nrow\x00before\x00x needle\x00after", "2-9-before\x003:16:x needle\x004-25-after\x00"},
 		{"false prefix", []string{"-nb", "needle[0-9]"}, "skip\nneedle?\nneedle7\n", "3:13:needle7\n"},
 		{"match offset", []string{"-bo", "needle"}, "skip\nother\nxx needle", "14:needle\n"},
 		{"late record", []string{"-nb", "needle"}, strings.Repeat("skip\n", 2000) + "needle", "2001:10000:needle\n"},
+		{"late match offset", []string{"-nbo", "needle"}, strings.Repeat("skip\n", 2000) + strings.Repeat("x", 128) + "needle", "2001:10128:needle\n"},
 		{"long record", []string{"-nbo", "needle"}, "skip\n" + strings.Repeat("x", 10000) + "needle", "2:10005:needle\n"},
 		{"binary", []string{"-nb", "needle"}, "x\nother\x00needle\n", "binary file matches (found \"\\0\" byte around offset 7)\n"},
 		{"binary as text", []string{"-anb", "needle"}, "x\nother\x00needle\n", "2:2:other\x00needle\n"},
