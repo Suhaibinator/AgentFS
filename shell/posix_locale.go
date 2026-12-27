@@ -28,6 +28,12 @@ var (
 	posixLetters  = posixNonASCII(posixAlnum, nil)
 	posixSymbols  = posixNonASCII(rangetable.Merge(unicode.M, unicode.P, unicode.S, unicode.Cf, unicode.No),
 		unicode.Other_Alphabetic) + `\p{Co}`
+	// glibc includes titlecase letters in upper. The four titlecase
+	// digraphs with separate uppercase forms also count as lower.
+	// U+0295 changed from Ll to Lo after Unicode 16.
+	posixUpper = posixNonASCII(rangetable.Merge(unicode.Lu, unicode.Lt, unicode.Other_Uppercase), nil)
+	posixLower = posixNonASCII(rangetable.Merge(unicode.Ll, unicode.Other_Lowercase), nil) +
+		"\u01c5\u01c8\u01cb\u01f2\u0295"
 )
 
 // Non-breaking spaces are graphical punctuation. Other space separators
@@ -42,8 +48,8 @@ var unicodePOSIXClasses = map[string]string{
 	"graph": `[:graph:]` + posixLetters + posixSymbols + posixNonBreaking,
 	"punct": `[:punct:]` + posixSymbols + posixNonBreaking,
 	"alpha": `[:alpha:]` + posixLetters,
-	"upper": `\p{Lu}`,
-	"lower": `\p{Ll}`,
+	"upper": `[:upper:]` + posixUpper,
+	"lower": `[:lower:]` + posixLower,
 	"alnum": `[:alnum:]` + posixLetters,
 }
 

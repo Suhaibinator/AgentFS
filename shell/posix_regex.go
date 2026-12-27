@@ -1150,6 +1150,11 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				if dialect.noteLocaleBracket != nil {
 					dialect.noteLocaleBracket()
 				}
+				// GNU grep -i treats either case class as alphabetic,
+				// including letters that have no case distinction.
+				if dialect.gnuGrep && dialect.ignoreCase && (name == "upper" || name == "lower") {
+					name = "alpha"
+				}
 				if translated, ok := unicodePOSIXClasses[name]; ok && dialect.unicodeClasses {
 					class.WriteString(translated)
 				} else {

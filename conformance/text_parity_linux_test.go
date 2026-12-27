@@ -66,12 +66,17 @@ func TestLinuxCachePrintableClasses(t *testing.T) {
 	// C.UTF-8 puts alphabetic marks and symbols in [:alpha:]. Other
 	// combining marks, including the acute accent, belong to [:punct:].
 	const glyphs = "a\n1\n \n!\n\t\n\u0085\n\u00a0\n\u00ad\n\u2007\n\u2028\n\u2029\n\u202f\n\u3000\né\nÉ\n١\n７\n界\n，\n🌈\n" +
-		"\u093e\n\u0301\n\u0345\n\u05b0\n\u094d\nⒶ\nⅣ\nx\u093e\nx\u0301\n"
+		"\u093e\n\u0301\n\u0345\n\u05b0\n\u094d\nⒶ\nⅣ\nx\u093e\nx\u0301\n" +
+		"ⓐ\nⅳ\nǅ\nǈ\nǋ\nǲ\nʕ\nᵈ\n🄰\n\u1f88\n\U00016ea0\n"
 	for _, utf8 := range []bool{false, true} {
 		for _, script := range []string{
 			`grep -n '^[[:print:]]$' glyphs`, `grep -n '^[[:graph:]]$' glyphs`,
 			`grep -n '^[[:punct:]]$' glyphs`, `grep -n '^[[:cntrl:]]$' glyphs`,
 			`grep -n '^[[:alpha:]]$' glyphs`, `grep -n '^[[:digit:]]$' glyphs`,
+			`grep -n '^[[:upper:]]$' glyphs`, `grep -n '^[[:lower:]]$' glyphs`,
+			`grep -in '^[[:upper:]]$' glyphs`, `grep -in '^[^[:lower:]]$' glyphs`,
+			`sed 's/[[:upper:]]/U/g; s/[[:lower:]]/l/g' glyphs`,
+			`for c in Ⓐ ⓐ Ⅳ ⅳ ǅ ʕ ᵈ 🄰; do case "$c" in [[:upper:]]) echo upper;; [[:lower:]]) echo lower;; *) echo other;; esac; done`,
 			`grep -n '^[[:alnum:]]$' glyphs`, `grep -n '^\w$' glyphs`, `grep -n '^\W$' glyphs`,
 			`grep -nw x glyphs`, `grep -nwo x glyphs`, `sed 's/\b/#/g' glyphs`,
 			`printf 'भारत!\n' | sed 's/[[:punct:]]//g'`,
