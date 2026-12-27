@@ -87,3 +87,14 @@ scripts were unavailable, so these tests reconstruct the reported examples.
 | `head_repeated_stdin` | [`TestLinuxCacheHeadSharedInput`](../conformance/text_parity_linux_test.go) |
 | `grep_binary_anchor`, `grep_implicit_path`, `head_heredoc`, `tail_zero_stdin`, `uniq_unterminated`, `uniq_both_filters`, `sort_collation` | [`TestLinuxCacheGNUTextBehavior`](../conformance/text_parity_linux_test.go) |
 | `documented_ls_symlink`, `documented_tree_symlink` | [`TestLinuxCacheDirectoryLinkListings`](../conformance/listing_links_linux_test.go) |
+
+Related Linux comparisons exercise [redirect target expansion](../conformance/redirect_words_linux_test.go),
+[declarations](../conformance/declarations_linux_test.go), and shared input
+offsets after [`head` and `tail`](../conformance/head_tail_linux_test.go)
+or [`grep`](../conformance/grep_offsets_linux_test.go).
+
+Some failures intentionally differ from the GNU utilities. AgentFS rolls
+back a failed multi-operand edit, rejects an empty recursive copy
+destination, and prints usage for its supported options. See the
+[file operation tests](../shell/edit_test.go) for the rollback and
+working directory guarantees.
