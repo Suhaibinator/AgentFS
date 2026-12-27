@@ -745,7 +745,7 @@ func (w *redirectWriter) Write(data []byte) (int, error) {
 		}
 		w.offset = len(file.data)
 	}
-	if len(data) > file.limit-w.offset {
+	if len(file.data) > file.limit || len(data) > file.limit-w.offset {
 		return 0, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, file.limit)
 	}
 	if err := file.markWrite(ctx); err != nil {

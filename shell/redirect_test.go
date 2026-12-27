@@ -75,6 +75,25 @@ func TestRedirectOutputEditRollback(t *testing.T) {
 	}
 }
 
+func TestRedirectOutputLimitAfterCopy(t *testing.T) {
+	ws := syntaxWorkspace(t)
+	const contents = "abcdefghijklmnop"
+	if err := ws.WriteFile(t.Context(), "big", []byte(contents)); err != nil {
+		t.Fatal(err)
+	}
+	engine := New()
+	engine.MaxIntermediateBytes = 8
+	// The second echo fits at the writer's offset, but cp has already
+	// extended the open file past the redirected file size limit.
+	status, err := engine.Run(t.Context(), ws, "{ echo a; cp big out; echo b; } >out", io.Discard, io.Discard)
+	if status != 1 || !errors.Is(err, ErrIntermediateLimit) {
+		t.Fatalf("status %d, error %v", status, err)
+	}
+	if data, err := ws.ReadFile(t.Context(), "out"); err != nil || string(data) != contents {
+		t.Fatalf("after copy = %q, error %v", data, err)
+	}
+}
+
 func TestRedirectOutputMoveToScratch(t *testing.T) {
 	fsys, _, _ := gitFixture(t)
 	status, out, stderr := runScript(t, fsys, "{ echo first; mv file.txt /scratch; echo last; } >file.txt; cat /scratch; test ! -e file.txt")
