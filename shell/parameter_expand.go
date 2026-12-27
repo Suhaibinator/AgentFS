@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -125,9 +126,20 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 		}
 		return nil
 	}
+	// An unquoted positional split can leave a null for the outer
+	// word. Explicit quotes in a multi-field operand keep the last
+	// field even when an adjacent expansion is empty.
+	quotedNull := false
+	if fields[len(fields)-1].value == "" {
+		if len(fields) == 1 {
+			quotedNull = mode == unquotedAtOperandFields || mode == nestedAtOperandFields
+		} else if mode == unquotedAtOperandFields {
+			quotedNull = !slices.ContainsFunc(p.operand, func(p piece) bool { return p.quoted })
+		}
+	}
 	return emit(expandedPart{
 		expanded: true, positional: positional, quoted: mode != operandFields, fields: fields,
-		quotedNull: mode == unquotedAtOperandFields && len(fields) == 1 && fields[0].value == "",
+		quotedNull: quotedNull,
 	})
 }
 
@@ -200,10 +212,19 @@ func (e *expansion) positionalOperandMode(w word, quoted bool) (mode fieldMode, 
 			found, _ = e.nestedPositionalOperand(w)
 		}
 	} else if found {
-		// A lone $@ already carries its boundaries. Keep interacting
-		// quoted or nested argument lists together for the outer split.
-		if len(w) == 1 || ifs == "" || ifs[0] == ' ' || len(e.positionals) != 0 && (mixed || nested) {
+		// A lone $@ already carries its boundaries. With nested
+		// operands, wait to see whether a selected one produces a
+		// boundary before splitting the enclosing word.
+		if len(w) == 1 || ifs == "" || ifs[0] == ' ' {
 			return scalarField, false
+		}
+		if len(e.positionals) != 0 {
+			if nested {
+				return nestedAtOperandFields, false
+			}
+			if mixed {
+				return scalarField, false
+			}
 		}
 		// A non-space first separator protects the arguments. Split the
 		// operand before attaching any text outside the braces.

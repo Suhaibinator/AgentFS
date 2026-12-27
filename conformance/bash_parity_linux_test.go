@@ -108,6 +108,11 @@ func TestLinuxCacheBashFields(t *testing.T) {
 
 func TestLinuxCacheNestedQuotedArguments(t *testing.T) {
 	for _, script := range []string{
+		// Only an entirely empty quote can absorb a later empty scalar.
+		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=':'; g "a$u"$v${x:-$@:}; g "$u$v"$v${x:-$@:}; g ${u:-""}$v${x:-$@:}; v=' '; g "${u:-}"$v${x:-$@:}; }; f; f ''`,
+		// Keep the nested boundary for a suffix outside the braces, but
+		// omit an implicit empty argument when nothing attaches to it.
+		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=' '; g ${z:-$v${x:-:$@}""}; g ${z:-$v${x:-:$@}""}s; g $v${x:-:$@}""; g ${z:-$v${x:-:$@}}; g ${z:- ${x:-:$@}$@}; }; f ''; f '' ''; f a ''`,
 		// Losing the boundary before a nested default shifts the output path.
 		`echo keep >a; IFS=' :'; g() { printf '[%s]' "$@"; echo new >"$3"; }; f() { g x${x:- ${y:-:"$@"}} intended; }; f a`,
 		// Whitespace outside the braces participates in the final split.
