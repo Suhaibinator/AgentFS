@@ -165,6 +165,9 @@ func (r gitRepo) attributeFile(ctx context.Context, dir string) ([]byte, error) 
 var gitAttributeName = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]*$`)
 
 func (a *gitDiffAttributes) parse(ctx context.Context, dir string, data []byte) ([]gitDiffRule, error) {
+	// Git splits on ASCII space, tab and carriage return within a line.
+	// A nonbreaking space can be part of a pattern or attribute value.
+	const spaces = " \t\r"
 	var rules []gitDiffRule
 	lineNumber := 0
 	warn := func(message string) error {
@@ -179,7 +182,7 @@ lines:
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		line = strings.TrimLeft(strings.TrimSuffix(line, "\r"), " \t")
+		line = strings.TrimLeft(strings.TrimSuffix(line, "\r"), spaces)
 		if line == "" || line[0] == '#' || line[0] == '!' {
 			continue
 		}
@@ -196,7 +199,7 @@ lines:
 			}
 			line = line[len(quoted):]
 		} else {
-			i := strings.IndexAny(line, " \t")
+			i := strings.IndexAny(line, spaces)
 			if i < 0 {
 				i = len(line)
 			}
@@ -223,7 +226,7 @@ lines:
 			}
 		}
 		var fields []gitAttribute
-		for field := range strings.FieldsSeq(line) {
+		for field := range strings.FieldsFuncSeq(line, func(r rune) bool { return strings.ContainsRune(spaces, r) }) {
 			name, _, valued := strings.Cut(field, "=")
 			attr := gitAttribute{name: name, set: !valued}
 			if strings.HasPrefix(name, "-") || strings.HasPrefix(name, "!") {
