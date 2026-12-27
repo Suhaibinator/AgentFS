@@ -284,7 +284,7 @@ func (f *FS) BaseStat(ctx context.Context, p string) (scm.Entry, error) {
 	return f.stat(ctx, p, false)
 }
 
-func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([]byte, error) {
+func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool, literal []byte) ([]byte, error) {
 	a, err := f.checkedPath(ctx, p, working)
 	if err != nil {
 		return nil, err
@@ -317,27 +317,27 @@ func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([
 	if ref != "" {
 		return bytes.Clone(f.State.Blobs[ref]), nil
 	}
-	data, err := v.provider().ReadFile(ctx, v.mount.Repository, v.mount.Commit, v.relative(a))
+	data, err := v.readRemoteFile(ctx, v.relative(a), literal)
 	return data, readFailure(ctx, err)
 }
 
 func (f *FS) ReadFile(ctx context.Context, p string) ([]byte, error) {
-	return f.readFile(ctx, p, true, false)
+	return f.readFile(ctx, p, true, false, nil)
 }
 
 func (f *FS) BaseFile(ctx context.Context, p string) ([]byte, error) {
-	return f.readFile(ctx, p, false, false)
+	return f.readFile(ctx, p, false, false, nil)
 }
 
 // ReadBlob reads a working-tree Git blob, including the link text stored in
 // a symbolic link. The link's target is never resolved.
 func (f *FS) ReadBlob(ctx context.Context, p string) ([]byte, error) {
-	return f.readFile(ctx, p, true, true)
+	return f.readFile(ctx, p, true, true, nil)
 }
 
 // BaseBlob reads a HEAD blob, including the stored contents of a symbolic link.
 func (f *FS) BaseBlob(ctx context.Context, p string) ([]byte, error) {
-	return f.readFile(ctx, p, false, true)
+	return f.readFile(ctx, p, false, true, nil)
 }
 
 // applyChildren merges one layer's implied directories and direct entries.

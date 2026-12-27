@@ -295,7 +295,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		var data []byte
 		if !options.files || limited {
 			var err error
-			data, err = c.FS.ReadFile(ctx, name)
+			if len(literal) != 0 && !limited && options.encoding.fallback == nil {
+				data, err = c.FS.ReadFileForSearch(ctx, name, literal)
+			} else {
+				data, err = c.FS.ReadFile(ctx, name)
+			}
 			if errors.Is(err, syscall.EISDIR) {
 				return directoryError(displayName, prefix, err)
 			}
