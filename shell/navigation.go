@@ -123,11 +123,10 @@ func cd(ctx context.Context, call *Call) error {
 		}
 		target = home
 	}
-	localPWD := call.shell != nil && call.shell.localPWD
-	from, ok := env["PWD"]
-	if !ok && !localPWD {
-		from = call.FS.State.Cwd
-	}
+	// An uninitialized local PWD hides the implicit working directory.
+	// Preserve its unset state in OLDPWD, since cd - accepts an empty value.
+	e := expansion{fs: call.FS, localPWD: call.shell != nil && call.shell.localPWD}
+	from, fromSet := e.lookupParameter("PWD")
 	search := ""
 	first, _, _ := strings.Cut(target, "/")
 	if !previous && len(args) == 1 && !path.IsAbs(target) && first != "." && first != ".." {
@@ -145,12 +144,16 @@ func cd(ctx context.Context, call *Call) error {
 		env = make(map[string]string)
 		call.FS.State.Env = env
 	}
-	env["OLDPWD"] = from
+	if fromSet {
+		env["OLDPWD"] = from
+	} else {
+		delete(env, "OLDPWD")
+	}
 	// A cached display path and an uninitialized local both need an
 	// explicit value. Otherwise PWD defaults to the new working directory.
 	if call.shell != nil && call.shell.logicalCwd != "" {
 		env["PWD"] = call.shell.logicalCwd
-	} else if localPWD {
+	} else if e.localPWD {
 		env["PWD"] = call.FS.State.Cwd
 	} else {
 		delete(env, "PWD")
