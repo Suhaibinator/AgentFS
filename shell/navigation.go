@@ -93,7 +93,7 @@ func cd(ctx context.Context, call *Call) error {
 		if call.Stderr == nil {
 			return errors.New(message)
 		}
-		if err := writeText(call.Stderr, fmt.Sprintf("bash: line %d: cd: %s\n", max(1, call.line), message)); err != nil {
+		if err := writeText(call.Stderr, fmt.Sprintf("%s: cd: %s\n", call.bashLocation(), message)); err != nil {
 			return err
 		}
 		return Exit(1)

@@ -528,7 +528,7 @@ func (e *Engine) run(ctx context.Context, call *Call) (int, error) {
 		if strings.Contains(name, "/") {
 			reason = "No such file or directory"
 		}
-		_, err := fmt.Fprintf(call.Stderr, "bash: line %d: %s: %s\n", max(1, call.line), name, reason)
+		_, err := fmt.Fprintf(call.Stderr, "%s: %s: %s\n", call.bashLocation(), name, reason)
 		return 127, err
 	}
 	if input, ok := call.Stdin.(*scriptInput); ok {
@@ -760,7 +760,7 @@ func redirectError(call *Call, target string, err error) (int, error) {
 		return 1, err
 	}
 	reason, _ := linuxError(err)
-	return report(call.Stderr, "", fmt.Errorf("bash: line %d: %s: %s", max(1, call.line), target, reason))
+	return report(call.Stderr, "", fmt.Errorf("%s: %s: %s", call.bashLocation(), target, reason))
 }
 
 func (r *runner) openRedirect(ctx context.Context, fsys *vfs.FS, target string, appendOutput bool) error {

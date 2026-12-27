@@ -263,7 +263,6 @@ func (p *printfRun) number(raw string, unsigned bool) (uint64, error) {
 	if negative && !(unsigned && overflow) {
 		value = -value
 	}
-	line := max(1, p.call.line)
 	switch {
 	case end == 0 || end != len(s):
 		p.status = 1
@@ -273,9 +272,9 @@ func (p *printfRun) number(raw string, unsigned bool) (uint64, error) {
 		} else if len(raw) > 1 && raw[0] == '0' && raw[1] >= '0' && raw[1] <= '9' {
 			kind = "octal "
 		}
-		return value, writeText(p.call.Stderr, fmt.Sprintf("bash: line %d: printf: %s: invalid %snumber\n", line, raw, kind))
+		return value, writeText(p.call.Stderr, fmt.Sprintf("%s: printf: %s: invalid %snumber\n", p.call.bashLocation(), raw, kind))
 	case overflow:
-		return value, writeText(p.call.Stderr, fmt.Sprintf("bash: line %d: printf: warning: %s: Numerical result out of range\n", line, raw))
+		return value, writeText(p.call.Stderr, fmt.Sprintf("%s: printf: warning: %s: Numerical result out of range\n", p.call.bashLocation(), raw))
 	}
 	return value, nil
 }
@@ -417,7 +416,7 @@ func (p *printfRun) escape(s string, operand bool) (string, int, bool, error) {
 			if ch == 'x' {
 				name = "hex"
 			}
-			err := writeText(p.call.Stderr, fmt.Sprintf("bash: line %d: printf: missing %s digit for %s\n", max(1, p.call.line), name, s[:2]))
+			err := writeText(p.call.Stderr, fmt.Sprintf("%s: printf: missing %s digit for %s\n", p.call.bashLocation(), name, s[:2]))
 			return s[:2], 2, false, err
 		}
 		value, _ := strconv.ParseUint(s[2:end], 16, 32)

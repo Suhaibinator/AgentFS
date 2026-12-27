@@ -131,15 +131,35 @@ func setBuiltin(_ context.Context, c *Call) error {
 	return nil
 }
 
+// Bash identifies commands in a function body as coming from the
+// environment. Redirections on the function invocation belong to the caller.
+func (c *Call) bashLocation() string {
+	source := "bash"
+	if c.shell != nil && c.shell.inFunction {
+		source = "environment"
+	}
+	return fmt.Sprintf("%s: line %d", source, max(1, c.line))
+}
+
+func (c *Call) invalidIdentifier(command, arg string) error {
+	return writeText(c.Stderr, fmt.Sprintf("%s: %s: `%s': not a valid identifier\n", c.bashLocation(), command, arg))
+}
+
 // exportBuiltin assigns variables. Every session variable is visible to the
 // commands the shell runs, so export NAME only checks the name.
-func exportBuiltin(ctx context.Context, c *Call) error {
+func exportBuiltin(_ context.Context, c *Call) error {
 	args := c.Args
-	if len(args) > 0 && args[0] == "-p" {
+	for len(args) > 0 && args[0] == "-p" {
 		args = args[1:]
-		if len(args) > 0 {
-			return usageErrorf("-p takes no operands")
+	}
+	if len(args) > 0 {
+		if args[0] == "--" {
+			args = args[1:]
+		} else if strings.HasPrefix(args[0], "-") {
+			return usageErrorf("unsupported option %q", args[0])
 		}
+	}
+	if len(args) == 0 {
 		var listing strings.Builder
 		env := c.FS.State.Env
 		for _, name := range slices.Sorted(maps.Keys(env)) {
@@ -147,23 +167,14 @@ func exportBuiltin(ctx context.Context, c *Call) error {
 		}
 		return writeText(c.Stdout, listing.String())
 	}
-	if len(args) == 0 {
-		c.Args = []string{"-p"}
-		return exportBuiltin(ctx, c)
-	}
-	if args[0] == "--" {
-		args = args[1:]
-	} else if strings.HasPrefix(args[0], "-") {
-		return usageErrorf("unsupported option %q", args[0])
-	}
-	var invalid error
+	var status error
 	for _, arg := range args {
 		name, value, assigned := strings.Cut(arg, "=")
 		if !validName(name) {
-			invalid = fmt.Errorf("%q: not a valid identifier", name)
-			if err := writeText(c.Stderr, fmt.Sprintf("export: %v\n", invalid)); err != nil {
+			if err := c.invalidIdentifier("export", arg); err != nil {
 				return err
 			}
+			status = Exit(1)
 			continue
 		}
 		if assigned {
@@ -173,8 +184,5 @@ func exportBuiltin(ctx context.Context, c *Call) error {
 			c.FS.State.Env[name] = value
 		}
 	}
-	if invalid != nil {
-		return Exit(1)
-	}
-	return nil
+	return status
 }
