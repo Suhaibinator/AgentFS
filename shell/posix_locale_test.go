@@ -2,6 +2,7 @@ package shell
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -58,11 +59,11 @@ func TestPOSIXByteOffsets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pattern, err := compilePOSIXLineRegexp(translated, false)
+	pattern, err := compilePOSIXLineRegexpMode(translated, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := pattern.FindAllSubmatchIndex([]byte("é\xff"), -1)
+	got := slices.Collect(pattern.submatchIndices(t.Context(), "é\xff", true))
 	want := [][]int{{0, 1, 0, 1}, {1, 2, 1, 2}, {2, 3, 2, 3}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("capture offsets %v, want %v", got, want)

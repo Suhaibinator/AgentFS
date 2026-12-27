@@ -94,10 +94,14 @@ func compileLineRegexp(pattern string, isWord func(rune) bool) (*lineRegexp, err
 }
 
 func compilePOSIXLineRegexp(pattern string, utf8Locale bool) (*lineRegexp, error) {
+	return compilePOSIXLineRegexpMode(pattern, utf8Locale, false)
+}
+
+func compilePOSIXLineRegexpMode(pattern string, utf8Locale, needPositions bool) (*lineRegexp, error) {
 	if utf8Locale {
-		return compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true, false)
+		return compileLineRegexpMode(pattern, posixUnicodeWordRune, false, true, needPositions)
 	}
-	return compileLineRegexpMode(pattern, asciiWordRune, true, false, false)
+	return compileLineRegexpMode(pattern, asciiWordRune, true, false, needPositions)
 }
 
 func compileLineRegexpMode(pattern string, isWord func(rune) bool, byteMode, rejectInvalid, needPositions bool) (*lineRegexp, error) {
@@ -265,7 +269,10 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 		if m.byteMode {
 			input, offsets = encodeByteInput(input, true, m.byteBias)
 		}
-		useVM := m.useVM(input) || slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
+		useVM := m.useVM(input)
+		// For the first match the regexp sees the entire input. Later
+		// searches must preserve the left context of anchors and borders.
+		needsContext := slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
 			return inst.Op == syntax.InstEmptyWidth
 		})
 		for pos, previousEnd := 0, -1; pos <= len(input); {
@@ -273,7 +280,7 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 				return
 			}
 			var match []int
-			if useVM {
+			if useVM || pos > 0 && needsContext {
 				match = m.exec(ctx, input, pos, true)
 			} else {
 				if captures {
@@ -317,65 +324,22 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 	}
 }
 
-// FindAllSubmatchIndex follows regexp.Regexp.FindAllSubmatchIndex.
-func (m *lineRegexp) FindAllSubmatchIndex(b []byte, n int) [][]int {
-	if !m.byteMode && !m.hasAssertions && !m.crlf && (!m.rejectInvalid || utf8.Valid(b)) {
-		return m.re.FindAllSubmatchIndex(b, n)
-	}
-	input := string(b)
-	var offsets byteOffsets
-	if m.byteMode {
-		input, offsets = encodeByteInput(input, true, m.byteBias)
-	}
-	var matches [][]int
-	if m.useVM(input) {
-		matches = m.findVMSubmatches(input, n)
-	} else {
-		matches = m.re.FindAllStringSubmatchIndex(input, n)
-	}
-	if offsets != nil {
-		for _, match := range matches {
-			for i, pos := range match {
-				if pos >= 0 {
-					match[i] = offsets.original(pos)
+// submatchIndices reports user groups only. Assertion markers add internal
+// groups, so compact their offsets in place before yielding each match.
+func (m *lineRegexp) submatchIndices(ctx context.Context, text string, captures bool) iter.Seq[[]int] {
+	return func(yield func([]int) bool) {
+		for match := range m.matchIndices(ctx, text, captures, true) {
+			if captures && m.hasAssertions {
+				for i, group := range m.groups {
+					match[2*i], match[2*i+1] = match[2*group], match[2*group+1]
 				}
+				match = match[:2*len(m.groups)]
+			}
+			if !yield(match) {
+				return
 			}
 		}
 	}
-	return matches
-}
-
-func (m *lineRegexp) findVMSubmatches(input string, n int) [][]int {
-	var all [][]int
-	for pos, prevEnd := 0, -1; (n < 0 || len(all) < n) && pos <= len(input); {
-		caps := m.exec(context.Background(), input, pos, true)
-		if caps == nil {
-			break
-		}
-		accept := true
-		if caps[1] == pos {
-			if caps[0] == prevEnd {
-				accept = false
-			}
-			if pos < len(input) {
-				_, width := utf8.DecodeRuneInString(input[pos:])
-				pos += width
-			} else {
-				pos++
-			}
-		} else {
-			pos = caps[1]
-		}
-		prevEnd = caps[1]
-		if accept {
-			user := make([]int, 2*len(m.groups))
-			for i, group := range m.groups {
-				user[2*i], user[2*i+1] = caps[2*group], caps[2*group+1]
-			}
-			all = append(all, user)
-		}
-	}
-	return all
 }
 
 type vmThread struct {

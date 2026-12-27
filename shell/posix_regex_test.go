@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 
@@ -121,7 +122,7 @@ func TestLineRegexpWordAssertionSubmatches(t *testing.T) {
 	if matcher.NumSubexp() != 2 {
 		t.Fatalf("NumSubexp = %d, want 2", matcher.NumSubexp())
 	}
-	got := matcher.FindAllSubmatchIndex([]byte("xa alpha beta gab"), -1)
+	got := slices.Collect(matcher.submatchIndices(t.Context(), "xa alpha beta gab", true))
 	want := [][]int{{3, 8, 3, 4, 4, 8}, {9, 13, 9, 10, 10, 13}}
 	if len(got) != len(want) {
 		t.Fatalf("matches = %v, want %v", got, want)
