@@ -117,6 +117,14 @@ func gitHex(s string) bool {
 	return s != "" && strings.Trim(strings.ToLower(s), "0123456789abcdef") == ""
 }
 
+// Both refs/heads/B and heads/B qualify a branch, and likewise for tags.
+func gitQualifiedName(ref, prefix string) (string, bool) {
+	if name, ok := strings.CutPrefix(strings.TrimPrefix(ref, "refs/"), prefix); ok && name != "" {
+		return name, true
+	}
+	return ref, false
+}
+
 // gitRevisionSyntax reports refs that need revision parsing beyond a name.
 func gitRevisionSyntax(ref string) bool {
 	return ref == "@" || ref == "-" || strings.ContainsAny(ref, "~^:") || strings.Contains(ref, "@{") || strings.Contains(ref, "..")
@@ -138,10 +146,7 @@ func (r gitRepo) tagCommit(ctx context.Context, tag string) (string, bool, error
 // Git tries a qualified spelling before interpreting the same string
 // literally. For example, tags/release can also name refs/tags/tags/release.
 func (r gitRepo) tagTarget(ctx context.Context, ref string) (gitTarget, bool, error) {
-	tag, qualified := strings.CutPrefix(ref, "refs/tags/")
-	if !qualified {
-		tag, qualified = strings.CutPrefix(ref, "tags/")
-	}
+	tag, qualified := gitQualifiedName(ref, "tags/")
 	id, ok, err := r.tagCommit(ctx, tag)
 	if err != nil {
 		return gitTarget{}, false, err
@@ -217,17 +222,22 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 		if err != nil {
 			return target, false, err
 		}
-		// Git warns when the name is also a tag. The lookup only affects
-		// the warning and a detached label, so a provider error here must
-		// not block switching to a branch that already resolved.
-		_, ambiguous, _ := r.tagCommit(ctx, ref)
+		// Git warns when the name is also a tag or a qualified branch.
+		// These lookups only affect the warning and a detached label.
+		// A provider error must not block an already resolved branch.
+		_, ambiguous, _ := r.tagTarget(ctx, ref)
+		if name, ok := gitQualifiedName(ref, "heads/"); ok && !ambiguous {
+			_, ambiguous, _ = branchCommit(name)
+		}
 		return gitTarget{kind: "branch", commit: id, name: ref, ambiguous: ambiguous}, true, nil
 	}
-	for _, prefix := range []string{"refs/heads/", "heads/"} {
-		if name, ok := strings.CutPrefix(ref, prefix); ok && name != "" {
-			if id, ok, err := branchCommit(name); ok || err != nil {
-				return gitTarget{kind: "qualified", commit: id, name: name}, ok, err
+	if name, ok := gitQualifiedName(ref, "heads/"); ok {
+		if id, ok, err := branchCommit(name); ok || err != nil {
+			if err != nil {
+				return target, false, err
 			}
+			_, ambiguous, _ := r.tagCommit(ctx, ref)
+			return gitTarget{kind: "qualified", commit: id, name: name, ambiguous: ambiguous}, true, nil
 		}
 	}
 	// As in git, refs/tags/X wins over a remote-tracking spelling of X.
@@ -341,23 +351,23 @@ func (r gitRepo) checkout(ctx context.Context, command string, args []string, po
 		}
 		return r.fatal(1, "error: pathspec '%s' did not match any file(s) known to git. %s\n", ref, gitRefHint)
 	}
+	if target.ambiguous {
+		// Git warns even with --quiet and before refusing a non-branch.
+		if err := r.warnAmbiguous(ref); err != nil {
+			return err
+		}
+	}
 	if command == "switch" && !req.detach && target.kind != "branch" {
 		got := "'" + ref + "'"
 		switch {
+		case target.ambiguous || target.kind == "commit":
+			got = "commit " + got
 		case target.kind == "tag":
 			got = "tag '" + target.name + "'"
-		case target.kind == "commit":
-			got = "commit " + got
 		case target.kind == "qualified" || (target.kind == "head" && target.name != ""):
 			got = "'refs/heads/" + target.name + "'"
 		}
 		return r.fatal(128, "fatal: a branch is expected, got %s\nhint: If you want to detach HEAD at the commit, try again with the --detach option.\n", got)
-	}
-	if target.ambiguous {
-		// Git warns even with --quiet.
-		if err := r.warnAmbiguous(ref); err != nil {
-			return err
-		}
 	}
 	current := r.mount
 	if target.kind == "head" && !req.detach {

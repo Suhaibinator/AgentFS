@@ -58,8 +58,13 @@ func TestLinuxGitRevisionPrecedence(t *testing.T) {
 	first, base := g.head()
 	g.publish("second", map[string]string{"anchor": "second\n"})
 	second, tip := g.head()
-	g.branchAt("other", second, tip)
-	for _, name := range []string{"main", "other", "tags/release", "refs/tags/nested", "tags/alias"} {
+	for _, name := range []string{"other", "abcde", "tags/version", "heads/other", "refs/heads/lone", "refs/tags/lone"} {
+		g.branchAt(name, second, tip)
+	}
+	for _, name := range []string{
+		"main", "other", "tags/release", "refs/tags/nested", "tags/alias",
+		"abcde", "version", "heads/literal", "refs/heads/literal", "heads/main", "refs/heads/other",
+	} {
 		g.tagAt(name, first, base, false)
 	}
 	g.tagAt("alias", second, tip, false)
@@ -71,10 +76,24 @@ func TestLinuxGitRevisionPrecedence(t *testing.T) {
 			t.Errorf("git show %s: got %+v, want %+v", spec, got, want)
 		}
 	}
-	for _, ref := range []string{"main", "other", "refs/heads/main", "heads/other", "tags/main", "refs/tags/other", "tags/release", "refs/tags/nested", "tags/alias", "refs/tags/tags/alias"} {
+	for _, ref := range []string{
+		"main", "other", "refs/heads/main", "heads/other", "tags/main", "refs/tags/other",
+		"tags/release", "refs/tags/nested", "tags/alias", "refs/tags/tags/alias",
+		"abcde", "tags/version", "heads/literal", "refs/heads/literal", "heads/main", "refs/heads/other",
+		"refs/heads/lone", "refs/tags/lone",
+	} {
 		show(ref)
 	}
-	for _, ref := range []string{"tags/release", "tags/alias", "refs/tags/nested"} {
+	for _, ref := range []string{"heads/main", "refs/heads/other", "tags/alias"} {
+		want, got := g.local(g.repository, "switch", ref), g.command("switch", ref)
+		if want.ok || got != want {
+			t.Errorf("git switch %s: got %+v, want %+v", ref, got, want)
+		}
+	}
+	for _, ref := range []string{
+		"tags/release", "tags/alias", "refs/tags/nested", "tags/version",
+		"heads/literal", "refs/heads/literal", "heads/main", "heads/other", "refs/heads/other",
+	} {
 		args := []string{"checkout", "-q", ref}
 		g.compareSwitch(ref, args, args)
 		g.compareHead(ref)
