@@ -209,7 +209,7 @@ func (p *findParser) unary(depth int) (findExpression, error) {
 			separator = "\x00"
 		}
 		return func(e *findEntry) (bool, error) {
-			return true, writeText(p.call.Stdout, e.target+separator)
+			return true, p.print(e.ctx, e.target+separator)
 		}, nil
 	case "-prune":
 		p.prune = true
@@ -237,6 +237,25 @@ func (p *findParser) unary(depth int) (findExpression, error) {
 	default:
 		return nil, usageErrorf("unsupported expression %q", option)
 	}
+}
+
+func (p *findParser) print(ctx context.Context, line string) error {
+	// Fail at the offending -print, before a subsequent -delete. Flushing
+	// here would expose a partially filled block to later -size tests.
+	if out, ok := p.call.Stdout.(*bufferedFileOutput); ok && p.deletes {
+		w := outputRedirect(out)
+		// Refresh the append offset once per block. Both -exec and
+		// diagnostics flush the block before other writes can intervene.
+		if out.Buffered() == 0 {
+			if err := w.prepare(ctx); err != nil {
+				return err
+			}
+		}
+		if err := w.checkSize(out.Buffered() + len(line)); err != nil {
+			return err
+		}
+	}
+	return writeText(p.call.Stdout, line)
 }
 
 func (p *findParser) predicate(option, value string) (findExpression, error) {

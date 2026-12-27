@@ -770,11 +770,19 @@ func (w *redirectWriter) prepare(ctx context.Context) error {
 	return nil
 }
 
-func (w *redirectWriter) write(ctx context.Context, data []byte) (int, error) {
+func (w *redirectWriter) checkSize(n int) error {
 	file := w.file
-	if len(file.data) > file.limit || len(data) > file.limit-w.offset {
-		return 0, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, file.limit)
+	if len(file.data) > file.limit || n > file.limit-w.offset {
+		return fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, file.limit)
 	}
+	return nil
+}
+
+func (w *redirectWriter) write(ctx context.Context, data []byte) (int, error) {
+	if err := w.checkSize(len(data)); err != nil {
+		return 0, err
+	}
+	file := w.file
 	if err := file.markWrite(ctx); err != nil {
 		return 0, err
 	}
