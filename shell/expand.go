@@ -129,6 +129,7 @@ const (
 	splitFields
 	patternField
 	declarationField
+	operandFields
 )
 
 func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, error) {
@@ -142,7 +143,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	split, casePattern := mode == splitFields, mode == patternField
+	split, casePattern := mode == splitFields || mode == operandFields, mode == patternField
 	var fields []field
 	var value, pattern strings.Builder
 	ifs := e.ifs()
@@ -210,12 +211,6 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 						present = true
 						value.WriteByte(b)
 						pattern.WriteByte(b)
-					case part.joined:
-						// A default operand joins the split fields again.
-						if !last {
-							value.WriteByte(' ')
-							pattern.WriteByte(' ')
-						}
 					case part.positional && last:
 						trailingQuotedSeparator = true
 					default:
@@ -250,11 +245,8 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 		}
 		return nil
 	}
-	if err := e.expandParts(ctx, w, split, false, mode == declarationField, func(part expandedPart) error {
-		e.bytes += len(part.text) + 1
-		if e.bytes > maxExpansionBytes {
-			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
-		}
+	operand := mode == declarationField || mode == operandFields
+	if err := e.expandParts(ctx, w, split, false, operand, func(part expandedPart) error {
 		positional = positional || part.positional
 		// Text outside "$@" attaches to the final field after Bash
 		// discards a trailing delimiter inside the quoted expansion.
@@ -263,6 +255,32 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 				flush(true)
 			}
 			trailingQuotedSeparator = false
+		}
+		if len(part.joined) != 0 {
+			// The operand was already split and charged to the expansion
+			// budget. Retain its quoting for the final pathname expansion.
+			if pendingWhitespace {
+				flush(false)
+			}
+			for i, f := range part.joined {
+				if i%4096 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if i > 0 {
+					value.WriteByte(' ')
+					pattern.WriteByte(' ')
+				}
+				present, glob = true, glob || f.glob
+				value.WriteString(f.value)
+				pattern.WriteString(f.pattern)
+			}
+			return nil
+		}
+		e.bytes += len(part.text) + 1
+		if e.bytes > maxExpansionBytes {
+			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 		}
 		if part.startsArgument {
 			if part.quoted || ifs == "" {
@@ -293,7 +311,8 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 type expandedPart struct {
 	text                             string
 	quoted, expanded, startsArgument bool
-	positional, joined               bool
+	positional                       bool
+	joined                           []field
 }
 
 func (p piece) isExpansion() bool {
@@ -350,16 +369,10 @@ func (e *expansion) expandPositionals(name string, quoted, operand bool, emit fu
 		return emit(part)
 	}
 	// An unquoted $@ inside a default or alternate operand protects
-	// each argument when IFS starts with a non-space. Bash joins the
-	// arguments with spaces before splitting the expanded operand.
+	// each argument when IFS starts with a non-space.
 	if operand && name == "@" && !quoted {
 		if ifs := e.ifs(); ifs != "" && ifs[0] != ' ' {
 			part.quoted = true
-			if !strings.Contains(ifs, " ") {
-				part.text = strings.Join(e.positionals, " ")
-				part.joined = true
-				return emit(part)
-			}
 		}
 	}
 	for i, arg := range e.positionals {

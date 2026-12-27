@@ -116,7 +116,33 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	if len(p.operand) == 0 {
 		return emitValue("")
 	}
+	if split && !quoted && e.joinPositionalOperand(p.operand) {
+		fields, err := e.expandFields(ctx, p.operand, operandFields)
+		if err != nil || len(fields) == 0 {
+			return err
+		}
+		return emit(expandedPart{expanded: true, positional: true, joined: fields})
+	}
 	return e.expandParts(ctx, p.operand, split, quoted, true, emit)
+}
+
+// Bash joins an unquoted $@ default or alternate word after splitting
+// the entire operand. A space in IFS separates the fields again, and
+// explicitly quoted "$@" preserves the individual argument boundaries.
+func (e *expansion) joinPositionalOperand(w word) bool {
+	if ifs := e.ifs(); ifs == "" || strings.Contains(ifs, " ") {
+		return false
+	}
+	found := false
+	for _, p := range w {
+		if p.variable && p.value == "@" {
+			if p.quoted {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }
 
 func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, quoted bool, emit func(expandedPart) error) error {
