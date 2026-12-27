@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -48,7 +49,7 @@ func (s caseSubject) ReadRune() (rune, int, error) {
 // Most globs can use a plain boolean match. Bash commits to a match
 // between two stars even if the rest of the pattern fails. A nested
 // bracket can give that match two endings. For that case only, a
-// capture marks the path on which Bash stops without a full match.
+// capture marks the full match. Each other path stops at a star.
 type shellPattern struct{ *regexp.Regexp }
 
 func (p *shellPattern) MatchString(s string) bool {
@@ -56,7 +57,7 @@ func (p *shellPattern) MatchString(s string) bool {
 		return p.Regexp.MatchString(s)
 	}
 	found := p.FindStringSubmatchIndex(s)
-	return found != nil && found[2] < 0
+	return found != nil && found[2] >= 0
 }
 
 func (p *shellPattern) MatchReader(s caseSubject) bool {
@@ -64,7 +65,7 @@ func (p *shellPattern) MatchReader(s caseSubject) bool {
 		return p.Regexp.MatchReader(s)
 	}
 	found := p.FindReaderSubmatchIndex(s)
-	return found != nil && found[2] < 0
+	return found != nil && found[2] >= 0
 }
 
 func compileShellPattern(pattern string, utf8Locale bool) *shellPattern {
@@ -83,16 +84,19 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 	var re strings.Builder
 	re.WriteString(`(?s)\A`)
 	nextBracket := 0
-	choice := -1
-	stop := ""
+	var stops []globStop
 	var early string
+	if !dialect.fnmatch {
+		dialect.globChoice = &early
+	}
+	seenStar, pending := false, -1
 	for i := 0; i < len(pattern); {
 		switch pattern[i] {
 		case '*':
-			if !dialect.fnmatch && choice < 0 {
-				dialect.globChoice = &early
-			} else if choice >= 0 && stop == "" {
-				stop = re.String()[choice:]
+			seenStar = true
+			if pending >= 0 {
+				stops = append(stops, globStop{pending, re.String()[pending:]})
+				pending = -1
 			}
 			re.WriteString(".*")
 			i++
@@ -108,12 +112,18 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 			if i >= nextBracket {
 				class, next, err := posixBracketDialect(pattern, i, dialect)
 				if err == nil {
+					// The early branch can contain a star of its own.
+					// Otherwise wait for a star in the shared suffix.
 					if early != "" {
-						choice = re.Len()
 						if prefix, _, ok := strings.Cut(early, ".*"); ok {
-							stop = prefix
+							if seenStar {
+								stops = append(stops, globStop{re.Len(), prefix})
+							}
+							pending, seenStar = -1, true
+						} else if seenStar {
+							pending = re.Len()
 						}
-						dialect.globChoice, early = nil, ""
+						early = ""
 					}
 					re.WriteString(class)
 					i = next
@@ -148,14 +158,41 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 		i += width
 	}
 	re.WriteString(`\z`)
-	if stop != "" {
-		// Try each position of the preceding star in order. Prefer the
-		// complete match, then stop if we already reached the next star.
-		// The regular expression stays linear in the size of the glob.
-		full := re.String()
-		return regexp.Compile("(?U)" + full[:choice] + "(?:" + full[choice:] + "|(" + stop + "))")
+	if len(stops) > 0 {
+		if guarded, err := regexp.Compile(guardGlobStars(re.String(), stops)); err == nil {
+			return guarded, nil
+		}
+		// The extra alternatives can exceed regexp's nesting limit.
+		// Keep the ordinary match available for very long globs.
 	}
 	return regexp.Compile(re.String())
+}
+
+type globStop struct {
+	start  int    // start of the ambiguous bracket in the regular expression
+	prefix string // expression through the character before the next star
+}
+
+// Try successive positions of each star in order. At a bracket prefer
+// a full match, then stop if we reached the next star. Build nested
+// alternatives from right to left so each suffix appears just once.
+func guardGlobStars(full string, stops []globStop) string {
+	var guarded strings.Builder
+	guarded.WriteString("(?U)")
+	prev := 0
+	for _, s := range stops {
+		guarded.WriteString(full[prev:s.start])
+		guarded.WriteString("(?:")
+		prev = s.start
+	}
+	guarded.WriteString(full[prev:])
+	guarded.WriteString("()") // only the complete match sets the capture
+	for _, s := range slices.Backward(stops) {
+		guarded.WriteByte('|')
+		guarded.WriteString(s.prefix)
+		guarded.WriteByte(')')
+	}
+	return guarded.String()
 }
 
 // A successful bracket match skips later members. Bash and fnmatch
@@ -216,6 +253,10 @@ func (m *bracketMatch) nested(p string, i, offset int, rangeEnd, fnmatch bool) {
 // ending. Preserve that choice when a failed [=x=] also reads past ']'.
 func (m *bracketMatch) continueAfterEquivalence(p string, i int, class string, dialect posixDialect) bool {
 	previous := *m
+	// A dash uses the closing bracket as a range endpoint.
+	if previous.offset != 0 && strings.HasPrefix(p[i+1:], "-") {
+		return false
+	}
 	// [=[=] resumes at the outer ']', while [=]=] leaves "=]" before it.
 	if previous.offset != 0 && previous.resume != i && previous.resume != i-2 {
 		return false
@@ -257,15 +298,26 @@ func (m *bracketMatch) scanBracketSuffix(rest string, dialect posixDialect) bool
 }
 
 func (m bracketMatch) pattern(p string, class string, next int, choice *string) (string, int) {
+	// After a range consumes part of [=]=], the skip path starts
+	// beyond the literal ']'. Escapes there belong to the late suffix.
+	throughMember := m.resume > next
 	if m.resume >= next {
-		// Member parsing stopped inside the skipped member. For [=]=]
-		// it can even stop at the literal ']'. Look for the outer ']'
-		// only after the complete member.
-		k := strings.IndexAny(p[m.resume:], "[]")
-		if k < 0 || p[m.resume+k] != ']' {
+		for pos := m.resume; pos < len(p); pos++ {
+			if throughMember && p[pos] == '\\' {
+				pos++
+				continue
+			}
+			if p[pos] == '[' {
+				break
+			}
+			if p[pos] == ']' {
+				m.resume = pos + 1
+				break
+			}
+		}
+		if m.resume == next {
 			return class, next
 		}
-		m.resume += k + 1
 	}
 	early := class[:m.offset] + "]"
 	excluded := early
@@ -279,23 +331,41 @@ func (m bracketMatch) pattern(p string, class string, next int, choice *string) 
 	if m.first != "" {
 		early = m.first
 	}
-	if m.trailing != "" {
-		if choice != nil {
-			*choice = early + m.trailing
-		}
-		return "(?:" + early + m.trailing + "|" + late + ")", next
-	}
 	end := max(next, m.resume)
-	if strings.ContainsAny(p[min(next, m.resume):end], "[\\") {
-		return class, next
+	if m.trailing != "" {
+		early += m.trailing
+	} else {
+		if !throughMember && strings.ContainsAny(p[min(next, m.resume):end], "[\\") {
+			return class, next
+		}
+		early += bracketSuffix(p[m.resume:end])
+		late += bracketSuffix(p[next:end])
 	}
-	return "(?:" + early + bracketSuffix(p[m.resume:end]) + "|" + late + bracketSuffix(p[next:end]) + ")", end
+	if choice != nil && (m.trailing != "" || m.first != "") {
+		*choice = early
+	}
+	return "(?:" + early + "|" + late + ")", end
 }
 
 func bracketSuffix(pattern string) string {
-	text := regexp.QuoteMeta(pattern)
-	text = strings.ReplaceAll(text, `\*`, ".*")
-	return strings.ReplaceAll(text, `\?`, ".")
+	var out strings.Builder
+	for len(pattern) > 0 {
+		r, n := utf8.DecodeRuneInString(pattern)
+		pattern = pattern[n:]
+		switch r {
+		case '*':
+			out.WriteString(".*")
+		case '?':
+			out.WriteByte('.')
+		default:
+			if r == '\\' && len(pattern) > 0 {
+				r, n = utf8.DecodeRuneInString(pattern)
+				pattern = pattern[n:]
+			}
+			out.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	return out.String()
 }
 
 // A character that already matched cannot backtrack into a second

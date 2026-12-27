@@ -118,6 +118,10 @@ Some combinations still differ from the Linux reference.
 - With `x` unset and the default `IFS`, mixing quoted and unquoted `$@`
   in `f() { printf '<%s>' p${x:-$@"$@"}s; }; f '' ''` prints `<p><s>`
   in Bash. AgentFS prints `<p><><s>`.
+- Some malformed bracket expressions differ from Bash. For patterns
+  with hundreds of ambiguous brackets separated by stars, enforcing
+  Bash's matching order can exceed Go's regular expression nesting
+  limit. AgentFS then tries the same pattern without the ordering rule.
 - AgentFS reads each `.gitattributes` file once per diff or show command.
   Git can repeat a warning for an invalid attribute name when it rereads
   the file. Both ignore the entire malformed rule.
