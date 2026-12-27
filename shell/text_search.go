@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Suhaibinator/AgentFS/internal/searchscope"
@@ -190,7 +191,10 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	multiline := flags['U'] && !options.files && patterns[0].needsWholeInput(rune(options.recordEnd[0]))
 	paths := options.paths
 	recursive := ripgrep || flags['r']
-	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin || options.files || patternStdin) {
+	// Ripgrep searches the working tree if stdin is a directory, unless
+	// the user explicitly selects stdin with a "-" operand.
+	_, directoryStdin := c.Stdin.(directoryInput)
+	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin || directoryStdin || options.files || patternStdin) {
 		paths = []string{"."}
 	}
 	if len(paths) == 0 {
@@ -231,6 +235,14 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		diagnostic := searchDiagnostic(ripgrep, single, name, err)
 		return writeText(c.Stderr, fmt.Sprintf("%s: %s\n", command, diagnostic))
 	}
+	directoryError := func(name string, prefix bool, err error) error {
+		if err := unreadable(name, false, err); err != nil || ripgrep {
+			return err
+		}
+		// GNU grep opened the input before the read failed. Its -c and
+		// -L output still includes this input with zero matches.
+		return run.search(ctx, name, nil, prefix, true, true, nil)
+	}
 	readFile := func(name, displayName string, prefix, explicit bool) error {
 		// VFS entries need not carry a size. Use the effective bytes before
 		// decoding, including for private edits and --files with a limit.
@@ -239,6 +251,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if !options.files || limited {
 			var err error
 			data, err = c.FS.ReadFile(ctx, name)
+			if errors.Is(err, syscall.EISDIR) {
+				return directoryError(displayName, prefix, err)
+			}
 			if err != nil {
 				return unreadable(displayName, false, err)
 			}
@@ -305,6 +320,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					displayName = "(standard input)"
 				}
 				data, err := io.ReadAll(io.LimitReader(textContextReader{ctx, stdin}, defaultIntermediateBytes+1))
+				if errors.Is(err, syscall.EISDIR) {
+					return directoryError(displayName, len(paths) > 1, err)
+				}
 				if err != nil {
 					return err
 				}
