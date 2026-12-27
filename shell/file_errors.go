@@ -1,11 +1,93 @@
 package shell
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"path"
+	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/Suhaibinator/AgentFS/scm"
 )
+
+// A missing VFS entry may be below a regular file. For an edit operand,
+// distinguish that case from a missing parent without letting a later
+// ".." hide the component where lookup actually failed.
+func (c *Call) statEditPath(ctx context.Context, name string) (scm.Entry, error) {
+	if name == "" {
+		return scm.Entry{}, fs.ErrNotExist
+	}
+	entry, err := c.FS.Stat(ctx, name)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return entry, err
+	}
+	if failed, ok := err.(*fs.PathError); ok {
+		name = failed.Path
+	}
+	for parent := path.Dir(c.FS.Abs(name)); parent != "/"; parent = path.Dir(parent) {
+		dir, lookup := c.FS.Stat(ctx, parent)
+		if errors.Is(lookup, fs.ErrNotExist) {
+			continue
+		}
+		if lookup != nil {
+			return scm.Entry{}, lookup
+		}
+		if !dir.Mode.IsDir() {
+			return scm.Entry{}, syscall.ENOTDIR
+		}
+		break
+	}
+	return entry, err
+}
+
+// Coreutils quotes operands as shell words. Control bytes and bytes
+// outside the current character set use shell escapes in diagnostics.
+func (c *Call) quotePath(name string) string {
+	wide := usesUTF8Locale(c.FS.State.Env)
+	printable := func(r rune) bool {
+		return r >= ' ' && r <= '~' || wide && unicode.IsPrint(r)
+	}
+	if strings.Contains(name, "'") && !strings.ContainsAny(name, "!\"$`\\") &&
+		strings.IndexFunc(name, func(r rune) bool { return !printable(r) }) == -1 {
+		return "\"" + name + "\""
+	}
+	var text strings.Builder
+	text.WriteByte('\'')
+	escaped := false
+	for len(name) != 0 {
+		r, n := utf8.DecodeRuneInString(name)
+		if r == '\'' {
+			text.WriteString("'\\''")
+			escaped = false
+		} else if printable(r) && (r != utf8.RuneError || n > 1) {
+			if escaped {
+				text.WriteString("''")
+			}
+			text.WriteString(name[:n])
+			escaped = false
+		} else {
+			if !escaped {
+				text.WriteString("'$'")
+			}
+			escaped = true
+			for _, b := range []byte(name[:n]) {
+				if i := strings.IndexByte("\a\b\f\n\r\t\v", b); i >= 0 {
+					text.WriteByte('\\')
+					text.WriteByte("abfnrtv"[i])
+				} else {
+					fmt.Fprintf(&text, "\\%03o", b)
+				}
+			}
+		}
+		name = name[n:]
+	}
+	text.WriteByte('\'')
+	return text.String()
+}
 
 // linuxError describes the error at the virtual operand. Never interpolate
 // a provider's message or a path from the host.

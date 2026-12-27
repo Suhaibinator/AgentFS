@@ -113,28 +113,26 @@ func remove(ctx context.Context, c *Call) error {
 	refused := false
 	err = atomicEdit(c, func() error {
 		for _, name := range paths {
-			if name == "" {
-				if options['f'] {
-					continue
-				}
-				return errors.New("cannot remove '': No such file or directory")
-			}
-			entry, err := c.FS.Stat(ctx, name)
+			entry, err := c.statEditPath(ctx, name)
 			// GNU rm -f treats both a missing path and one blocked by a
 			// non-directory as absent. Never retry the cleaned path: a
 			// failed lookup before ".." can hide a real file after it.
-			if options['f'] && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
-				continue
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				if options['f'] {
+					continue
+				}
+				reason, _ := linuxError(err)
+				return fmt.Errorf("cannot remove %s: %s", c.quotePath(name), reason)
 			}
 			if err != nil {
 				return err
 			}
 			if entry.Mode.IsDir() && !recursive {
-				return fmt.Errorf("cannot remove '%s': Is a directory", name)
+				return fmt.Errorf("cannot remove %s: Is a directory", c.quotePath(name))
 			}
 			if leaf := path.Base(name); leaf == "." || leaf == ".." {
 				refused = true
-				if err := writeText(c.Stderr, fmt.Sprintf("rm: refusing to remove '.' or '..' directory: skipping '%s'\n", name)); err != nil {
+				if err := writeText(c.Stderr, fmt.Sprintf("rm: refusing to remove '.' or '..' directory: skipping %s\n", c.quotePath(name))); err != nil {
 					return err
 				}
 				continue

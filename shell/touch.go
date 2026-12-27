@@ -89,7 +89,7 @@ func touch(ctx context.Context, call *Call) error {
 		if noCreate || strings.HasSuffix(name, "/") {
 			action = "setting times of"
 		}
-		if _, err := fmt.Fprintf(call.Stderr, "touch: %s '%s': %s\n", action, name, reason); err != nil {
+		if _, err := fmt.Fprintf(call.Stderr, "touch: %s %s: %s\n", action, call.quotePath(name), reason); err != nil {
 			return err
 		}
 		status = 1

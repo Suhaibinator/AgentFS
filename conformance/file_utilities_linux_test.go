@@ -58,6 +58,10 @@ func TestLinuxCacheFindUtilities(t *testing.T) {
 func TestLinuxCacheMissingEditOperands(t *testing.T) {
 	for _, script := range []string{
 		"rm -f ''", "rm '' -f", "rm -rf -- '' b.txt", "rm ''", "mkdir -p ''",
+		"rm missing", "rm -- -missing", "rm dir/missing", "rm missing/../a.txt",
+		"rm a.txt/child", "rm a.txt/child/ghost", "rm a.txt/../b.txt", "rm a.txt/",
+		"rm 'read only'", "rm \"quote's\"", "rm 'first\nsecond'", "rm 'é'",
+		"LC_ALL=C.UTF-8 rm 'é'", "touch \"bad'path/file\"", "touch 'missing/\tname'",
 		// GNU rm -f treats a non-directory component like a missing path,
 		// even if a later ".." would erase the offending component.
 		"rm -f a.txt/", "rm -f dir/a.txt/ghost", "rm -f a.txt/child/../ghost",
