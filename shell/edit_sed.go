@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
@@ -336,9 +337,32 @@ func sedRegexp(value string, dialect posixDialect) (*lineRegexp, error) {
 	// space. GNU sed's dot matches them along with other characters.
 	pattern, err := compilePOSIXLineRegexp("(?s)"+translated, dialect.unicodeClasses)
 	if err == nil {
+		if sedLiteralByteMatches(pattern) {
+			pattern.byteMode, pattern.rejectInvalid = true, false
+		}
 		pattern.Longest()
 	}
 	return pattern, err
+}
+
+// GNU sed can advance one byte after an empty match, even inside a UTF-8
+// character. This applies to expressions such as a* made of ASCII literals.
+// Dots, character ranges and word boundaries still need rune positions.
+func sedLiteralByteMatches(pattern *lineRegexp) bool {
+	if pattern.byteMode || pattern.hasAssertions || !pattern.re.MatchString("") {
+		return false
+	}
+	for _, inst := range pattern.prog.Inst {
+		switch inst.Op {
+		case syntax.InstRune, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+			return false
+		case syntax.InstRune1:
+			if inst.Rune[0] >= utf8.RuneSelf {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // GNU sed interprets numeric escapes before reading regex operators. Adjacent
