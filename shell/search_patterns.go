@@ -161,7 +161,7 @@ func (options *textSearch) compilePatterns(c *Call, rawPatterns []string, ripgre
 			if ripgrep && !options.byteMode {
 				word = ripgrepWordClass
 			} else if !ripgrep && utf8Locale {
-				word = `\p{L}\p{Nd}_`
+				word = shellGlobClass("word", true)
 			}
 			delimiter := "[^" + word + "]"
 			pattern = "(?:^|" + delimiter + ")(?:" + pattern + ")(?:$|" + delimiter + ")"

@@ -58,7 +58,8 @@ func printablePathRune(r rune, size int, wide bool) bool {
 	if r < utf8.RuneSelf {
 		return r >= ' ' && r <= '~'
 	}
-	return wide && size > 1 && (unicode.IsGraphic(r) || unicode.In(r, unicode.Cf, unicode.Co))
+	return wide && size > 1 && unicode.Is(posixAssigned, r) &&
+		(unicode.IsGraphic(r) || unicode.In(r, unicode.Cf, unicode.Co))
 }
 
 func printablePath(name string, wide bool) bool {

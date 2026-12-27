@@ -83,7 +83,10 @@ func unicodeWordRune(r rune) bool {
 }
 
 func posixUnicodeWordRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+	if r < utf8.RuneSelf {
+		return asciiWordRune(r)
+	}
+	return unicode.Is(posixAlnum, r) && unicode.Is(posixAssigned, r)
 }
 
 func compileLineRegexp(pattern string, isWord func(rune) bool) (*lineRegexp, error) {
@@ -861,26 +864,13 @@ func (t *posixTranslator) escape(i int) (int, error) {
 	case '\'':
 		t.assertion(`\z`)
 		return i + 1, nil
-	case 'w':
-		if t.dialect.unicodeClasses {
-			t.atom(`[\p{L}\p{Nd}_]`)
-		} else {
-			t.atom(`[0-9A-Za-z_]`)
+	case 'w', 'W', 's', 'S':
+		name := "word"
+		if c == 's' || c == 'S' {
+			name = "space"
 		}
-		return i + 1, nil
-	case 'W':
-		if t.dialect.unicodeClasses {
-			t.atom(`[^\p{L}\p{Nd}_]`)
-		} else {
-			t.atom(`[^0-9A-Za-z_]`)
-		}
-		return i + 1, nil
-	case 's', 'S':
-		class := "[:space:]"
-		if t.dialect.unicodeClasses {
-			class = unicodePOSIXClasses["space"]
-		}
-		if c == 'S' {
+		class := shellGlobClass(name, t.dialect.unicodeClasses)
+		if c == 'W' || c == 'S' {
 			class = "^" + class
 		}
 		t.atom("[" + class + "]")

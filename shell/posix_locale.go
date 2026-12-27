@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/rangetable"
 )
 
 // In glibc C.UTF-8 the three non-breaking spaces and U+0085 do
@@ -17,38 +19,57 @@ import (
 // [:space:] only. Both classes also include their ASCII members.
 const posixExtraBlanks = `\x{1680}\x{2000}-\x{2006}\x{2008}-\x{200A}\x{205F}\x{3000}`
 
-// In C.UTF-8 non-breaking spaces are graphical punctuation. Other space
-// separators are printable, and the line and paragraph separators are controls.
-const posixSymbols = `\p{M}\p{P}\p{S}\p{Cf}\p{Co}\p{No}`
+// The reference glibc uses Unicode 16. Its C.UTF-8 locale reserves [:digit:]
+// for ASCII. All other decimal digits and the Other_Alphabetic marks and
+// symbols belong to [:alpha:], so they must be excluded from [:punct:].
+var (
+	posixAssigned = rangetable.Assigned("16.0.0")
+	posixAlnum    = rangetable.Merge(unicode.L, unicode.Nl, unicode.Nd, unicode.Other_Alphabetic)
+	posixLetters  = posixNonASCII(posixAlnum, nil)
+	posixSymbols  = posixNonASCII(rangetable.Merge(unicode.M, unicode.P, unicode.S, unicode.Cf, unicode.No),
+		unicode.Other_Alphabetic) + `\p{Co}`
+)
+
+// Non-breaking spaces are graphical punctuation. Other space separators
+// are printable, and the line and paragraph separators are controls.
 const posixNonBreaking = `\x{A0}\x{2007}\x{202F}`
 
 var unicodePOSIXClasses = map[string]string{
 	"blank": `[:blank:]` + posixExtraBlanks,
 	"space": `[:space:]` + posixExtraBlanks + `\x{2028}\x{2029}`,
 	"cntrl": `\p{Cc}\p{Zl}\p{Zp}`,
-	"print": `\p{L}\p{N}\p{Zs}` + posixSymbols,
-	"graph": `\p{L}\p{N}` + posixSymbols + posixNonBreaking,
-	"punct": posixSymbols + posixNonBreaking,
-	"alpha": posixAlphaMembers(),
+	"print": `[:print:]\p{Zs}` + posixLetters + posixSymbols,
+	"graph": `[:graph:]` + posixLetters + posixSymbols + posixNonBreaking,
+	"punct": `[:punct:]` + posixSymbols + posixNonBreaking,
+	"alpha": `[:alpha:]` + posixLetters,
 	"upper": `\p{Lu}`,
 	"lower": `\p{Ll}`,
-	"alnum": `\p{L}\p{Nl}\p{Nd}`,
+	"alnum": `[:alnum:]` + posixLetters,
 }
 
-// glibc reserves [:digit:] for ASCII and puts the other decimal digits in
-// [:alpha:]. Build these ranges once so [:alpha:] still works inside a
-// larger, possibly negated bracket expression.
-func posixAlphaMembers() string {
+// Build compact ranges once for use inside larger, possibly negated
+// bracket expressions. All regex metacharacters are ASCII.
+func posixNonASCII(table, exclude *unicode.RangeTable) string {
 	var members strings.Builder
-	members.WriteString(`\p{L}\p{Nl}`)
-	for _, r := range unicode.Nd.R16 {
-		if r.Lo >= utf8.RuneSelf {
-			fmt.Fprintf(&members, "%c-%c", r.Lo, r.Hi)
+	var first, last rune
+	flush := func() {
+		if last > first {
+			members.WriteByte('-')
+			members.WriteRune(last)
 		}
 	}
-	for _, r := range unicode.Nd.R32 {
-		fmt.Fprintf(&members, "%c-%c", r.Lo, r.Hi)
-	}
+	rangetable.Visit(table, func(r rune) {
+		if r < utf8.RuneSelf || !unicode.Is(posixAssigned, r) || exclude != nil && unicode.Is(exclude, r) {
+			return
+		}
+		if r != last+1 {
+			flush()
+			members.WriteRune(r)
+			first = r
+		}
+		last = r
+	})
+	flush()
 	return members.String()
 }
 
