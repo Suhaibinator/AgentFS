@@ -16,12 +16,19 @@ import (
 
 type findExpression func(*findEntry) (bool, error)
 
+type findStatFields uint8
+
+const (
+	findStatSize findStatFields = 1 << iota
+	findStatTime
+)
+
 type findParser struct {
 	call                                       *Call
 	args                                       []string
 	minDepth, maxDepth                         int
 	explicitAction, depthFirst, prune, deletes bool
-	needsSize                                  bool
+	statFields                                 findStatFields
 	execs                                      []*findExec
 	newer                                      []*findNewer
 }
@@ -33,7 +40,7 @@ type findEntry struct {
 	pruned bool
 	walker *findWalker
 
-	statted  bool
+	loaded   findStatFields
 	reported bool
 	size     uint64
 	sizeErr  error
@@ -229,7 +236,7 @@ func (p *findParser) unary(depth int) (findExpression, error) {
 		p.explicitAction, p.deletes = true, true
 		return findDelete, nil
 	case "-empty":
-		p.needsSize = true
+		p.statFields |= findStatSize
 		return findEmpty, nil
 	case "-exec":
 		p.explicitAction = true
@@ -301,9 +308,10 @@ func (p *findParser) predicate(option, value string) (findExpression, error) {
 		}
 		return findTrue, nil
 	case "-size":
-		p.needsSize = true
+		p.statFields |= findStatSize
 		return findSize(value)
 	case "-newer":
+		p.statFields |= findStatTime
 		newer := &findNewer{reference: value}
 		p.newer = append(p.newer, newer)
 		return newer.matches, nil
@@ -363,19 +371,20 @@ func compileFindGlob(value string, fold, utf8 bool) (func(string) bool, error) {
 	}, nil
 }
 
-// GNU find reuses a single stat result for the entry, even after -exec
-// or -delete. Only fetch blob contents when a predicate needs the size.
-// Defer any errors until the corresponding predicate actually runs.
-func (e *findEntry) stat() {
-	if e.statted {
-		return
-	}
-	e.statted = true
+// Load fields independently so -newer can short-circuit a blob read.
+// With explicit actions, GNU find reuses a single stat result even after
+// -exec or -delete. Defer errors until the corresponding predicate runs.
+func (e *findEntry) stat(fields findStatFields) {
 	p := e.walker.parser
-	if len(p.newer) > 0 {
+	if p.explicitAction {
+		fields = p.statFields
+	}
+	fields &^= e.loaded
+	e.loaded |= fields
+	if fields&findStatTime != 0 {
 		e.modified, e.timeErr = p.call.FS.ModTime(e.ctx, e.target)
 	}
-	if !p.needsSize {
+	if fields&findStatSize == 0 {
 		return
 	}
 	switch {
@@ -401,6 +410,11 @@ func (e *findEntry) test(match bool, err error) (bool, error) {
 	if e.reported {
 		return false, nil
 	}
+	// A diagnostic can write to the entry or let a pipeline reader change
+	// it. Complete any pending stat before a later predicate sees the change.
+	if e.loaded != 0 {
+		e.stat(e.walker.parser.statFields)
+	}
 	e.reported = true
 	return false, e.walker.pathError(e.ctx, e.target, err)
 }
@@ -413,7 +427,7 @@ func findEmpty(e *findEntry) (bool, error) {
 	if !e.node.Mode.IsRegular() {
 		return false, nil
 	}
-	e.stat()
+	e.stat(findStatSize)
 	return e.test(e.size == 0, e.sizeErr)
 }
 
@@ -435,7 +449,7 @@ func findSize(value string) (findExpression, error) {
 		return nil, usageErrorf("invalid -size argument %q", input)
 	}
 	return func(e *findEntry) (bool, error) {
-		e.stat()
+		e.stat(findStatSize)
 		if e.sizeErr != nil {
 			return e.test(false, e.sizeErr)
 		}
@@ -457,7 +471,7 @@ type findNewer struct {
 }
 
 func (n *findNewer) matches(e *findEntry) (bool, error) {
-	e.stat()
+	e.stat(findStatTime)
 	return e.test(e.modified.After(n.referenceTime), e.timeErr)
 }
 
@@ -500,7 +514,7 @@ func (w *findWalker) walk(ctx context.Context, target string, node scm.Entry, de
 	// Starting points and directories already have stat data on entry.
 	// Other children can defer it until a predicate needs more than type.
 	if p.explicitAction && depth >= p.minDepth && (depth == 0 || node.Mode.IsDir()) {
-		e.stat()
+		e.stat(p.statFields)
 	}
 	visit := func() error {
 		if depth < p.minDepth {
