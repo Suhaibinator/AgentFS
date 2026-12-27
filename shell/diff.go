@@ -184,7 +184,7 @@ func readDiffFiles(ctx context.Context, c *Call, names []string, newFile bool) (
 		if err == nil || newFile && missing[i] && failures[1-i] == nil {
 			continue
 		}
-		if err := reportTextOperand(c, "diff", fileDiagnostic("diff", names[i], err)); err != nil {
+		if err := reportTextOperand(c, "diff", c.fileDiagnostic("diff", names[i], err)); err != nil {
 			return files, err
 		}
 		status = Exit(2)
@@ -204,7 +204,7 @@ func readDiffFiles(ctx context.Context, c *Call, names []string, newFile bool) (
 		if isContextInterruption(err) || isLimitError(err) || isBrokenPipe(err) {
 			return files, err
 		}
-		return files, diffError(c, fileDiagnostic("diff", "-", err))
+		return files, diffError(c, c.fileDiagnostic("diff", "-", err))
 	}
 	if len(data) > limit {
 		return files, diffError(c, fmt.Errorf("standard input exceeds %d bytes", limit))

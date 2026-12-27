@@ -76,24 +76,13 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 			}
 			// sort and uniq stop at the first unreadable input.
 			if command == "sort" || command == "uniq" {
-				reason, _ := linuxError(err)
-				if command == "sort" {
-					action := "cannot read"
-					if errors.Is(err, syscall.EISDIR) {
-						action = "read failed"
-					}
-					return fmt.Errorf("%s: %s: %s", action, c.quoteOperand(name), reason)
-				}
-				if errors.Is(err, syscall.EISDIR) {
-					return fmt.Errorf("error reading %s: %s", c.quotePath(name), reason)
-				}
-				return fmt.Errorf("%s: %s", c.quoteOperand(name), reason)
+				return c.fileDiagnostic(command, name, err)
 			}
 			if unreadable != nil {
 				if err := unreadable(name, err); err != nil {
 					return err
 				}
-			} else if err := reportTextOperand(c, command, fileDiagnostic(command, name, err)); err != nil {
+			} else if err := reportTextOperand(c, command, c.fileDiagnostic(command, name, err)); err != nil {
 				return err
 			}
 			status = Exit(1)
@@ -249,7 +238,7 @@ func catCommand(ctx context.Context, c *Call) error {
 	err = readTextOperands(ctx, c, args, "cat", func(in textOperand) error {
 		if output != nil && catOverlaps(c.Stdin, in, output) {
 			conflict = true
-			return reportTextOperand(c, "cat", fmt.Errorf("%s: input file is output file", in.name))
+			return reportTextOperand(c, "cat", fmt.Errorf("%s: input file is output file", c.quoteOperand(in.name)))
 		}
 		if flags == "" {
 			_, err := io.Copy(c.Stdout, textContextReader{ctx, in.reader})
@@ -428,7 +417,7 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				if err := reportTextOperand(c, command, fileDiagnostic(command, name, err)); err != nil {
+				if err := reportTextOperand(c, command, c.fileDiagnostic(command, name, err)); err != nil {
 					return err
 				}
 				status = Exit(1)
@@ -449,7 +438,7 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 			if name == "-" {
 				name = "standard input"
 			}
-			if err := reportTextOperand(c, command, fmt.Errorf("error reading '%s': Is a directory", name)); err != nil {
+			if err := reportTextOperand(c, command, fmt.Errorf("error reading %s: Is a directory", c.quotePath(name))); err != nil {
 				return err
 			}
 			status = Exit(1)
@@ -663,12 +652,12 @@ func wcCommand(ctx context.Context, c *Call) error {
 			width = streamWidth
 			if len(paths) == 0 {
 				rows = append(rows, row{})
-				name = "'standard input'"
+				name = "standard input"
 			} else {
 				rows = append(rows, row{name: name})
 			}
 		}
-		rows = append(rows, row{diagnostic: fileDiagnostic("wc", name, readErr)})
+		rows = append(rows, row{diagnostic: c.fileDiagnostic("wc", name, readErr)})
 		return nil
 	})
 	if err != nil && err != Exit(1) {

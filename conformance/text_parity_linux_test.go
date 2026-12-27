@@ -2,8 +2,14 @@ package conformance
 
 import "testing"
 
-func TestLinuxCacheSortUniqOperandErrors(t *testing.T) {
+func TestLinuxCacheTextOperandErrors(t *testing.T) {
 	for _, script := range []string{
+		"cat 'bad:word' foo]bar 'foo[bar' 'a=1' 'a#b' '#file' '~file'",
+		"echo x >'two words'; cat 'two words' >>'two words'",
+		"cut -f 1 'missing file'", "nl \"isn't\"", "wc -l 'missing file' a.txt",
+		"ls '' \"isn't\" 'missing file'", "echo test | tee 'missing dir/out' saved",
+		"head \"isn't\"", "mkdir \"isn't\"; tail \"isn't\"",
+		"cat é", "ls é", "head é", "tail é", "wc é",
 		"sort dir", "sort a.txt dir b.txt", "sort 'a b'", "sort ''",
 		"sort a.txt/sub", "sort dir/../missing", "mkdir 'a b'; sort 'a b'",
 		"uniq dir", "uniq a.txt/sub", "uniq missing", "uniq 'a b'", "uniq ''",
@@ -12,6 +18,7 @@ func TestLinuxCacheSortUniqOperandErrors(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script})
 		})
 	}
+	runOracle(t, oracleCase{linuxMatrix: true, utf8: true, script: "cat é; wc é; head é"})
 }
 
 func TestLinuxCacheLocaleClasses(t *testing.T) {

@@ -32,6 +32,9 @@ func listingPath(ctx context.Context, filesystem *vfs.FS, name string, followDir
 }
 
 func resolveReadPath(ctx context.Context, filesystem *vfs.FS, name string, followLast bool) (string, scm.Entry, error) {
+	if name == "" {
+		return "", scm.Entry{}, fs.ErrNotExist
+	}
 	entry, err := filesystem.Stat(ctx, name)
 	if err == nil && (!followLast || entry.Mode.Type() != fs.ModeSymlink) {
 		return name, entry, nil
@@ -118,9 +121,6 @@ func readTextFile(ctx context.Context, filesystem *vfs.FS, name string) ([]byte,
 // Return the resolved virtual path with the data so a reader can compare
 // its input with an open file without traversing a link or mount twice.
 func readResolvedTextFile(ctx context.Context, filesystem *vfs.FS, name string) (string, []byte, error) {
-	if name == "" {
-		return "", nil, fs.ErrNotExist
-	}
 	resolved, entry, err := resolveTextPath(ctx, filesystem, name)
 	if err != nil {
 		return "", nil, err

@@ -39,7 +39,7 @@ func teeCommand(ctx context.Context, c *Call) (result error) {
 			return err
 		}
 		status = 1
-		return reportTextOperand(c, "tee", fileDiagnostic("tee", name, err))
+		return reportTextOperand(c, "tee", c.fileDiagnostic("tee", name, err))
 	}
 	// A suspended tee keeps its own descriptors. If the reader moves or
 	// unlinks an output, future blocks still go to the file we opened.
@@ -70,7 +70,7 @@ func teeCommand(ctx context.Context, c *Call) (result error) {
 		path := c.FS.Abs(name)
 		var openErr error
 		if name == "" {
-			name, openErr = "''", fs.ErrNotExist
+			openErr = fs.ErrNotExist
 		} else {
 			openErr = r.openRedirect(ctx, c, name, appendMode)
 		}

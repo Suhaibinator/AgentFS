@@ -54,10 +54,10 @@ func (c *Call) editPathError(action, name string, err error) error {
 
 // Some coreutils diagnostics omit quotes for a simple shell word.
 func (c *Call) quoteOperand(name string) string {
-	if name == "" || name[0] == '#' || name[0] == '~' || strings.ContainsAny(name, "!:^=|&;()<>*?[]{}'$\x60\"\\") {
+	if name == "" || name == "{" || name == "}" || name[0] == '#' || name[0] == '~' || strings.ContainsAny(name, "!:^=|&;()<>*?['$`\"\\") {
 		return c.quotePath(name)
 	}
-	wide := usesUTF8Locale(c.FS.State.Env)
+	wide := c.FS != nil && usesUTF8Locale(c.FS.State.Env)
 	for _, r := range name {
 		if r <= ' ' || r > '~' && (!wide || !unicode.IsPrint(r) || r == utf8.RuneError) {
 			return c.quotePath(name)
@@ -69,7 +69,7 @@ func (c *Call) quoteOperand(name string) string {
 // Coreutils quotes operands as shell words. Control bytes and bytes
 // outside the current character set use shell escapes in diagnostics.
 func (c *Call) quotePath(name string) string {
-	wide := usesUTF8Locale(c.FS.State.Env)
+	wide := c.FS != nil && usesUTF8Locale(c.FS.State.Env)
 	printable := func(r rune) bool {
 		return r >= ' ' && r <= '~' || wide && unicode.IsPrint(r)
 	}
@@ -133,30 +133,36 @@ func linuxError(err error) (string, int) {
 	return "Input/output error", 5
 }
 
-func fileDiagnostic(command, name string, err error) error {
+func (c *Call) fileDiagnostic(command, name string, err error) error {
 	reason, _ := linuxError(err)
 	switch command {
 	case "ls":
-		return fmt.Errorf("cannot access '%s': %s", name, reason)
+		return fmt.Errorf("cannot access %s: %s", c.quotePath(name), reason)
 	case "head", "tail":
-		return fmt.Errorf("cannot open '%s' for reading: %s", name, reason)
-	case "cat", "cut", "nl":
-		if name == "" {
-			name = "''"
+		return fmt.Errorf("cannot open %s for reading: %s", c.quotePath(name), reason)
+	case "sort":
+		action := "cannot read"
+		if errors.Is(err, syscall.EISDIR) {
+			action = "read failed"
 		}
-	case "wc":
-		if name == "" {
+		return fmt.Errorf("%s: %s: %s", action, c.quoteOperand(name), reason)
+	case "cat", "cut", "nl", "tee", "wc", "uniq":
+		if command == "wc" && name == "" {
 			return errors.New("invalid zero-length file name")
 		}
+		if command == "uniq" && errors.Is(err, syscall.EISDIR) {
+			return fmt.Errorf("error reading %s: %s", c.quotePath(name), reason)
+		}
+		name = c.quoteOperand(name)
 	}
 	return fmt.Errorf("%s: %s", name, reason)
 }
 
 func searchDiagnostic(ripgrep, single bool, name string, err error) error {
-	if !ripgrep {
-		return fileDiagnostic("grep", name, err)
-	}
 	reason, number := linuxError(err)
+	if !ripgrep {
+		return fmt.Errorf("%s: %s", name, reason)
+	}
 	if single {
 		return fmt.Errorf("%s: IO error for operation on %s: %s (os error %d)", name, name, reason, number)
 	}
