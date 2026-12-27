@@ -3,6 +3,7 @@
 package conformance
 
 import (
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -42,7 +43,7 @@ func TestGitDiffReviewModes(t *testing.T) {
 		{"--name-only", "-z", "--diff-filter=M"}, {"--name-status", "--diff-filter", "d"},
 		{"--exit-code", "--diff-filter=A"}, {"--quiet", "--diff-filter=D"}, {"--quiet", "--diff-filter=m", "--", "group"},
 		{"--cached", "--name-status", "--diff-filter=R"}, {"--cached", "--name-only", "-z", "--diff-filter=Ar"},
-		{"--cached", "--quiet", "--diff-filter=R"}, {"--cached", "--exit-code", "--diff-filter=D"},
+		{"--cached", "--exit-code", "--diff-filter=R"}, {"--cached", "--exit-code", "--diff-filter=D"},
 		{"--cached", "--name-only", "--diff-filter=R", "--", "copy"},
 		{"--cached", "--name-status", "--diff-filter=AD", "--", "copy"},
 		{"--cached", "--name-status", "--diff-filter=AMR", "--diff-filter=m"},
@@ -50,6 +51,24 @@ func TestGitDiffReviewModes(t *testing.T) {
 		{"--cached", "--name-status", "--exit-code", "--diff-filter=D*"},
 	} {
 		compare(args...)
+	}
+	// Git 2.53 disabled rename detection under --quiet. The pinned Git
+	// 2.47.3 detects renames and returns the same status as --exit-code.
+	// On newer hosts suppress only the native output, keeping its status
+	// and diagnostics and checking that AgentFS itself stays quiet.
+	version := g.require(g.local(g.repository, "--version"))
+	var major, minor int
+	if _, err := fmt.Sscanf(version, "git version %d.%d", &major, &minor); err != nil {
+		t.Fatalf("unexpected Git version %q", version)
+	}
+	if major > 2 || major == 2 && minor >= 53 {
+		want := g.local(g.repository, "diff", "--cached", "--exit-code", "--diff-filter=R")
+		want.output = ""
+		if got := g.command("diff", "--cached", "--quiet", "--diff-filter=R"); got != want {
+			t.Errorf("quiet rename filter: got %+v, want %+v", got, want)
+		}
+	} else {
+		compare("--cached", "--quiet", "--diff-filter=R")
 	}
 	g.repository = filepath.Join(g.repository, "group")
 	if err := g.virtual.Chdir(g.ctx, "/repo/group"); err != nil {
