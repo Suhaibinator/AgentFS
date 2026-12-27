@@ -91,7 +91,7 @@ func (s *searchRun) selects(line []byte) bool {
 
 // search reads one input. It returns stopTextSearch when -q has found a
 // match, which ends the whole search.
-func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool, stdin io.Reader) (result error) {
+func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool, stdin io.Reader, shared *redirectFile) (result error) {
 	options, flags := s.options, s.options.flags
 	mode := s.inputMode(explicit)
 	s.searched = true
@@ -303,10 +303,19 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			around = s.contextLines(ctx, text, header, output)
 			around.json = reportJSON
 		}
+		// A shared stdin may already be partway through the file. Keep
+		// its initial offset before output changes the file size.
+		base := 0
+		if input, ok := stdin.(*fileInput); ok && shared != nil {
+			base = int(input.Size()) - len(text)
+		}
 		offset := 0
 		for i, line := range splitSearchLines(text, options.recordEnd) {
 			if err := ctx.Err(); err != nil {
 				return printed, true, err
+			}
+			if shared != nil && selected == options.maxCount {
+				break
 			}
 			start := offset
 			offset += len(line) + 1
@@ -414,6 +423,9 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			if err := output(prefix + body + end); err != nil {
 				return printed, true, err
 			}
+		}
+		if shared != nil && around.after > 0 && offset <= len(text) {
+			return printed, false, around.follow(ctx, shared, base, offset)
 		}
 		return printed, false, nil
 	}

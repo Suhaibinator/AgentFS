@@ -31,6 +31,35 @@ func TestLinuxCacheGrepBuffer(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheGrepSharedContext(t *testing.T) {
+	// GNU grep permits its output as an operand with -m1. Complete
+	// blocks from the match can be read back as trailing context.
+	for _, script := range []string{
+		"grep -hm1 -A1 'x*' q a z >z",
+		"grep -hm1 -A1 'x*' f missing a z >z",
+		"grep -hm1 -A2 . q z >z",
+		"grep -hm1 -A2 . q - <z >z",
+		"grep -hm1 -A3 . q >>q",
+		"grep -hm1 -A3 . twice >>twice",
+		"grep -hm1 -A1 . long >>long",
+		"grep -hm1 -A1 . partial >>partial",
+		"grep -hm1 -A2 . first >>first",
+		"{ head -n1 >/dev/null; grep -hm1 -A1 .; wc -c >&2; } <first >>first",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "q", data: strings.Repeat("x", 4095) + "\n"},
+				{name: "a", data: strings.Repeat("x", 4091) + "\n"},
+				{name: "f", data: "x\n"}, {name: "z", data: ""},
+				{name: "twice", data: strings.Repeat("x", 8191) + "\n"},
+				{name: "long", data: strings.Repeat("x", 4096) + "\n"},
+				{name: "partial", data: strings.Repeat("x", 4096)},
+				{name: "first", data: "start\n" + strings.Repeat("x", 4095) + "\n"},
+			}})
+		})
+	}
+}
+
 func TestLinuxCacheRipgrepBuffer(t *testing.T) {
 	for _, args := range []string{
 		"--no-filename short", "--no-filename exact", "--no-filename long",

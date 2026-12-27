@@ -35,6 +35,33 @@ func (c *contextLines) line(i int, b []byte, offset int) error {
 	return c.output(prefix + body + end)
 }
 
+// With -m1 GNU grep can use its own output as input. After a terminated
+// match, a subsequent read for context can see blocks just written. Leave
+// the shared stdin position at the match, as with ordinary -m searches.
+func (c *contextLines) follow(ctx context.Context, file *redirectFile, base, offset int) error {
+	for c.after > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(file.data) > base+len(c.data) {
+			c.data = file.data[base:]
+		}
+		if offset >= len(c.data) {
+			break
+		}
+		line, _, terminated := bytes.Cut(c.data[offset:], []byte(c.options.recordEnd))
+		if err := c.line(c.last+1, line, offset); err != nil {
+			return err
+		}
+		if !terminated {
+			break // EOF was already observed before printing this record.
+		}
+		c.after--
+		offset += len(line) + 1
+	}
+	return nil
+}
+
 func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 	start, first := offset, i
 	for first > c.last+1 && i-first < n {

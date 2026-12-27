@@ -247,7 +247,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		}
 		// GNU grep opened the input before the read failed. Its -c and
 		// -L output still includes this input with zero matches.
-		return run.search(ctx, name, nil, prefix, true, true, nil)
+		return run.search(ctx, name, nil, prefix, true, true, nil, nil)
 	}
 	output := outputRedirect(c.Stdout)
 	// GNU grep checks input identity before consuming any bytes, except
@@ -259,9 +259,13 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	readFile := func(name, displayName string, prefix, explicit bool) error {
 		// Compare resolved paths so a followed link or a renamed redirect
 		// still refers to the same file.
+		var shared *redirectFile
 		if output != nil && c.FS.Abs(name) == output.file.path {
 			if rejectOutput {
 				return outputConflict(displayName)
+			}
+			if !ripgrep {
+				shared = output.file
 			}
 			// Ripgrep excludes its open stdout only during content walks.
 			if ripgrep && !options.files && !explicit {
@@ -298,7 +302,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if options.mmap != nil {
 			streamed = !*options.mmap
 		}
-		return run.search(ctx, displayName, data, prefix, explicit, streamed, nil)
+		return run.search(ctx, displayName, data, prefix, explicit, streamed, nil, shared)
 	}
 	var prepareSearch func(context.Context, string) error
 	prepareDir := func(name string) error {
@@ -340,10 +344,14 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					}
 					return run.writeResult(options.style(pathStyle, options.displayPath(displayName)) + nameEnd)
 				}
+				var shared *redirectFile
 				if !ripgrep {
 					displayName = "(standard input)"
-					if input, ok := stdin.(*fileInput); rejectOutput && ok && input.file == output.file {
-						return outputConflict(displayName)
+					if input, ok := stdin.(*fileInput); ok && output != nil && input.file == output.file {
+						if rejectOutput {
+							return outputConflict(displayName)
+						}
+						shared = input.file
 					}
 				}
 				data, err := io.ReadAll(io.LimitReader(textContextReader{ctx, stdin}, defaultIntermediateBytes+1))
@@ -356,7 +364,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				if len(data) > defaultIntermediateBytes {
 					return fmt.Errorf("standard input exceeds %d bytes. Save it to a file and search the file", defaultIntermediateBytes)
 				}
-				return run.search(ctx, displayName, data, len(paths) > 1, true, true, stdin)
+				return run.search(ctx, displayName, data, len(paths) > 1, true, true, stdin, shared)
 			}
 			if len(options.paths) == 0 {
 				displayName = strings.TrimPrefix(displayName, "./")
