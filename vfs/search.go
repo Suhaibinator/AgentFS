@@ -50,24 +50,36 @@ func (f *FS) SearchPreparation() func(context.Context, string) error {
 	}
 }
 
+type searchIndex struct {
+	clock       int64
+	overlaySize int
+	overlay     []layer
+	byRoot      map[string][]layer
+}
+
 // WithSearchIndex returns a read-only view for one recursive search. It
-// shares the live file buffers and State with f. Use it on one goroutine
-// and discard it before changing the overlay or pending commits.
+// shares live buffers and State with f. Edits through the FS during a
+// synchronous host callback invalidate the index. Use it on one goroutine
+// and discard it before editing State maps directly.
 func (f *FS) WithSearchIndex() *FS {
 	if len(f.State.Overlay) == 0 && len(f.State.Pending) == 0 {
 		return f
 	}
 	indexed := *f
-	indexed.search = make(map[string][]layer, len(f.State.Pending)+1)
+	indexed.search = &searchIndex{
+		clock:       f.State.ModificationClock,
+		overlaySize: len(f.State.Overlay),
+		byRoot:      make(map[string][]layer, len(f.State.Pending)),
+	}
 	if len(f.State.Overlay) != 0 {
-		indexed.search[""] = []layer{{nodes: f.State.Overlay, index: new(layerIndex)}}
+		indexed.search.overlay = []layer{{nodes: f.State.Overlay, index: new(layerIndex)}}
 	}
 	for root, commits := range f.State.Pending {
 		layers := make([]layer, 0, len(commits)+1)
 		for _, commit := range commits {
 			layers = append(layers, layer{nodes: commit.Changes, index: new(layerIndex)})
 		}
-		indexed.search[root] = append(layers, indexed.search[""]...)
+		indexed.search.byRoot[root] = append(layers, indexed.search.overlay...)
 	}
 	return &indexed
 }

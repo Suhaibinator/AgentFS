@@ -1,11 +1,13 @@
 package vfs_test
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"strings"
 	"testing"
 
+	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
@@ -104,4 +106,33 @@ func TestSearchIndexDeepImpliedDirectory(t *testing.T) {
 	checkDir(t, indexed, "/", "deep")
 	checkDir(t, indexed, "/deep", "sub")
 	checkDir(t, indexed, "/deep/sub", "sub")
+}
+
+type searchReadDirProvider struct {
+	scm.Provider
+	onRead func()
+}
+
+func (p *searchReadDirProvider) ReadDir(ctx context.Context, repo, commit, dir string) ([]scm.Entry, error) {
+	if p.onRead != nil {
+		edit := p.onRead
+		p.onRead = nil
+		edit()
+	}
+	return p.Provider.ReadDir(ctx, repo, commit, dir)
+}
+
+func TestSearchRechecksIndexAfterProviderRead(t *testing.T) {
+	w, _, source := openWorkspace(t, map[string][]byte{"base": nil})
+	if err := w.WriteFile(t.Context(), mountPath+"/seed", nil); err != nil {
+		t.Fatal(err)
+	}
+	indexed := w.WithSearchIndex()
+	checkDir(t, indexed, mountPath, "base", "seed")
+	source.Provider = &searchReadDirProvider{Provider: source.Provider, onRead: func() {
+		if err := w.WriteFile(t.Context(), mountPath+"/new", nil); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	checkDir(t, indexed, mountPath, "base", "new", "seed")
 }

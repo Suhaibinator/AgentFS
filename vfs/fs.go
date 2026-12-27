@@ -24,7 +24,7 @@ type FS struct {
 	State     *State
 	providers map[string]scm.Provider
 	buffered  func(string) ([]byte, bool)
-	search    map[string][]layer
+	search    *searchIndex
 }
 
 // WithBufferedWrites returns a view in which reads of existing regular
@@ -154,12 +154,19 @@ type view struct {
 func (f *FS) view(p string, working bool) view {
 	root, m, _ := f.MountFor(p)
 	v := view{fs: f, root: root, mount: m}
-	if working && f.search != nil {
-		v.layers = f.search[root]
-		if v.layers == nil {
-			v.layers = f.search[""] // overlay alone
+	if idx := f.search; working && idx != nil {
+		layers := idx.byRoot[root]
+		if layers == nil {
+			layers = idx.overlay
 		}
-		return v
+		// A host callback can edit the workspace mid-search. Flushing
+		// buffered writes can also add an overlay entry without a clock tick.
+		if idx.clock == f.State.ModificationClock && idx.overlaySize == len(f.State.Overlay) &&
+			len(layers) == len(f.State.Pending[root])+len(idx.overlay) {
+			v.layers = layers
+			return v
+		}
+		f.search = nil
 	}
 	for _, commit := range f.State.Pending[root] {
 		v.layers = append(v.layers, layer{nodes: commit.Changes})
@@ -418,6 +425,7 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	start, useRemote := v.directoryLayers(a)
 	out := make(map[string]scm.Entry)
 	if useRemote {
+		overlaySize := len(f.State.Overlay)
 		remote, statErr := v.remoteStat(ctx, a)
 		switch {
 		case statErr == nil && remote.Mode.IsDir():
@@ -432,6 +440,11 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 			return nil, statErr
 		case local.Kind == "":
 			return nil, pathErr("readdir", a, syscall.ENOTDIR)
+		}
+		// Provider callbacks can change the overlay during the read,
+		// including creating its first entry. Recheck before merging.
+		if working && (f.search != nil || len(f.State.Overlay) != overlaySize) {
+			v = f.view(a, true)
 		}
 	} else if local.Kind == "" {
 		return nil, pathErr("readdir", a, fs.ErrNotExist)
