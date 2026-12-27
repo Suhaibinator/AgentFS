@@ -197,12 +197,17 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 		present, glob = false, false
 		pendingWhitespace = false
 	}
+	sawQuotedNull := false
 	appendValue := func(part expandedPart) error {
 		s, quoted, expanded := part.text, part.quoted, part.expanded
-		// Empty scalar text in the operand doesn't add a field after a
-		// trailing delimiter. An empty positional argument still does.
-		if quotedOperand && s == "" && (!part.positional || part.emptyQuotedAt) {
-			return nil
+		// Empty scalars don't add a field after a delimiter. Bash also
+		// remembers a quoted null from $*, an assignment or a nested
+		// operand when a later $@ expands to one empty argument.
+		if quotedOperand && s == "" {
+			sawQuotedNull = sawQuotedNull || part.quotedNull
+			if !part.positional || part.quotedNull || sawQuotedNull && len(e.positionals) == 1 {
+				return nil
+			}
 		}
 		if quoted || !split || !expanded {
 			if pendingWhitespace {
@@ -290,6 +295,12 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 			trailingQuotedSeparator = false
 		}
 		if len(part.fields) != 0 {
+			// A nested operand with only one empty field becomes a
+			// quoted null. Multiple arguments keep their boundaries.
+			if quotedOperand && len(part.fields) == 1 && part.fields[0].value == "" {
+				sawQuotedNull = true
+				return nil
+			}
 			// The operand was already split and charged to the expansion
 			// budget. Retain its quoting for the final pathname expansion.
 			if pendingWhitespace {
@@ -400,6 +411,7 @@ type expandedPart struct {
 	quoted, expanded, startsArgument bool
 	positional                       bool
 	emptyQuotedAt                    bool // "$@" expanded to an empty scalar inside an assignment
+	quotedNull                       bool // empty scalar retained during quoted operand expansion
 	charged                          bool // forwarded by a nested operand without a split
 	fields                           []field
 }
@@ -412,16 +424,9 @@ func (p piece) isExpansion() bool {
 // containing word is split. A selected parameter operand contributes its parts
 // directly so quotes inside ${NAME:-word} survive unquoted use of the expansion.
 func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, operand bool, emit func(expandedPart) error) error {
-	emptyStar := false
 	for index, p := range w {
 		partQuoted := quoted || p.quoted
 		if split && p.variable && (p.value == "@" || p.value == "*" && !partQuoted) {
-			// Bash remembers a quoted empty $* while expanding an
-			// operand. A later $@ for that same single empty argument
-			// contributes no additional field.
-			if emptyStar && p.value == "@" {
-				continue
-			}
 			if err := e.expandPositionals(p.value, partQuoted, operand, emit); err != nil {
 				return err
 			}
@@ -443,14 +448,12 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 		if err != nil {
 			return err
 		}
-		if quoted && operand && p.variable && p.value == "*" && s == "" && len(e.positionals) == 1 {
-			emptyStar = true
-		}
 		at := p.variable && p.value == "@"
 		emptyQuotedAt := at && partQuoted && s == ""
 		if err := emit(expandedPart{
 			text: s, quoted: partQuoted || p.tilde, expanded: p.isExpansion() || operand && !partQuoted,
 			positional: at && (!partQuoted || len(e.positionals) != 0), emptyQuotedAt: emptyQuotedAt,
+			quotedNull: quoted && p.variable && p.value == "*" && s == "",
 		}); err != nil {
 			return err
 		}

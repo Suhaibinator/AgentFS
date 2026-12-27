@@ -121,7 +121,7 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 		// A selected $@ can trigger splitting in the enclosing operand
 		// even when it has no arguments to contribute.
 		if (quoted || mode == quotedAtOperandFields) && positional {
-			return emit(expandedPart{expanded: true, positional: true})
+			return emit(expandedPart{expanded: true, positional: true, quotedNull: quoted})
 		}
 		return nil
 	}
@@ -252,7 +252,10 @@ func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, 
 		return err
 	}
 	name, result := p.name, value.String()
-	if err := emit(expandedPart{text: result, quoted: quoted, expanded: true, positional: positional, emptyQuotedAt: emptyQuotedAt}); err != nil {
+	if err := emit(expandedPart{
+		text: result, quoted: quoted, expanded: true, positional: positional,
+		emptyQuotedAt: emptyQuotedAt, quotedNull: quoted && result == "",
+	}); err != nil {
 		return err
 	}
 	// A ${name:=word} expansion assigns in the current shell even while
