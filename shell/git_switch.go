@@ -662,6 +662,7 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	state.InvalidateSearchIndexes()
 	state.Mounts[r.root] = next
 	for _, p := range replaced {
 		r.call.shell.files.unlink(p)

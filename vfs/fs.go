@@ -24,6 +24,7 @@ type FS struct {
 	State     *State
 	providers map[string]scm.Provider
 	buffered  func(string) ([]byte, bool)
+	search    *searchIndex
 }
 
 // WithBufferedWrites returns a view in which reads of existing regular
@@ -138,21 +139,36 @@ func (f *FS) mountDir(p string) bool {
 	return false
 }
 
+type layer struct {
+	nodes map[string]Node
+	index *layerIndex // only for a single search
+}
+
 type view struct {
 	fs     *FS
 	root   string
 	mount  Mount
-	layers []map[string]Node // oldest first
+	layers []layer // oldest first
 }
 
 func (f *FS) view(p string, working bool) view {
 	root, m, _ := f.MountFor(p)
 	v := view{fs: f, root: root, mount: m}
-	for _, commit := range f.State.Pending[root] {
-		v.layers = append(v.layers, commit.Changes)
+	if working && f.search != nil {
+		if f.search.version != f.State.directoryVersion {
+			f.search = newSearchIndex(f.State)
+		}
+		v.layers = f.search.byRoot[root]
+		if v.layers == nil {
+			v.layers = f.search.overlay
+		}
+		return v
 	}
-	if working {
-		v.layers = append(v.layers, f.State.Overlay)
+	for _, commit := range f.State.Pending[root] {
+		v.layers = append(v.layers, layer{nodes: commit.Changes})
+	}
+	if working && len(f.State.Overlay) != 0 {
+		v.layers = append(v.layers, layer{nodes: f.State.Overlay})
 	}
 	return v
 }
@@ -221,7 +237,8 @@ func (v view) localNode(p string) Node {
 	if v.fs.mountDir(p) {
 		return Node{Kind: Dir}
 	}
-	for _, nodes := range slices.Backward(v.layers) {
+	for _, l := range slices.Backward(v.layers) {
+		nodes := l.nodes
 		if ancestorKind(nodes, p, File) {
 			return Node{Kind: Delete}
 		}
@@ -231,17 +248,27 @@ func (v view) localNode(p string) Node {
 		}
 		// In Git, replacing file p with p/child deletes p and adds its
 		// descendant in the same commit. That descendant implies a directory.
-		prefix := dirPrefix(p)
-		for child, childNode := range nodes {
-			if childNode.Kind != Delete && strings.HasPrefix(child, prefix) {
-				return Node{Kind: Dir}
-			}
+		if l.impliesDirectory(dirPrefix(p)) {
+			return Node{Kind: Dir}
 		}
 		if n.Kind == Delete || ancestorKind(nodes, p, Delete) {
 			return Node{Kind: Delete}
 		}
 	}
 	return Node{}
+}
+
+func (l layer) impliesDirectory(prefix string) bool {
+	if l.index != nil && l.index.live != nil {
+		paths := l.index.descendants(prefix)
+		return len(paths) != 0 && strings.HasPrefix(paths[0], prefix)
+	}
+	for child, n := range l.nodes {
+		if n.Kind != Delete && strings.HasPrefix(child, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (v view) lookup(ctx context.Context, p string) (scm.Entry, string, error) {
@@ -342,7 +369,12 @@ func (f *FS) BaseBlob(ctx context.Context, p string) ([]byte, error) {
 
 // applyChildren merges one layer's implied directories and direct entries.
 // A child may recreate a directory whose former file was deleted here.
-func applyChildren(out map[string]scm.Entry, nodes map[string]Node, prefix string) {
+func (l layer) applyChildren(out map[string]scm.Entry, prefix string) {
+	nodes := l.nodes
+	if l.index != nil {
+		l.index.applyChildren(out, nodes, prefix)
+		return
+	}
 	for key, n := range nodes {
 		rel, ok := strings.CutPrefix(key, prefix)
 		if !ok || rel == "" || strings.Contains(rel, "/") {
@@ -387,8 +419,16 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	}
 
 	start, useRemote := v.directoryLayers(a)
+	var emptyOverlay map[string]Node
+	stale := false
 	out := make(map[string]scm.Entry)
 	if useRemote {
+		// The view skips an empty overlay. Keep its map in case a
+		// provider callback adds the first entry during this listing.
+		if working && len(f.State.Overlay) == 0 {
+			emptyOverlay = f.State.Overlay
+		}
+		version := f.State.directoryVersion
 		remote, statErr := v.remoteStat(ctx, a)
 		switch {
 		case statErr == nil && remote.Mode.IsDir():
@@ -404,12 +444,22 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 		case local.Kind == "":
 			return nil, pathErr("readdir", a, syscall.ENOTDIR)
 		}
+		// Keep the original layer maps paired with the revision we read,
+		// even if a callback pushed the pending commits or replaced State.
+		// In-place edits to those maps must bypass stale directory indexes.
+		stale = version != f.State.directoryVersion
 	} else if local.Kind == "" {
 		return nil, pathErr("readdir", a, fs.ErrNotExist)
 	}
 	prefix := dirPrefix(a)
-	for _, nodes := range v.layers[start:] {
-		applyChildren(out, nodes, prefix)
+	for _, l := range v.layers[start:] {
+		if stale {
+			l.index = nil
+		}
+		l.applyChildren(out, prefix)
+	}
+	if len(emptyOverlay) != 0 {
+		layer{nodes: emptyOverlay}.applyChildren(out, prefix)
 	}
 	for root := range f.State.Mounts {
 		if rest, match := strings.CutPrefix(root, prefix); match && rest != "" {

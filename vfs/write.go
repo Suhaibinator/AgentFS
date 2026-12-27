@@ -86,6 +86,11 @@ func (f *FS) writeFile(ctx context.Context, p string, data []byte, mode fs.FileM
 			return pathErr("write", a, err)
 		}
 	}
+	// Existing file entries keep the same path. Readers fetch their
+	// current metadata and blob references directly from the layer.
+	if f.State.Overlay[a].Kind != File {
+		f.State.InvalidateSearchIndexes()
+	}
 	f.State.Overlay[a] = Node{Kind: File, Ref: f.State.storeBlob(data), Mode: mode}
 	return nil
 }
@@ -121,6 +126,7 @@ func (f *FS) Mkdir(ctx context.Context, p string, parents bool) error {
 	if err := staged.mkdirPath(ctx, a, true); err != nil {
 		return err
 	}
+	f.State.InvalidateSearchIndexes()
 	f.State.Overlay = state.Overlay
 	f.State.Modified = state.Modified
 	f.State.ModificationClock = state.ModificationClock
@@ -157,6 +163,7 @@ func (f *FS) mkdirPath(ctx context.Context, a string, parents bool) error {
 	if err := f.State.recordModification(append(missing, parent)...); err != nil {
 		return pathErr("mkdir", a, err)
 	}
+	f.State.InvalidateSearchIndexes()
 	for _, dir := range missing {
 		f.State.Overlay[dir] = Node{Kind: Dir, Mode: fs.ModeDir | 0755}
 	}
@@ -219,6 +226,7 @@ func (f *FS) Remove(ctx context.Context, p string, recursive bool) error {
 	if err := f.State.recordModification(path.Dir(a)); err != nil {
 		return pathErr("remove", a, err)
 	}
+	f.State.InvalidateSearchIndexes()
 	for p, exists := range tracked {
 		delete(f.State.Modified, p)
 		if exists {

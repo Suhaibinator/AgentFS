@@ -39,6 +39,21 @@ type State struct {
 	// Modified holds logical modification times by absolute working path.
 	Modified          map[string]int64
 	ModificationClock int64
+
+	// Transient identity shared by all search views of this state.
+	// Directory indexes reference the layer maps, so replacing a map
+	// matters even if every path and timestamp stays the same.
+	directoryVersion *directoryVersion
+}
+
+// Distinct versions need distinct addresses, even across cloned states.
+type directoryVersion struct{ _ byte }
+
+// InvalidateSearchIndexes makes active searches refresh their directory
+// indexes on the next lookup. FS methods do this automatically. Call it
+// when editing Overlay or Pending directly during a search.
+func (s *State) InvalidateSearchIndexes() {
+	s.directoryVersion = new(directoryVersion)
 }
 
 // Mount binds a path to a repository at an immutable remote commit.
@@ -98,6 +113,9 @@ func NewState() *State {
 // InitMaps initializes the nil maps that a caller can write to. Modified
 // stays nil until a path gets a modification time.
 func (s *State) InitMaps() {
+	if s.directoryVersion == nil {
+		s.InvalidateSearchIndexes()
+	}
 	if s.Env == nil {
 		s.Env = make(map[string]string)
 	}
@@ -128,6 +146,7 @@ func (s *State) Clone() *State {
 		return nil
 	}
 	c := *s
+	c.InvalidateSearchIndexes()
 	c.Env = maps.Clone(s.Env)
 	c.Functions = make(map[string][]byte, len(s.Functions))
 	for name, source := range s.Functions {
