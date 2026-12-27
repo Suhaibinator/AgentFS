@@ -390,7 +390,12 @@ func findSize(value string) (findExpression, error) {
 	}
 	return func(e *findEntry) (bool, error) {
 		var bytes uint64
-		if e.node.Mode.IsRegular() || e.node.Mode.Type() == fs.ModeSymlink {
+		switch {
+		case e.node.Mode.IsDir():
+			// Directory allocation is filesystem-dependent. Represent each
+			// virtual directory by one 4 KiB metadata block, even when empty.
+			bytes = 4 << 10
+		case e.node.Mode.IsRegular(), e.node.Mode.Type() == fs.ModeSymlink:
 			data, err := e.walker.parser.call.FS.ReadBlob(e.ctx, e.target)
 			if err != nil {
 				return false, err

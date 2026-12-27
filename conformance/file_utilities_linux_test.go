@@ -7,6 +7,12 @@ import (
 
 func TestLinuxCacheFindUtilities(t *testing.T) {
 	for _, script := range []string{
+		"mkdir d; touch d/file; find d -type d -size +0c",
+		"find dir emptydir -type d -size +0c | sort",
+		"find dir emptydir -type d -size 0c",
+		"find dir emptydir -type d -empty -size +0c | sort",
+		"mkdir d; : >zero; find d zero -size -1c",
+		"test -s dir && [ -s emptydir ] && [[ -s . ]] && echo ok",
 		"find . -maxdepth 0 -delete", "find -maxdepth 0 -delete -print",
 		"find . -maxdepth 1 -name . -delete -print",
 		"find ./ -maxdepth 0 -delete", "find dir/. -maxdepth 0 -delete",

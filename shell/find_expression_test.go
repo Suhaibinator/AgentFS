@@ -10,6 +10,16 @@ import (
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
+func TestFindVirtualDirectorySize(t *testing.T) {
+	ws := syntaxWorkspace(t)
+	for _, size := range []string{"4096c", "2048w", "8b", "4k", "1M", "+4095c", "-4097c"} {
+		status, stdout, stderr := runScript(t, ws, "find dir -maxdepth 0 -size "+size)
+		if status != 0 || stdout != "dir\n" || stderr != "" {
+			t.Errorf("-size %s: status %d, stdout %q, stderr %q", size, status, stdout, stderr)
+		}
+	}
+}
+
 func TestFindExecUsesOnlyRegisteredCommands(t *testing.T) {
 	engine := New()
 	var calls [][]string
