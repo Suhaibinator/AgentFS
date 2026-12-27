@@ -223,6 +223,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if flags['s'] {
 			return nil
 		}
+		if !ripgrep {
+			return reportTextOperand(c, command, diagnostic)
+		}
 		return writeText(c.Stderr, fmt.Sprintf("%s: %s\n", command, diagnostic))
 	}
 	unreadable := func(name string, single bool, err error) error {
@@ -325,7 +328,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if len(options.paths) == 0 {
 				name = strings.TrimPrefix(name, "./")
 			}
-			return writeText(c.Stderr, fmt.Sprintf("grep: %s: warning: recursive directory loop\n", name))
+			return reportTextOperand(c, "grep", fmt.Errorf("%s: warning: recursive directory loop", name))
 		},
 		file: func(name, displayName string, depth int) error {
 			if name == "" {

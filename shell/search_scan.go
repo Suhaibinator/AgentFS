@@ -275,7 +275,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			}
 			resumeAfterMatch(offset)
 			if !flags['c'] {
-				return writeText(s.call.Stderr, fmt.Sprintf("grep: %s: binary file matches\n", name))
+				return reportTextOperand(s.call, "grep", fmt.Errorf("%s: binary file matches", name))
 			}
 		}
 		return finish()

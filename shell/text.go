@@ -96,6 +96,13 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 }
 
 func reportTextOperand(c *Call, command string, err error) error {
+	// GNU error() flushes stdout even when stderr goes to a different
+	// descriptor. A later operand can observe those bytes.
+	if out, ok := c.Stdout.(*bufferedFileOutput); ok {
+		if err := out.Flush(); err != nil {
+			return err
+		}
+	}
 	if c.Stderr == nil {
 		return nil
 	}

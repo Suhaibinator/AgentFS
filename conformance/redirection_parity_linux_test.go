@@ -91,6 +91,26 @@ func TestLinuxCacheBufferedUtilityOutput(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheBufferedDiagnostics(t *testing.T) {
+	for _, command := range []string{
+		"head -n1 a missing", "tail -n1 a missing", "cut -c1 a missing", "nl a missing",
+		"grep x a missing", "grep x a binary", "sed -n p a missing", "rg --sort path x a missing",
+	} {
+		t.Run(command, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true,
+				script: "echo x >a; printf 'x\\0x\\n' >binary; " + command + " >out 2>&1; echo $?; cat out"})
+		})
+	}
+	// Even with separate stderr, the diagnostic can make earlier output
+	// visible to a subsequent operand on the same command line.
+	for _, command := range []string{"head -n1", "tail -n1", "cut -c1", "nl"} {
+		t.Run(command, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true,
+				script: "echo x >a; " + command + " a missing out >out; echo $?; cat out"})
+		})
+	}
+}
+
 func TestLinuxCacheRedirectModificationOrder(t *testing.T) {
 	// Check the reverse order so that equal stamps on a coarse native
 	// filesystem are harmless. Closing a descriptor is not another write.
