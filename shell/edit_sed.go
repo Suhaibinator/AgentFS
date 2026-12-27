@@ -766,6 +766,27 @@ func (p *sedPattern) matches(ctx context.Context, line []byte, captures bool) it
 	}
 }
 
+func (operation sedOperation) substitutionMatches(ctx context.Context, line []byte) iter.Seq[[]int] {
+	return func(yield func([]int) bool) {
+		p := operation.pattern
+		// Mixed anchors such as ^x|x$ often match just the two ends.
+		// Search the whole line once in that case, with a fixed bound on
+		// retained matches. A third match switches to the streaming path.
+		if operation.global && p.suffix != nil && p.suffix != p.re && !p.byteMode && utf8.Valid(line) {
+			const limit = 3
+			if matches := p.re.FindAllSubmatchIndex(line, limit); len(matches) < limit {
+				for _, match := range matches {
+					if ctx.Err() != nil || !yield(match) {
+						return
+					}
+				}
+				return
+			}
+		}
+		p.matches(ctx, line, operation.maxGroup > 0)(yield)
+	}
+}
+
 func (operation sedOperation) substitute(ctx context.Context, line []byte) ([]byte, bool) {
 	// The number selects the first replacement. With g, GNU sed also
 	// replaces every subsequent match in the current pattern space.
@@ -777,7 +798,7 @@ func (operation sedOperation) substitute(ctx context.Context, line []byte) ([]by
 	end, count := 0, 0
 	var literal []byte
 	plain := !strings.ContainsAny(operation.replacement, "&\\")
-	for match := range operation.pattern.matches(ctx, line, operation.maxGroup > 0) {
+	for match := range operation.substitutionMatches(ctx, line) {
 		count++
 		if count < first {
 			continue
