@@ -107,14 +107,21 @@ working directory guarantees.
 
 ## Additional edge cases
 
-These examples go beyond the 56 reports. Run each independently in the
-Linux reference with `x` and `z` unset.
+The [nested parameter tests](../conformance/quoted_nested_linux_test.go)
+check that an assignment can select a later `$@` in the same word and
+that each command substitution runs once. The [bracket tests](../conformance/nested_brackets_linux_test.go)
+compare Bash and GNU `find` when an equivalence class contains a bracket
+or a wildcard can match more than one part of a name.
 
-- In `f() { IFS=:; printf '<%s>' "${x:-${z:=set}:${z+$@}:b}"; }; f c d`,
-  an assignment selects a later operand in the same word. Bash prints
-  `<set><c><d><b>`. AgentFS prints `<set:c><d:b>`. Mixing quoted and
-  unquoted `$@` in a single default can also add an empty field.
-- In `case Z in [X[=a=]]Z[ac]) echo matched;; esac`, Bash prints
-  `matched`. AgentFS prints nothing. Nested brackets can also affect
-  `find`. With files `X`, `[]` and `=]`, GNU `find . -name '[Xb-[=[=]]'`
-  selects the first two. AgentFS selects all three.
+Some combinations still differ from the Linux reference.
+
+- With `x` unset and the default `IFS`, mixing quoted and unquoted `$@`
+  in `f() { printf '<%s>' p${x:-$@"$@"}s; }; f '' ''` prints `<p><s>`
+  in Bash. AgentFS prints `<p><><s>`.
+- AgentFS reads each `.gitattributes` file once per diff or show command.
+  Git can repeat a warning for an invalid attribute name when it rereads
+  the file. Both ignore the entire malformed rule.
+- When standard output and diagnostics share a destination, the order
+  of large, colorized `rg` results can differ at a buffer boundary.
+  Without `--sort path`, native parallel searches can also return files
+  in a different order.
