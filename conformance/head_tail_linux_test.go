@@ -1,6 +1,9 @@
 package conformance
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestLinuxCacheZeroLineCounts(t *testing.T) {
 	for _, script := range []string{
@@ -24,6 +27,26 @@ func TestLinuxCacheZeroLineCounts(t *testing.T) {
 	for _, script := range []string{"head -n0 a.txt b.txt", "tail -n0 a.txt b.txt"} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script, denied: "a.txt"})
+		})
+	}
+}
+
+func TestLinuxCacheHeadReadAhead(t *testing.T) {
+	// One block fits in a Linux pipe and GNU head's read-ahead buffer.
+	// A redirect from a regular file can give back the unprinted suffix.
+	block := "first\n" + strings.Repeat("x", 8180) + "\nlast\n"
+	for _, script := range []string{
+		"cat block | { head -n1; wc -c; }",
+		"cat block | { head -n1 - - | wc -c; wc -c; }",
+		"{ head -n1 - - | wc -c; wc -c; } <block",
+		"{ head -n1; wc -c; } <<EOF\n$(cat block)\nEOF\n",
+		"{ head -n1 - - | wc -c; wc -c; } <<EOF\n$(cat block)\nEOF\n",
+		// A here-document larger than a pipe after expansion is seekable.
+		"{ head -n1; wc -c; } <<EOF\nfirst\n$(printf '%70000s' x)\nEOF\n",
+		"{ head -n1 - - | wc -c; wc -c; } <<EOF\nfirst\nsecond\n$(printf '%70000s' x)\nEOF\n",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{{name: "block", data: block}}})
 		})
 	}
 }

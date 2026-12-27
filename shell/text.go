@@ -400,7 +400,10 @@ func headCommand(ctx context.Context, c *Call) error {
 		// operand. Discard its read-ahead buffer before seeking again.
 		settle := inputPosition(c.Stdin)
 		remaining, processed := count, int64(0)
-		err := textLines(ctx, r, func(line string) error {
+		// GNU head reads 8 KiB at a time. On a pipe those extra bytes
+		// stay consumed when the line limit is reached.
+		input := bufio.NewReaderSize(r, 8<<10)
+		err := textLines(ctx, input, func(line string) error {
 			if err := writeText(c.Stdout, line); err != nil {
 				return err
 			}

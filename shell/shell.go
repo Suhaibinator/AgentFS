@@ -383,7 +383,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			if err != nil {
 				return expansionFailure(call, err)
 			}
-			call.Stdin, call.HasStdin = strings.NewReader(body[0].value), true
+			call.Stdin, call.HasStdin = hereDocumentInput(body[0].value), true
 			continue
 		}
 		if redirect.operator == ">&" {
@@ -640,6 +640,15 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 		return 0, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, b.limit)
 	}
 	return b.Buffer.Write(p)
+}
+
+// Bash writes expanded here-documents to a pipe when they fit. Larger
+// documents behave like seekable temporary files, including after head.
+func hereDocumentInput(body string) io.Reader {
+	if len(body) > pipeCapacity {
+		return &fileInput{Reader: bytes.NewReader([]byte(body))}
+	}
+	return strings.NewReader(body)
 }
 
 // scriptInput is the script's standard input. Each registered command that
