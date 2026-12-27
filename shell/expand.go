@@ -131,6 +131,7 @@ const (
 	declarationField
 	operandFields
 	quotedOperandFields
+	quotedAtOperandFields
 )
 
 func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, error) {
@@ -141,11 +142,18 @@ func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, er
 }
 
 func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([]field, error) {
+	fields, _, err := e.expandWordFields(ctx, w, mode)
+	return fields, err
+}
+
+// Report positional parts emitted by the selected expansions, including
+// those nested inside a default operand. Skipped operands do not count.
+func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode) ([]field, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	quotedOperand := mode == quotedOperandFields
-	operand := mode == operandFields || quotedOperand
+	operand := mode == operandFields || quotedOperand || mode == quotedAtOperandFields
 	split := mode == splitFields || operand
 	casePattern := mode == patternField
 	var fields []field
@@ -162,7 +170,9 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 	present, glob := false, false
 	pendingWhitespace := false
 	trailingQuotedSeparator := false
-	positional, leadingEmpty := false, false
+	// An explicit "$@" in a selected operand triggers positional
+	// splitting even when there are no arguments to emit.
+	positional, leadingEmpty := mode == quotedAtOperandFields, false
 	flush := func(keepEmpty bool) {
 		// An explicit empty quote contributes a field even if the next
 		// expansion starts or ends with IFS whitespace.
@@ -221,6 +231,11 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 						value.WriteByte(b)
 						pattern.WriteByte(b)
 					case part.positional && last:
+						// A preceding continuation byte may already have
+						// ended a field. Keep the final one for an outer suffix.
+						if mode == quotedAtOperandFields {
+							present = true
+						}
 						trailingQuotedSeparator = true
 					default:
 						flush(true)
@@ -316,6 +331,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 		prefix = nil
 		return nil
 	}
+	emittedPositional := false
 	if err := e.expandParts(ctx, w, split, quotedOperand, operand || mode == declarationField, func(part expandedPart) error {
 		if len(part.fields) == 0 {
 			e.bytes += len(part.text) + 1
@@ -323,7 +339,9 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 				return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 			}
 		}
-		positional = positional || part.positional
+		if part.positional {
+			emittedPositional, positional = true, true
+		}
 		if waitForPositionals && !positional {
 			prefix = append(prefix, part)
 			return nil
@@ -333,10 +351,10 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 		}
 		return appendPart(part)
 	}); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := flushPrefix(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	flush(!split || trailingQuotedSeparator)
 	// With positional expansion Bash consumes leading IFS whitespace
@@ -345,7 +363,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 	if positional && leadingEmpty {
 		fields = fields[1:]
 	}
-	return fields, nil
+	return fields, emittedPositional, nil
 }
 
 type expandedPart struct {

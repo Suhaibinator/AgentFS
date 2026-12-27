@@ -105,18 +105,25 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	if len(p.operand) == 0 {
 		return emitValue("")
 	}
-	if split && e.splitPositionalOperand(p.operand, quoted) {
-		mode := operandFields
-		if quoted {
-			mode = quotedOperandFields
-		}
-		fields, err := e.expandFields(ctx, p.operand, mode)
-		if err != nil || len(fields) == 0 {
-			return err
-		}
-		return emit(expandedPart{expanded: true, positional: true, quoted: quoted, fields: fields})
+	mode, positional := scalarField, false
+	if split {
+		mode, positional = e.positionalOperandMode(p.operand, quoted)
 	}
-	return e.expandParts(ctx, p.operand, split, quoted, true, emit)
+	if mode == scalarField {
+		return e.expandParts(ctx, p.operand, split, quoted, true, emit)
+	}
+	fields, emittedPositional, err := e.expandWordFields(ctx, p.operand, mode)
+	if err != nil {
+		return err
+	}
+	positional = positional || emittedPositional || len(fields) > 1
+	if len(fields) == 0 {
+		if mode == quotedAtOperandFields && positional {
+			return emit(expandedPart{expanded: true, positional: true})
+		}
+		return nil
+	}
+	return emit(expandedPart{expanded: true, positional: positional, quoted: mode != operandFields, fields: fields})
 }
 
 // selectsOperand reports whether Bash evaluates the word on the right
@@ -142,25 +149,44 @@ const operandPunctuation = ":=~<>["
 // Bash joins an unquoted $@ default or alternate word after splitting
 // the entire operand. A space in IFS separates the fields again, and
 // explicitly quoted "$@" preserves the individual argument boundaries.
-func (e *expansion) splitPositionalOperand(w word, quoted bool) bool {
-	ifs := e.ifs()
-	if !quoted && (ifs == "" || strings.Contains(ifs, " ")) {
-		return false
-	}
-	found := false
+// The latter split must finish before any prefix or suffix outside the
+// braces attaches to the first or last field.
+func (e *expansion) positionalOperandMode(w word, quoted bool) (mode fieldMode, positional bool) {
+	found, quotedAt := false, false
 	for _, p := range w {
 		if p.variable && p.value == "@" {
 			if p.quoted && !quoted {
-				return false
+				quotedAt = true
+			} else {
+				found = true
 			}
-			found = true
+		} else if quotedAt && !p.quoted && p.isExpansion() {
+			positional = true
 		}
 	}
-	if found {
-		return true
+	if quotedAt {
+		// A lone "$@" already carries its field boundaries. Keep mixed
+		// quoted and unquoted arguments together for the enclosing split.
+		if len(w) == 2 || found && len(e.positionals) != 0 {
+			return scalarField, false
+		}
+		// A later unquoted expansion propagates positional splitting
+		// even when "$@" itself emits no arguments.
+		return quotedAtOperandFields, positional
 	}
-	at, _ := e.nestedPositionalOperand(w, quoted)
-	return at
+	if ifs := e.ifs(); !quoted && (ifs == "" || strings.Contains(ifs, " ")) {
+		return scalarField, false
+	}
+	if !found {
+		found, _ = e.nestedPositionalOperand(w, quoted)
+	}
+	if !found {
+		return scalarField, false
+	}
+	if quoted {
+		return quotedOperandFields, true
+	}
+	return operandFields, true
 }
 
 // A selected nested operand can trigger splitting in the enclosing word.
