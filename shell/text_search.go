@@ -221,6 +221,15 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
+	// Other pipeline stages may edit the workspace while a search waits
+	// on a pipe. Only reuse directory indexes during an uninterrupted walk.
+	inPipeline := c.shell != nil && c.shell.budget.running != nil
+	stdinOnly := len(paths) == 1 && paths[0] == "-"
+	if recursive && !inPipeline && !stdinOnly && c.FS != nil {
+		search := *c
+		search.FS = c.FS.WithSearchIndex()
+		c = &search
+	}
 	run := searchRun{
 		call: c, options: &options, ripgrep: ripgrep,
 		patterns: patterns, literal: literal, multiline: multiline,
