@@ -243,7 +243,14 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		// -L output still includes this input with zero matches.
 		return run.search(ctx, name, nil, prefix, true, true, nil)
 	}
+	output := outputRedirect(c.Stdout)
 	readFile := func(name, displayName string, prefix, explicit bool) error {
+		// Ripgrep excludes its open stdout only during content walks.
+		// Compare resolved paths so a followed link or a renamed redirect
+		// still refers to the same file. Explicit operands remain readable.
+		if ripgrep && !options.files && !explicit && output != nil && c.FS.Abs(name) == output.file.path {
+			return nil
+		}
 		// VFS entries need not carry a size. Use the effective bytes before
 		// decoding, including for private edits and --files with a limit.
 		limited := !explicit && options.maxFileSize != nil
