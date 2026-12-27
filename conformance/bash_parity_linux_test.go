@@ -69,6 +69,8 @@ func TestLinuxCacheBashFields(t *testing.T) {
 		`f() { IFS=:; x=set; printf '<%s>' ${x:-$(echo skipped >>log):$@} ${x:+$(echo ran >>log; echo '1:2'):$@:${a:=present}}; echo "/$a"; cat log; }; f a b`,
 		`f() { IFS=:; printf '<%s>' ${x:-f:$@:z*.txt}; }; touch 'f a z1.txt' 'f a z2.txt' 'f *.txt z1.txt' 'f name.txt z2.txt'; f a; f '*.txt'`,
 		`f() { IFS=': '; x=y; printf '<%s>' ${x:+p$@q} ${z:-${y:-$@}}; echo; }; f 'a:b' '' c; f ' c ' d`,
+		// A preceding empty quote absorbs the default's single empty field.
+		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; local v=' ' u; g ""$v${x:-$v$@}; g "$u"$v${x:-$v$@}; g "x"$v${x:-$v$@}; }; f; f ''; f a b`,
 		`f() { IFS=:; x=y; printf '<%s>' ${z-$@} ${x+$@} "${z:-$@}"; echo; }; f a '' b; f '' ''; f`,
 		`g() { echo "$#"; printf '<%s>' "$@"; }; f() { IFS=:; g ${x:-$@}; }; f; f ''; f '' ''`,
 		`g() { echo "$#"; printf '<%s>' "$@"; }; f() { local x; IFS=' :'; g $@; g $*; g ${x:=$@}; g $x; }; f ' :a' b; f ' : ' '  :b' c`,
@@ -230,6 +232,12 @@ func TestLinuxCacheBashByteExpansions(t *testing.T) {
 			`IFS=' é'; v='a éb'; w='a çb'; printf '<%s>' $v $w "$v"`,
 			`f() { IFS=' ,'; v=' ,'; printf '<%s>' $v"$@" $v$@ $v$* $v"$*"; }; f a b; f '' b; f`,
 			`f() { IFS=' ،'; v=' ،'; printf '<%s>' $v"$@" $v$@ $v$* $v"$*"; }; f a b; f '' b; f`,
+			// When IFS starts with a non-space, the operand splits before
+			// the outer suffix attaches to its final argument.
+			`f() { IFS='، '; v=' ،'; printf '<%s>' $v${x:-$@،}s $v${x:-$v$@}s; echo; }; f; f ''; f a b; f 'a،' 'b،'`,
+			// Separators alone can contribute an empty field. A bare
+			// $@ with no arguments contributes none.
+			`g() { printf '<%s>' "$#" "$@"; echo; }; f() { v=' :'; g $v${x:-$v$@}; g ${x:-$@$v}$v; g ${x:-$v$@}; g ${x:-$@}; }; IFS=': '; f; f ''; IFS='،: '; f; f a b`,
 			`f() { IFS=' 界'; v=' 界'; printf '<%s>' $v"$@" $v${x:-$@} $v${x:+$@}; }; f a b; x=set; f a b`,
 			`f() { IFS=' é'; v=' ç'; printf '<%s>' $v"$@" $v $v$*; }; f a b`,
 			`f() { IFS=' é'; v=' é'; printf '<%s>' ${x:-$v"$@"}$@a ${x:-$v"$@"}a"$@" ${x:-$v$@}$@a; }; f; f ''; f b c`,

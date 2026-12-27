@@ -120,12 +120,15 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	if len(fields) == 0 {
 		// A selected $@ can trigger splitting in the enclosing operand
 		// even when it has no arguments to contribute.
-		if (quoted || mode == quotedAtOperandFields) && positional {
+		if (quoted || mode == quotedAtOperandFields || mode == unquotedAtOperandFields) && positional {
 			return emit(expandedPart{expanded: true, positional: true, quotedNull: quoted})
 		}
 		return nil
 	}
-	return emit(expandedPart{expanded: true, positional: positional, quoted: mode != operandFields, fields: fields})
+	return emit(expandedPart{
+		expanded: true, positional: positional, quoted: mode != operandFields, fields: fields,
+		quotedNull: mode == unquotedAtOperandFields && len(fields) == 1 && fields[0].value == "",
+	})
 }
 
 // selectsOperand reports whether Bash evaluates the word on the right
@@ -154,8 +157,11 @@ const operandPunctuation = ":=~<>["
 // The latter split must finish before any prefix or suffix outside the
 // braces attaches to the first or last field.
 func (e *expansion) positionalOperandMode(w word, quoted bool) (mode fieldMode, positional bool) {
-	found, quotedAt, nested := false, false, false
+	found, quotedAt, nested, mixed := false, false, false, false
 	for _, p := range w {
+		if p.quoted || p.variable && p.value == "@" && found {
+			mixed = true
+		}
 		if (quoted || !p.quoted) && p.parameter != nil && len(p.parameter.operand) > 0 {
 			nested = true
 		}
@@ -194,7 +200,14 @@ func (e *expansion) positionalOperandMode(w word, quoted bool) (mode fieldMode, 
 			found, _ = e.nestedPositionalOperand(w)
 		}
 	} else if found {
-		return scalarField, false
+		// A lone $@ already carries its boundaries. Keep interacting
+		// quoted or nested argument lists together for the outer split.
+		if len(w) == 1 || ifs == "" || ifs[0] == ' ' || len(e.positionals) != 0 && (mixed || nested) {
+			return scalarField, false
+		}
+		// A non-space first separator protects the arguments. Split the
+		// operand before attaching any text outside the braces.
+		return unquotedAtOperandFields, true
 	}
 	if !found {
 		if nested && len(w) > 1 && ifs != "" {

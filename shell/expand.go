@@ -131,6 +131,7 @@ const (
 	operandFields
 	quotedOperandFields
 	quotedAtOperandFields
+	unquotedAtOperandFields
 	nestedAtOperandFields
 	nestedQuotedOperandFields
 )
@@ -162,7 +163,8 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 		scalar = nil
 	}
 	quotedOperand := mode == quotedOperandFields
-	operand := mode == operandFields || quotedOperand || mode == quotedAtOperandFields
+	unquotedAt := mode == unquotedAtOperandFields
+	operand := mode == operandFields || quotedOperand || mode == quotedAtOperandFields || unquotedAt
 	split := mode == splitFields || operand
 	casePattern := mode == patternField
 	var fields []field
@@ -179,9 +181,9 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 	present, glob := false, false
 	pendingWhitespace := false
 	trailingQuotedSeparator := false
-	// An explicit "$@" in a selected operand triggers positional
-	// splitting even when there are no arguments to emit.
-	positional, leadingEmpty := mode == quotedAtOperandFields, false
+	// A selected $@ can trigger positional splitting even when
+	// there are no arguments to emit.
+	positional, leadingEmpty := mode == quotedAtOperandFields || unquotedAt, false
 	flush := func(keepEmpty bool) {
 		// An explicit empty quote contributes a field even if the next
 		// expansion starts or ends with IFS whitespace.
@@ -202,8 +204,8 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 		// Empty scalars don't add a field after a delimiter. Bash also
 		// remembers a quoted null from $*, an assignment or a nested
 		// operand when a later $@ expands to one empty argument.
+		sawQuotedNull = sawQuotedNull || part.quotedNull
 		if quotedOperand && s == "" {
-			sawQuotedNull = sawQuotedNull || part.quotedNull
 			if !part.positional || part.quotedNull || sawQuotedNull && len(e.positionals) == 1 {
 				return nil
 			}
@@ -244,7 +246,7 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 						present = true
 						value.WriteByte(b)
 						pattern.WriteByte(b)
-					case part.positional && last:
+					case part.positional && last && !unquotedAt:
 						// A preceding continuation byte may already have
 						// ended a field. Keep the final one for an outer suffix.
 						if mode == quotedAtOperandFields {
@@ -294,9 +296,9 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 			trailingQuotedSeparator = false
 		}
 		if len(part.fields) != 0 {
-			// A nested operand with only one empty field becomes a
-			// quoted null. Multiple arguments keep their boundaries.
-			if quotedOperand && len(part.fields) == 1 && part.fields[0].value == "" {
+			// A nested empty scalar in a quoted operand, or a second
+			// quoted null in the same word, adds no further field.
+			if quotedOperand && len(part.fields) == 1 && part.fields[0].value == "" || sawQuotedNull && part.quotedNull {
 				sawQuotedNull = true
 				return nil
 			}
@@ -395,11 +397,13 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 	if err := flushPrefix(appendPart); err != nil {
 		return nil, false, err
 	}
-	flush(!split || trailingQuotedSeparator)
+	// An unquoted $@ operand containing only delimiters contributes
+	// one empty field. A completely empty operand contributes none.
+	flush(!split || trailingQuotedSeparator || unquotedAt && pendingWhitespace && len(fields) == 0)
 	// With positional expansion Bash consumes leading IFS whitespace
 	// together with a following delimiter. Scalar variables retain the
 	// empty field, and an explicit empty quote always survives.
-	if positional && leadingEmpty {
+	if positional && leadingEmpty && !(unquotedAt && len(fields) == 1) {
 		fields = fields[1:]
 	}
 	return fields, emittedPositional, nil
@@ -447,12 +451,14 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 		if err != nil {
 			return err
 		}
+		// The opening marker of a nonempty quote is not itself a null.
+		emptyQuote := !quoted && p.quoted && s == "" && (p.isExpansion() || index+1 == len(w) || !w[index+1].quoted)
 		at := p.variable && p.value == "@"
 		emptyQuotedAt := at && partQuoted && s == ""
 		if err := emit(expandedPart{
 			text: s, quoted: partQuoted || p.tilde, expanded: p.isExpansion() || operand && !partQuoted,
 			positional: at && (!partQuoted || len(e.positionals) != 0), emptyQuotedAt: emptyQuotedAt,
-			quotedNull: quoted && p.variable && p.value == "*" && s == "",
+			quotedNull: emptyQuote || quoted && p.variable && p.value == "*" && s == "",
 		}); err != nil {
 			return err
 		}
