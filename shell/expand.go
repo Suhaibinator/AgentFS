@@ -164,10 +164,6 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 		pendingWhitespace = false
 	}
 	appendValue := func(s string, quoted, expanded bool) error {
-		e.bytes += len(s) + 1
-		if e.bytes > maxExpansionBytes {
-			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
-		}
 		if quoted || !split || !expanded {
 			if pendingWhitespace {
 				flush(false)
@@ -178,6 +174,16 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 			if processed%4096 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+			}
+			// Like read, Bash consumes one byte of a non-space IFS
+			// separator adjacent to whitespace after a field. Remaining
+			// continuation bytes are considered separately.
+			if pendingWhitespace && (present || positional && len(fields) == 0) {
+				if b := remaining[0]; b >= utf8.RuneSelf && strings.IndexByte(ifs, b) >= 0 {
+					flush(false)
+					remaining = remaining[1:]
+					continue
 				}
 			}
 			c, width := decodePOSIXRune(remaining, byteMode)
@@ -210,19 +216,21 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 		return nil
 	}
 	if err := e.expandParts(ctx, w, split, false, mode == declarationField, func(part expandedPart) error {
+		e.bytes += len(part.text) + 1
+		if e.bytes > maxExpansionBytes {
+			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
+		}
 		positional = positional || part.positional
 		if part.startsArgument {
-			switch {
-			case part.quoted || ifs == "":
+			if part.quoted || ifs == "" {
 				flush(false)
-			case strings.ContainsRune(" \t\n", rune(ifs[0])):
-				// A whitespace separator can combine with an IFS delimiter
-				// at the start of the following argument.
-				pendingWhitespace = true
-			default:
-				// A non-whitespace separator preserves empty fields
-				// between adjacent arguments and other delimiters.
-				flush(true)
+			} else {
+				// Feed the separator through the same IFS logic as a
+				// delimiter appearing within an argument.
+				_, width := decodePOSIXRune(ifs, byteMode)
+				if err := appendValue(ifs[:width], false, true); err != nil {
+					return err
+				}
 			}
 		}
 		return appendValue(part.text, part.quoted, part.expanded)

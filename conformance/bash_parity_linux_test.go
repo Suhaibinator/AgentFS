@@ -194,6 +194,9 @@ func TestLinuxCacheBashByteExpansions(t *testing.T) {
 	for _, utf8 := range []bool{false, true} {
 		for _, script := range []string{
 			`v=Âé©; IFS=é; printf '<%s>\n' $v`,
+			`IFS=' é'; v='a éb'; w='a çb'; printf '<%s>' $v $w "$v"`,
+			`f() { IFS='界 '; printf '<%s>' $* $@ "$*" "$@"; }; f 'a ' '' b; f 'a 界b' c; f ' ' b`,
+			`f() { IFS=' é'; printf '<%s>' $* $@; }; f a éb; f a çb`,
 			`f() { IFS=é; printf '<%s>\n' "$*" "$@"; printf '<%s>\n' $* $@; }; f x y é z`,
 			`v=é中áR; echo "${v^^}" "${v,,}" "${v^}" "${v,}"`,
 			`v=é中áR; echo "${v#?}" "${v%?}" "${v#??}" "${v%??}" "${v#é}" "${v%áR}"`,
