@@ -108,6 +108,32 @@ func TestLinuxCacheRedirectModificationOrder(t *testing.T) {
 	}
 }
 
+// A patch update writes the existing file, while deleting or moving a
+// patch source unlinks it. Compare the equivalent native file operations.
+func TestLinuxCachePatchOpenFile(t *testing.T) {
+	const update = "*** Update File: ./f\n@@\n-one\n+two\n"
+	const replace = "*** Delete File: f\n*** Add File: f\n+one\n"
+	for _, tc := range []struct {
+		name, before, patch, reference, after string
+	}{
+		{"append", "echo one >f; { ", update, "echo two >f", "; echo last; } >>f; cat f"},
+		{"pending", "{ echo one; ", update, "echo two >f", "; echo last; } >f; cat f"},
+		{"reader", "echo one >f; { ", update, "echo two >f", "; cat; } <f"},
+		{"recreate", "echo one >f; { ", update + replace, "echo two >f; rm f; echo one >f", "; echo last; } >>f; cat f"},
+		{"new entry", "echo old >f; { ", replace + update, "rm f; echo one >f; echo two >f", "; echo last; } >>f; cat f"},
+		{"move", "echo one >f; { ", update + "*** Update File: f\n*** Move to: saved\n", "echo two >f; cp f saved; rm f", "; echo last; } >>f; cat saved; test ! -e f"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patch := "apply_patch '*** Begin Patch\n" + tc.patch + "*** End Patch'"
+			runOracle(t, oracleCase{
+				linuxMatrix: true, prime: true,
+				script:    tc.before + patch + tc.after,
+				reference: tc.before + tc.reference + tc.after,
+			})
+		})
+	}
+}
+
 func TestLinuxCacheRedirectCatSameFile(t *testing.T) {
 	for _, script := range []string{
 		"cat a.txt >>a.txt", "cat ./a.txt >>a.txt", "cat -n ./a.txt >>a.txt",

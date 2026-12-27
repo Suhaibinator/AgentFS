@@ -90,6 +90,7 @@ func applyPatchFile(ctx context.Context, c *Call, header string, lines []string)
 		if entry.Mode.IsDir() {
 			return errors.New("expected a file")
 		}
+		c.transferFiles(c.FS.Abs(name), "")
 		return c.FS.Remove(ctx, name, false)
 	case "*** Update File":
 		move := ""
@@ -112,6 +113,10 @@ func applyPatchFile(ctx context.Context, c *Call, header string, lines []string)
 			return err
 		}
 		if move == "" {
+			// A plain update overwrites the open file. A deletion or move
+			// in this same patch may still detach it before commit.
+			target := c.FS.Abs(name)
+			c.transferFiles(target, target)
 			return c.FS.WriteFile(ctx, name, []byte(updated))
 		}
 		entry, err := c.FS.Stat(ctx, name)
@@ -121,6 +126,7 @@ func applyPatchFile(ctx context.Context, c *Call, header string, lines []string)
 		if err := writePatchNewFile(ctx, c, move, []byte(updated), entry.Mode); err != nil {
 			return err
 		}
+		c.transferFiles(c.FS.Abs(name), "")
 		return c.FS.Remove(ctx, name, false)
 	default:
 		return errors.New("unknown file operation")

@@ -148,9 +148,9 @@ func (files openFiles) replace(path string, data []byte) {
 	}
 }
 
-// transferFiles records which open files survive a move or an in-place
-// copy (source == target). A move displaces the previous target. Stage
-// these changes until the whole edit succeeds, just like the overlay.
+// transferFiles records which open files survive a move, an unlink (empty
+// target), or an in-place write (source == target). A move displaces the
+// previous target. Stage these changes until the whole edit succeeds.
 func (c *Call) transferFiles(source, target string) {
 	if c.fileTransfers == nil {
 		return
@@ -161,7 +161,7 @@ func (c *Call) transferFiles(source, target string) {
 		}
 		switch name {
 		case source:
-			if c.sameMount(source, target) {
+			if target == "" || c.sameMount(source, target) {
 				c.fileTransfers[file] = target
 			} else {
 				// Moving across filesystems copies and unlinks the source.
