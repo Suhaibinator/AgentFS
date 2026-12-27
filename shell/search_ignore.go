@@ -246,7 +246,9 @@ func ignoreDecision(rules []ignoreRule, name string, isDir bool) (ignored, match
 func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, error)) []ignoreRule {
 	translate := gitIgnoreGlob
 	if warn != nil {
-		translate = overrideGlob
+		translate = func(line string) (string, error) {
+			return overrideGlob(strings.TrimPrefix(line, "/"))
+		}
 	} else {
 		dir = patternBytes(dir)
 	}
@@ -281,7 +283,7 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 			continue
 		}
 		anchored := strings.Contains(line, "/")
-		expression, err := translate(strings.TrimPrefix(line, "/"))
+		expression, err := translate(line)
 		if err != nil {
 			if warn != nil {
 				warn(number, line, err)
@@ -336,18 +338,37 @@ func gitIgnoreBracket(glob string, start int, dialect posixDialect) (string, int
 // ignoreGlob translates a gitignore-style glob into a Go regular expression that
 // matches a slash-separated relative path.
 func ignoreGlob(glob string, dialect posixDialect) (string, error) {
+	// Git compares the literal prefix of a path pattern before invoking
+	// wildmatch. A run of stars there starts the remaining pattern, even
+	// in e.g. dir/sub**/file. Basename-only rules never span directories.
+	firstMeta := -1
+	if dialect.gitWildmatch && strings.Contains(glob, "/") {
+		glob = strings.TrimPrefix(glob, "/")
+		firstMeta = strings.IndexAny(glob, "\\*?[")
+	}
 	var out strings.Builder
 	for i := 0; i < len(glob); i++ {
 		c := glob[i]
 		switch {
-		case strings.HasPrefix(glob[i:], "**/") && (i == 0 || glob[i-1] == '/'):
-			out.WriteString("(?:.*/)?")
-			i += 2
-		case glob[i:] == "**" && (i == 0 || glob[i-1] == '/'):
-			out.WriteString(".*")
-			i++
 		case c == '*':
-			out.WriteString("[^/]*")
+			start := i
+			for i+1 < len(glob) && glob[i+1] == '*' {
+				i++
+			}
+			boundary := start == 0 || start == firstMeta || glob[start-1] == '/'
+			recursive := boundary && (i == start+1 || dialect.gitWildmatch && i > start)
+			rest := glob[i+1:]
+			switch {
+			case recursive && rest == "":
+				out.WriteString(".*")
+			case recursive && strings.HasPrefix(rest, "/"):
+				out.WriteString("(?:.*/)?")
+				i++
+			case recursive && dialect.gitWildmatch && strings.HasPrefix(rest, "\\/"):
+				out.WriteString(".*")
+			default:
+				out.WriteString("[^/]*")
+			}
 		case c == '?':
 			out.WriteString("[^/]")
 		case c == '[' && dialect.gitWildmatch:

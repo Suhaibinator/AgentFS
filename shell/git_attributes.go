@@ -168,7 +168,7 @@ func gitDiffRules(ctx context.Context, data []byte) ([]gitDiffRule, error) {
 		if !rule.hasDiff && !hasBinary {
 			continue
 		}
-		expr, err := gitIgnoreGlob(strings.TrimPrefix(pattern, "/"))
+		expr, err := gitIgnoreGlob(pattern)
 		if err != nil {
 			continue
 		}
