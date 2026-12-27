@@ -33,6 +33,8 @@ func TestLinuxCacheFindUtilities(t *testing.T) {
 			"find glyphs -name '[[:punct:]].txt' | sort", "find glyphs -name '[[:graph:]].txt' | sort",
 			"find glyphs -name '[[=a=].txt' | sort", "find glyphs -name '[[:alpha:].txt' | sort",
 			"find glyphs -name '[a-[:alpha:]].txt' | sort", "find glyphs -name '[!a-[:digit:]].txt' | sort",
+			"find glyphs -name '[a[:bad:]A].txt' | sort", "find glyphs -name '[a[.bad.]A].txt' | sort",
+			"find glyphs -name '[!a[:bad:]A].txt' | sort", "find glyphs -iname '[a[:bad:]K].txt' | sort",
 			"find glyphs -name '[z-aa].txt' | sort", "find glyphs -name '[!z-a].txt' | sort",
 			"find glyphs -name '[[=a=]].txt' | sort", "find glyphs -name '[[.é.]].txt' | sort",
 			"find glyphs -name '[[.a.]-[.z.]].txt' | sort", "find glyphs -name '[![:word:]].txt' | sort",

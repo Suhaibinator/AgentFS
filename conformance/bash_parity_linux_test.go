@@ -164,6 +164,7 @@ func TestLinuxCacheBashPatterns(t *testing.T) {
 		`touch x!.txt x^.txt xy.txt; printf '<%s>\n' [[=a=]].txt x[[.y.]].txt x[[=!=]].txt x[[=^=]].txt`,
 		`touch xz.txt xa.txt x7.txt; printf '<%s>\n' x[z-a7].txt x[!z-a7].txt x[!z-a].txt`,
 		`for x in a h z -; do case $x in [[=a=]-[=z=]]) echo "equivalent $x";; esac; [[ $x == [[.a.]-[.z.]] ]] && echo "range $x"; done`,
+		`for p in '[X[.ab.]-z]' '[[.ab.]-[.z.]]' '[[.ab.]-]' '[a-[.ab.]X]'; do for x in a z X -; do case "$x" in $p) printf '<%s:%s>' "$p" "$x";; esac; done; done`,
 		`for x in a 'a]' '[]'; do case $x in [[=ab=]]) echo "$x";; esac; done`,
 		`for x in a _ 2 -; do [[ $x == [[:word:]] ]] && echo "$x"; [[ $x == [[:unknown:]a] ]] && echo "member $x"; done`,
 	} {

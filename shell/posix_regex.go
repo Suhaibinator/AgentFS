@@ -1055,7 +1055,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 	if foldFind {
 		dialect.ignoreCase = false
 	}
-	invalid := false
+	invalidAt := 0
 	nested := 0
 	member := func(rangeEnd bool) (rune, bool, error) {
 		if i >= len(p) {
@@ -1111,7 +1111,9 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			if kind == ':' {
 				if dialect.shellGlob {
 					if dialect.fnmatch && !posixClassNames[name] {
-						invalid = true
+						if invalidAt == 0 {
+							invalidAt = class.Len()
+						}
 						return 0, false, nil
 					}
 					class.WriteString(shellGlobClass(name, dialect.unicodeClasses))
@@ -1132,7 +1134,9 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			r, width := utf8.DecodeRuneInString(name)
 			if width == 0 || width != len(name) {
 				if dialect.shellGlob {
-					invalid = dialect.fnmatch
+					if dialect.fnmatch && invalidAt == 0 {
+						invalidAt = class.Len()
+					}
 					return 0, false, nil
 				}
 				return 0, false, errors.New("invalid collation character")
@@ -1159,8 +1163,12 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			return "", nested, errUnmatchedBracket
 		}
 		if p[i] == ']' && !first {
-			if invalid {
-				// An unknown fnmatch class fails even when negated.
+			if invalidAt != 0 {
+				// fnmatch stops at the first invalid member. A positive
+				// match can already have succeeded before reaching it.
+				if !negated && invalidAt > header {
+					return class.String()[:invalidAt] + "]", i + 1, nil
+				}
 				return `[^\s\S]`, i + 1, nil
 			}
 			if dialect.shellGlob && class.Len() == header {
@@ -1173,13 +1181,14 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			class.WriteByte(']')
 			return foldPOSIXBracket(class.String(), dialect), i + 1, nil
 		}
-		collating := dialect.fnmatch && strings.HasPrefix(p[i:], "[.")
+		collating := dialect.shellGlob && strings.HasPrefix(p[i:], "[.")
 		low, isChar, err := member(false)
 		if err != nil {
 			return "", 0, err
 		}
-		if !isChar {
-			if !dialect.shellGlob && i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
+		hasRange := i+1 < len(p) && p[i] == '-' && p[i+1] != ']'
+		if !isChar && !collating {
+			if !dialect.shellGlob && hasRange {
 				return "", 0, errors.New("invalid range end")
 			}
 			continue
@@ -1187,15 +1196,19 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 		if foldFind && !collating {
 			low = unicode.ToLower(low)
 		}
-		if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
+		if hasRange {
 			i++
 			if !dialect.shellGlob && p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
 				return "", 0, errors.New("invalid range end")
 			}
 			highCollating := foldFind && strings.HasPrefix(p[i:], "[.")
-			high, _, err := member(true)
+			high, validHigh, err := member(true)
 			if err != nil {
 				return "", 0, err
+			}
+			// An invalid collating endpoint consumes the whole range.
+			if !isChar || !validHigh {
+				continue
 			}
 			if foldFind {
 				if !highCollating {
@@ -1216,6 +1229,8 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			if !dialect.gitWildmatch {
 				return "", 0, reversedRange{low, high}
 			}
+		} else if !isChar {
+			continue
 		} else if foldFind && !collating {
 			writeFindFoldedRange(&class, low, low)
 			continue
