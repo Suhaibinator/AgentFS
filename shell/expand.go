@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,15 +21,17 @@ const (
 )
 
 type field struct {
-	value   string
-	pattern string
-	glob    bool
+	value    string
+	pattern  string
+	glob     bool
+	implicit bool // trailing empty field available for an outer suffix
 }
 
 type expansion struct {
 	fs                 *vfs.FS
 	status             int
 	nounset            bool
+	localPWD           bool
 	bytes              int
 	visits             int
 	assigned           map[string]string
@@ -83,7 +85,7 @@ func (e *expansion) lookupParameter(name string) (string, bool) {
 		return value, true
 	}
 	value, ok := e.fs.State.Env[name]
-	if !ok && name == "PWD" {
+	if !ok && name == "PWD" && !e.localPWD {
 		return e.fs.State.Cwd, true
 	}
 	return value, ok
@@ -120,33 +122,96 @@ func assignment(w word) (string, word, bool) {
 	return name, result, true
 }
 
+type fieldMode uint8
+
+const (
+	scalarField fieldMode = iota
+	splitFields
+	patternField
+	declarationField
+	operandFields
+	quotedOperandFields
+	quotedAtOperandFields
+	unquotedAtOperandFields
+	nestedAtOperandFields
+	nestedQuotedOperandFields
+)
+
 func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, error) {
-	return e.expandFields(ctx, w, split, false)
+	if split {
+		return e.expandFields(ctx, w, splitFields)
+	}
+	return e.expandFields(ctx, w, scalarField)
 }
 
-func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern bool) ([]field, error) {
+func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([]field, error) {
+	fields, _, err := e.expandWordFields(ctx, w, mode, nil)
+	return fields, err
+}
+
+// Report positional parts emitted by the selected expansions, including
+// those nested inside a default operand. Skipped operands do not count.
+func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode, scalar func(expandedPart) error) ([]field, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	nestedAt := mode == nestedAtOperandFields
+	switch mode {
+	case nestedAtOperandFields:
+		mode = quotedAtOperandFields
+	case nestedQuotedOperandFields:
+		mode = quotedOperandFields
+	default:
+		scalar = nil
+	}
+	quotedOperand := mode == quotedOperandFields
+	unquotedAt := mode == unquotedAtOperandFields
+	operand := mode == operandFields || quotedOperand || mode == quotedAtOperandFields || unquotedAt
+	split := mode == splitFields || operand
+	casePattern := mode == patternField
 	var fields []field
 	var value, pattern strings.Builder
 	ifs := e.ifs()
 	byteMode := split && !e.utf8Locale()
+	// A standalone "$@" skips the second field split that Bash
+	// performs on compound words containing positional expansions.
+	standaloneAt := len(w) == 2 && opensQuotedAt(w, 0)
+	quotedBytes := split && !byteMode && !standaloneAt && utf8.RuneCountInString(ifs) < len(ifs)
+	mixed := quotedBytes && slices.ContainsFunc(w, func(p piece) bool {
+		return p.isExpansion() && !p.quoted || p.variable && p.value == "@"
+	})
 	present, glob := false, false
 	pendingWhitespace := false
+	trailingQuotedSeparator := false
+	// A selected $@ can trigger positional splitting even when
+	// there are no arguments to emit.
+	positional, leadingEmpty := mode == quotedAtOperandFields || unquotedAt, false
+	implicit := false
 	flush := func(keepEmpty bool) {
-		if value.Len() != 0 || keepEmpty {
-			fields = append(fields, field{value.String(), pattern.String(), glob})
+		// An explicit empty quote contributes a field even if the next
+		// expansion starts or ends with IFS whitespace.
+		if present || keepEmpty {
+			if len(fields) == 0 && !present && pendingWhitespace {
+				leadingEmpty = true
+			}
+			fields = append(fields, field{value.String(), pattern.String(), glob, implicit && value.Len() == 0})
 		}
 		value.Reset()
 		pattern.Reset()
-		present, glob = false, false
+		present, glob, implicit = false, false, false
 		pendingWhitespace = false
 	}
-	appendValue := func(s string, quoted, expanded bool) error {
-		e.bytes += len(s) + 1
-		if e.bytes > maxExpansionBytes {
-			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
+	sawQuotedNull := false
+	appendValue := func(part expandedPart) error {
+		s, quoted, expanded := part.text, part.quoted, part.expanded
+		// Empty scalars don't add a field after a delimiter. Bash also
+		// remembers a quoted null from $*, an assignment or a nested
+		// operand when a later $@ expands to one empty argument.
+		if quotedOperand && s == "" {
+			sawQuotedNull = sawQuotedNull || part.quotedNull
+			if !part.positional || part.quotedNull || sawQuotedNull && len(e.positionals) == 1 {
+				return nil
+			}
 		}
 		if quoted || !split || !expanded {
 			if pendingWhitespace {
@@ -160,10 +225,45 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 					return err
 				}
 			}
+			// Like read, Bash consumes one byte of a non-space IFS
+			// separator adjacent to whitespace after a field. Remaining
+			// continuation bytes are considered separately.
+			if pendingWhitespace && (present || positional && len(fields) == 0) {
+				if b := remaining[0]; b >= utf8.RuneSelf && strings.IndexByte(ifs, b) >= 0 {
+					flush(false)
+					remaining = remaining[1:]
+					continue
+				}
+			}
 			c, width := decodePOSIXRune(remaining, byteMode)
 			segment := remaining[:width]
 			remaining = remaining[width:]
-			if split && expanded && !quoted && strings.Contains(ifs, segment) {
+			if quotedBytes && quoted && width > 1 && (mixed || positional) {
+				// In a word that undergoes field splitting, Bash's quote
+				// marker shields only the leading byte of a character.
+				for j := range len(segment) {
+					b := segment[j]
+					last := j+1 == width && remaining == ""
+					switch {
+					case j == 0 || strings.IndexByte(ifs, b) < 0:
+						present = true
+						value.WriteByte(b)
+						pattern.WriteByte(b)
+					case part.positional && last && !unquotedAt:
+						// A preceding continuation byte may already have
+						// ended a field. Keep the final one for an outer suffix.
+						if mode == quotedAtOperandFields {
+							present = true
+						}
+						trailingQuotedSeparator = true
+					default:
+						flush(true)
+					}
+				}
+				continue
+			}
+			splitLiteral := quotedOperand && !expanded && strings.ContainsRune(operandPunctuation, c)
+			if split && (expanded && !quoted || splitLiteral) && strings.Contains(ifs, segment) {
 				if c == ' ' || c == '\t' || c == '\n' {
 					pendingWhitespace = true
 				} else {
@@ -189,32 +289,182 @@ func (e *expansion) expandFields(ctx context.Context, w word, split, casePattern
 		}
 		return nil
 	}
-	if err := e.expandParts(ctx, w, split, false, false, func(part expandedPart) error {
-		if part.startsArgument {
+	emptyQuote, trailingEmpty := false, false
+	appendPart := func(part expandedPart) error {
+		// In a nested unquoted operand, an empty quote or $@ can
+		// coincide with the last empty field of a previous split.
+		// Preserve its boundary for a suffix outside the braces.
+		emptyScalar := part.quoted && !part.startsArgument && len(part.fields) == 0 && part.text == ""
+		if unquotedAt && (part.quotedNull || len(part.fields) != 0) {
+			// Multiple quoted nulls in the same field leave a boundary
+			// for an outer suffix, but a single null survives the split.
+			implicit = emptyQuote && emptyScalar && present && !pendingWhitespace
+			emptyQuote = part.quotedNull
+		}
+		if nestedAt && trailingEmpty && emptyScalar && (part.quotedNull || part.positional && !sawQuotedNull) {
+			implicit = true
+			return nil
+		}
+		priorField := len(fields) != 0 && !leadingEmpty && !sawQuotedNull
+		trailingEmpty = part.quotedNull && len(part.fields) != 0 && (len(part.fields) > 1 || priorField)
+		// Wait for the entire quote to expand before classifying it
+		// as empty. An empty final variable can follow nonempty text.
+		if mode == splitFields || mode == quotedAtOperandFields {
 			switch {
-			case part.quoted || ifs == "":
-				flush(present && !pendingWhitespace)
-			case strings.ContainsRune(" \t\n", rune(ifs[0])):
-				// A whitespace separator can combine with an IFS delimiter
-				// at the start of the following argument.
-				pendingWhitespace = true
-			default:
-				// A non-whitespace separator preserves empty fields
-				// between adjacent arguments and other delimiters.
-				flush(true)
+			case !part.quoted || len(part.fields) != 0:
+				sawQuotedNull = sawQuotedNull || emptyQuote
+				emptyQuote = false
+			case part.text != "":
+				emptyQuote = false
+			case !part.expanded && part.quotedNull:
+				sawQuotedNull = sawQuotedNull || emptyQuote
+				emptyQuote = true
 			}
 		}
-		return appendValue(part.text, part.quoted, part.expanded)
-	}); err != nil {
-		return nil, err
+		// Text outside "$@" attaches to the final field after Bash
+		// discards a trailing delimiter inside the quoted expansion.
+		if trailingQuotedSeparator {
+			if part.startsArgument || part.quoted && (part.text != "" || quotedOperand) {
+				flush(true)
+			}
+			trailingQuotedSeparator = false
+		}
+		if len(part.fields) != 0 {
+			// A nested empty scalar in a quoted operand, or a second
+			// quoted null in the same word, adds no further field.
+			if len(part.fields) == 1 && (quotedOperand && part.fields[0].value == "" || sawQuotedNull && part.quotedNull) {
+				sawQuotedNull = true
+				return nil
+			}
+			// The operand was already split and charged to the expansion
+			// budget. Retain its quoting for the final pathname expansion.
+			if pendingWhitespace {
+				flush(false)
+			}
+			for i, f := range part.fields {
+				if i%4096 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if i > 0 && part.quoted {
+					flush(true)
+				} else if i > 0 {
+					value.WriteByte(' ')
+					pattern.WriteByte(' ')
+				}
+				present, glob = !f.implicit, glob || f.glob
+				if mode == splitFields {
+					// In the outer word a following positional boundary
+					// consumes this empty field unless a quote preserves it.
+					implicit = f.implicit
+				}
+				value.WriteString(f.value)
+				pattern.WriteString(f.pattern)
+			}
+			return nil
+		}
+		if part.startsArgument {
+			if implicit && value.Len() == 0 && (nestedAt || !present) {
+				implicit, present = false, false
+			} else if part.quoted || ifs == "" {
+				flush(ifs != "" && !strings.ContainsRune(" \t\n", rune(ifs[0])))
+			} else {
+				// Feed the separator through the same IFS logic as a
+				// delimiter appearing within an argument.
+				_, width := decodePOSIXRune(ifs, byteMode)
+				if err := appendValue(expandedPart{text: ifs[:width], expanded: true}); err != nil {
+					return err
+				}
+			}
+		}
+		return appendValue(part)
 	}
-	flush(!split || present && !pendingWhitespace)
-	return fields, nil
+	// A later positional expansion changes how Bash consumes a multibyte
+	// separator after leading IFS whitespace. Wait for the first such
+	// expansion or the end of the word, so skipped operands don't count.
+	waitForPositionals := mixed && strings.ContainsAny(ifs, " \t\n")
+	var prefix []expandedPart
+	flushPrefix := func(emit func(expandedPart) error) error {
+		for _, part := range prefix {
+			if err := emit(part); err != nil {
+				return err
+			}
+		}
+		prefix = nil
+		return nil
+	}
+	emittedPositional := false
+	if err := e.expandParts(ctx, w, split, quotedOperand, operand || mode == declarationField, func(part expandedPart) error {
+		if len(part.fields) == 0 && !part.charged {
+			e.bytes += len(part.text) + 1
+			if e.bytes > maxExpansionBytes {
+				return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
+			}
+			part.charged = true
+		}
+		// Keep the prefix until a selected operand triggers splitting,
+		// so assignments and substitutions run just once.
+		hasPositionals := part.positional || quotedOperand && part.emptyQuotedAt
+		if scalar != nil {
+			// With a non-space first IFS character, a positional
+			// split can leave just one field. Finish the enclosing
+			// operand before attaching text outside its braces.
+			splitAt := part.positional && len(ifs) != 0 && ifs[0] != ' '
+			trigger := part.quoted && len(part.fields) != 0 && (len(part.fields) > 1 || part.quotedNull || splitAt)
+			if quotedOperand {
+				trigger = hasPositionals
+			}
+			if !trigger {
+				prefix = append(prefix, part)
+				return nil
+			}
+			scalar = nil
+		}
+		if hasPositionals {
+			emittedPositional, positional = true, true
+		}
+		if waitForPositionals && !positional {
+			prefix = append(prefix, part)
+			return nil
+		}
+		if err := flushPrefix(appendPart); err != nil {
+			return err
+		}
+		return appendPart(part)
+	}); err != nil {
+		return nil, false, err
+	}
+	if scalar != nil {
+		return nil, false, flushPrefix(scalar)
+	}
+	if err := flushPrefix(appendPart); err != nil {
+		return nil, false, err
+	}
+	// An unquoted $@ operand containing only delimiters contributes
+	// one empty field. A completely empty operand contributes none.
+	flush(!split || trailingQuotedSeparator || unquotedAt && pendingWhitespace && len(fields) == 0)
+	// With positional expansion Bash consumes leading IFS whitespace
+	// together with a following delimiter. Scalar variables retain the
+	// empty field, and an explicit empty quote always survives.
+	if positional && leadingEmpty && !(unquotedAt && len(fields) == 1) {
+		fields = fields[1:]
+	}
+	if unquotedAt && len(fields) == 1 {
+		// The last remaining field must carry the operand itself.
+		fields[0].implicit = false
+	}
+	return fields, emittedPositional, nil
 }
 
 type expandedPart struct {
 	text                             string
 	quoted, expanded, startsArgument bool
+	positional                       bool
+	emptyQuotedAt                    bool // "$@" expanded to an empty scalar inside an assignment
+	quotedNull                       bool // empty scalar retained during quoted operand expansion
+	charged                          bool // forwarded by a nested operand without a split
+	fields                           []field
 }
 
 func (p piece) isExpansion() bool {
@@ -225,13 +475,17 @@ func (p piece) isExpansion() bool {
 // containing word is split. A selected parameter operand contributes its parts
 // directly so quotes inside ${NAME:-word} survive unquoted use of the expansion.
 func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, operand bool, emit func(expandedPart) error) error {
+	// A quote spanning the whole default or alternate operand belongs
+	// to that operand. An unquoted piece or a second opening quote
+	// makes this a compound word, even if all its variables are empty.
+	standaloneQuote := operand && len(w) != 0 && w[0].quoted && !slices.ContainsFunc(w[1:], func(p piece) bool {
+		return !p.quoted || !p.isExpansion() && p.value == ""
+	})
 	for index, p := range w {
 		partQuoted := quoted || p.quoted
 		if split && p.variable && (p.value == "@" || p.value == "*" && !partQuoted) {
-			for i, arg := range e.positionals {
-				if err := emit(expandedPart{arg, partQuoted, true, i > 0}); err != nil {
-					return err
-				}
+			if err := e.expandPositionals(p.value, partQuoted, operand, emit); err != nil {
+				return err
 			}
 			continue
 		}
@@ -247,11 +501,45 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 			}
 			continue
 		}
-		s, err := e.expandPiece(ctx, p)
+		s, err := e.expandPiece(ctx, p, operand && !partQuoted)
 		if err != nil {
 			return err
 		}
-		if err := emit(expandedPart{s, partQuoted || p.tilde, operand || p.isExpansion(), false}); err != nil {
+		quoteMarker := !standaloneQuote && !quoted && p.quoted && !p.isExpansion() && s == ""
+		at := p.variable && p.value == "@"
+		emptyQuotedAt := at && partQuoted && s == ""
+		if err := emit(expandedPart{
+			text: s, quoted: partQuoted || p.tilde, expanded: p.isExpansion() || operand && !partQuoted,
+			positional: at && (!partQuoted || len(e.positionals) != 0), emptyQuotedAt: emptyQuotedAt,
+			quotedNull: quoteMarker || quoted && p.variable && p.value == "*" && s == "",
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *expansion) expandPositionals(name string, quoted, operand bool, emit func(expandedPart) error) error {
+	part := expandedPart{quoted: quoted, expanded: true, positional: name == "@" || !operand}
+	if len(e.positionals) == 0 {
+		if !part.positional || operand && quoted {
+			return nil
+		}
+		// Preserve positional splitting for surrounding expansions
+		// without contributing an empty field.
+		part.quoted = false
+		return emit(part)
+	}
+	// An unquoted $@ inside a default or alternate operand protects
+	// each argument when IFS starts with a non-space.
+	if operand && name == "@" && !quoted {
+		if ifs := e.ifs(); ifs != "" && ifs[0] != ' ' {
+			part.quoted = true
+		}
+	}
+	for i, arg := range e.positionals {
+		part.text, part.startsArgument = arg, i > 0
+		if err := emit(part); err != nil {
 			return err
 		}
 	}
@@ -267,7 +555,7 @@ func opensQuotedAt(w word, i int) bool {
 	return next.quoted && next.variable && next.value == "@"
 }
 
-func (e *expansion) expandPiece(ctx context.Context, p piece) (string, error) {
+func (e *expansion) expandPiece(ctx context.Context, p piece, unquotedOperand bool) (string, error) {
 	switch {
 	case p.arithmetic != nil:
 		return e.expandArithmetic(ctx, p.arithmetic)
@@ -279,6 +567,12 @@ func (e *expansion) expandPiece(ctx context.Context, p piece) (string, error) {
 		e.status, e.substitutionStatus, e.didSubstitute = status, status, true
 		return strings.TrimRight(strings.ReplaceAll(output, "\x00", ""), "\n"), nil
 	case p.variable:
+		// With empty IFS, a declaration or selected default word
+		// turns unquoted $* into a space-separated list. Ordinary
+		// assignments and quoted $* use the empty separator.
+		if unquotedOperand && p.value == "*" && e.ifs() == "" {
+			return strings.Join(e.positionals, " "), nil
+		}
 		return e.parameter(p.value)
 	case p.tilde:
 		if value, ok := e.assigned["HOME"]; ok {
@@ -333,14 +627,14 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 			remaining = component[len(component)-len(tail)-1:]
 		}
 		literal, wildcard := literalPattern(part)
-		var matcher *regexp.Regexp
+		var matcher *shellPattern
 		if wildcard {
 			if byteMode {
 				part = patternBytes(part)
 			}
 			// Match whole characters, including when a * is followed by
 			// another wildcard. Compile once for all directory entries.
-			matcher = compileShellPattern(part)
+			matcher = compileShellPattern(part, !byteMode)
 			if matcher == nil {
 				return nil, nil
 			}
@@ -419,7 +713,7 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 	return prefixes, nil
 }
 
-// Git wildcards and C-locale shell patterns operate on bytes. A private-use
+// Git, ripgrep and C-locale shell globs operate on bytes. A private-use
 // rune per non-ASCII byte keeps wildcard width, character classes and case
 // conversions byte-oriented, even when the input contains valid UTF-8.
 func patternBytes(value string) string {
@@ -454,96 +748,4 @@ func literalPattern(pattern string) (string, bool) {
 		literal.WriteByte(pattern[i])
 	}
 	return literal.String(), wildcard
-}
-
-func shellPattern(pattern string) string {
-	var result strings.Builder
-	inClass, first := false, false
-	bracketsPossible := true
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		switch {
-		case c == '\\' && i+1 < len(pattern):
-			result.WriteByte(c)
-			i++
-			result.WriteByte(pattern[i])
-			first = false
-		case c == '[' && !inClass:
-			// An unclosed [ is literal. Wildcards after it still match.
-			// Stop looking for a closing bracket after the first miss
-			// to avoid rescanning a long run of unmatched brackets.
-			start := i + 1
-			negated := start < len(pattern) && (pattern[start] == '!' || pattern[start] == '^')
-			if negated {
-				start++
-			}
-			if start < len(pattern) && pattern[start] == ']' {
-				start++ // A leading ] belongs to the class.
-			}
-			if !bracketsPossible || caseClassEnd(pattern, start) < 0 {
-				bracketsPossible = false
-				result.WriteString("\\[")
-				continue
-			}
-			result.WriteByte(c)
-			inClass, first = true, true
-			if negated {
-				i++
-				result.WriteByte('^')
-			}
-		default:
-			// In C and C.UTF-8 a single-character collating symbol
-			// or equivalence class represents just that character.
-			if inClass && c == '[' && i+4 < len(pattern) && (pattern[i+1] == '=' || pattern[i+1] == '.') {
-				r, width := utf8.DecodeRuneInString(pattern[i+2:])
-				end := i + 2 + width
-				if end+1 < len(pattern) && pattern[end] == pattern[i+1] && pattern[end+1] == ']' {
-					if strings.ContainsRune("\\]-^[", r) {
-						result.WriteByte('\\')
-					}
-					result.WriteString(pattern[i+2 : end])
-					i = end + 1
-					first = false
-					continue
-				}
-			}
-			if inClass && c == '[' && strings.HasPrefix(pattern[i:], "[:") {
-				// Character class names have at most six bytes. Limit the
-				// search so a malformed class cannot repeatedly scan a large
-				// expanded pattern.
-				if end := strings.Index(pattern[i+2:min(i+10, len(pattern))], ":]"); end >= 0 {
-					nameEnd := i + 2 + end
-					if ranges, ok := characterClasses[pattern[i+2:nameEnd]]; ok {
-						result.WriteString(ranges)
-						i = nameEnd + 1
-						first = false
-						continue
-					}
-				}
-			}
-			if inClass && (first && c == ']' || c == '-' && (first || i+1 < len(pattern) && pattern[i+1] == ']')) {
-				result.WriteByte('\\')
-			} else if c == ']' {
-				inClass = false
-			}
-			result.WriteByte(c)
-			first = false
-		}
-	}
-	return result.String()
-}
-
-var characterClasses = map[string]string{
-	"alnum":  "A-Za-z0-9",
-	"alpha":  "A-Za-z",
-	"blank":  " \t",
-	"cntrl":  "\x00-\x1f\x7f",
-	"digit":  "0-9",
-	"graph":  "!-~",
-	"lower":  "a-z",
-	"print":  " -~",
-	"punct":  "!-/:-@[-`{-~",
-	"space":  " \t\n\r\v\f",
-	"upper":  "A-Z",
-	"xdigit": "0-9A-Fa-f",
 }

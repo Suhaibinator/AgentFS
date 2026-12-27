@@ -75,29 +75,18 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 		}
 		return emitValue(result)
 	}
-	missing := !set
-	switch p.op {
-	case syntax.DefaultUnsetOrNull, syntax.AlternateUnsetOrNull, syntax.AssignUnsetOrNull, syntax.ErrorUnsetOrNull:
-		missing = missing || value == ""
-	}
-	switch p.op {
-	case syntax.AlternateUnset, syntax.AlternateUnsetOrNull:
-		if missing {
+	if !p.selectsOperand(value, set) {
+		if p.op == syntax.AlternateUnset || p.op == syntax.AlternateUnsetOrNull {
 			return emitValue("")
 		}
-	case syntax.DefaultUnset, syntax.DefaultUnsetOrNull:
-		if !missing {
-			return emitValue(value)
-		}
+		return emitValue(value)
+	}
+	switch p.op {
+	case syntax.DefaultUnset, syntax.DefaultUnsetOrNull, syntax.AlternateUnset, syntax.AlternateUnsetOrNull:
+		// Expand the chosen operand below, retaining its quotes.
 	case syntax.AssignUnset, syntax.AssignUnsetOrNull:
-		if !missing {
-			return emitValue(value)
-		}
-		return e.assignParameter(ctx, p, split, quoted, emit)
+		return e.assignParameter(ctx, p, quoted, emit)
 	case syntax.ErrorUnset, syntax.ErrorUnsetOrNull:
-		if !missing {
-			return emitValue(value)
-		}
 		fields, err := e.fields(ctx, p.operand, false)
 		if err != nil {
 			return err
@@ -116,37 +105,192 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	if len(p.operand) == 0 {
 		return emitValue("")
 	}
-	return e.expandParts(ctx, p.operand, split, quoted, true, emit)
+	mode, positional := scalarField, false
+	if split {
+		mode, positional = e.positionalOperandMode(p.operand, quoted)
+	}
+	if mode == scalarField {
+		return e.expandParts(ctx, p.operand, split, quoted, true, emit)
+	}
+	fields, emittedPositional, err := e.expandWordFields(ctx, p.operand, mode, emit)
+	if err != nil {
+		return err
+	}
+	positional = positional || emittedPositional || len(fields) > 1
+	if len(fields) == 0 {
+		// A selected $@ can trigger splitting in the enclosing operand
+		// even when it has no arguments to contribute.
+		if (quoted || mode == quotedAtOperandFields || mode == unquotedAtOperandFields) && positional {
+			return emit(expandedPart{expanded: true, positional: true, quotedNull: quoted})
+		}
+		return nil
+	}
+	// A final empty field from an unquoted positional split can
+	// combine with a following null only while it is still explicit.
+	last := fields[len(fields)-1]
+	quotedNull := last.value == "" && !last.implicit &&
+		(mode == unquotedAtOperandFields || mode == nestedAtOperandFields && len(fields) == 1)
+	return emit(expandedPart{
+		expanded: true, positional: positional, quoted: mode != operandFields, fields: fields,
+		quotedNull: quotedNull,
+	})
 }
 
-func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, split, quoted bool, emit func(expandedPart) error) error {
-	// Capture the scalar value and keep each part's quoting in the result.
-	// Expanding twice could duplicate command substitution side effects.
-	var value strings.Builder
-	if err := e.expandParts(ctx, p.operand, split, quoted, true, func(part expandedPart) error {
-		if part.startsArgument {
-			if part.quoted {
-				value.WriteByte(' ')
+// selectsOperand reports whether Bash evaluates the word on the right
+// of a parameter operator. Alternate operators reverse the usual test.
+func (p *parameterExpansion) selectsOperand(value string, set bool) bool {
+	switch p.op {
+	case syntax.AlternateUnset:
+		return set
+	case syntax.AlternateUnsetOrNull:
+		return set && value != ""
+	case syntax.DefaultUnsetOrNull, syntax.AssignUnsetOrNull, syntax.ErrorUnsetOrNull:
+		return !set || value == ""
+	default:
+		return !set
+	}
+}
+
+// Bash handles these characters separately for tilde, process and array
+// expansion. Literal occurrences in a double-quoted default or alternate
+// operand can still separate fields when $@ triggers a split on IFS.
+const operandPunctuation = ":=~<>["
+
+// Bash joins an unquoted $@ default or alternate word after splitting
+// the entire operand. A space in IFS separates the fields again, and
+// explicitly quoted "$@" preserves the individual argument boundaries.
+// The latter split must finish before any prefix or suffix outside the
+// braces attaches to the first or last field.
+func (e *expansion) positionalOperandMode(w word, quoted bool) (mode fieldMode, positional bool) {
+	found, quotedAt, nested, mixed := false, false, false, false
+	for _, p := range w {
+		if p.quoted || p.variable && p.value == "@" && found {
+			mixed = true
+		}
+		if (quoted || !p.quoted) && p.parameter != nil && len(p.parameter.operand) > 0 {
+			nested = true
+		}
+		if p.variable && p.value == "@" {
+			if p.quoted && !quoted {
+				quotedAt = true
 			} else {
-				value.WriteString(e.ifsSeparator())
+				found = true
+			}
+		} else if quotedAt && !p.quoted && p.isExpansion() {
+			positional = true
+		}
+	}
+	if quotedAt {
+		// A lone "$@" already carries its field boundaries. Keep mixed
+		// quoted and unquoted arguments together for the enclosing split.
+		if len(w) == 2 || found && len(e.positionals) != 0 {
+			return scalarField, false
+		}
+		// A later unquoted expansion propagates positional splitting
+		// even when "$@" itself emits no arguments.
+		return quotedAtOperandFields, positional
+	}
+	if quoted {
+		if found {
+			return quotedOperandFields, true
+		}
+		if nested {
+			return nestedQuotedOperandFields, false
+		}
+		return scalarField, false
+	}
+	ifs := e.ifs()
+	if ifs != "" && !strings.Contains(ifs, " ") {
+		if !found {
+			found, _ = e.nestedPositionalOperand(w)
+		}
+	} else if found {
+		// A lone $@ already carries its boundaries. With nested
+		// operands, wait to see whether a selected one produces a
+		// boundary before splitting the enclosing word.
+		if len(w) == 1 || ifs == "" || ifs[0] == ' ' {
+			return scalarField, false
+		}
+		if len(e.positionals) != 0 {
+			if nested {
+				return nestedAtOperandFields, false
+			}
+			if mixed {
+				return scalarField, false
 			}
 		}
+		// A non-space first separator protects the arguments. Split the
+		// operand before attaching any text outside the braces.
+		return unquotedAtOperandFields, true
+	}
+	if !found {
+		if nested && len(w) > 1 && ifs != "" {
+			return nestedAtOperandFields, false
+		}
+		return scalarField, false
+	}
+	return operandFields, true
+}
+
+// An unquoted operand joins its fields when it contains an unquoted $@.
+// Look up variables without evaluating the operands. Stop at the first $@
+// or before an assignment or pattern could affect later variable lookups.
+func (e *expansion) nestedPositionalOperand(w word) (split, stop bool) {
+	for _, part := range w {
+		if part.variable && part.value == "@" {
+			return !part.quoted, true
+		}
+		p := part.parameter
+		if p == nil || p.length || p.slice != nil {
+			continue
+		}
+		switch p.op {
+		case syntax.DefaultUnset, syntax.DefaultUnsetOrNull, syntax.AlternateUnset, syntax.AlternateUnsetOrNull,
+			syntax.AssignUnset, syntax.AssignUnsetOrNull:
+			if !p.selectsOperand(e.lookupParameter(p.name)) {
+				continue
+			}
+			split, stop := e.nestedPositionalOperand(p.operand)
+			if stop || p.op == syntax.AssignUnset || p.op == syntax.AssignUnsetOrNull {
+				return split && !part.quoted, true
+			}
+		default:
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, quoted bool, emit func(expandedPart) error) error {
+	// Expand the operand once as a scalar assignment, including the distinct
+	// separators for $@ and $*. Only quotes around the whole expansion
+	// protect the assigned value from field splitting and globbing.
+	var value strings.Builder
+	positional, emptyQuotedAt := false, false
+	if err := e.expandParts(ctx, p.operand, false, false, false, func(part expandedPart) error {
 		if len(part.text) > maxExpansionBytes-value.Len() {
 			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 		}
 		value.WriteString(part.text)
-		return emit(part)
+		positional = positional || part.positional
+		emptyQuotedAt = emptyQuotedAt || part.emptyQuotedAt
+		return nil
 	}); err != nil {
 		return err
 	}
 	name, result := p.name, value.String()
+	if err := emit(expandedPart{
+		text: result, quoted: quoted, expanded: true, positional: positional,
+		emptyQuotedAt: emptyQuotedAt, quotedNull: quoted && result == "",
+	}); err != nil {
+		return err
+	}
+	// A ${name:=word} expansion assigns in the current shell even while
+	// building a temporary command environment. Keep any earlier prefix
+	// in sync so later assignments and the command see the new value too.
+	e.fs.State.Env[name] = result
 	if _, pending := e.assigned[name]; pending {
 		e.assigned[name] = result
-	} else {
-		e.fs.State.Env[name] = result
-	}
-	if len(p.operand) == 0 {
-		return emit(expandedPart{quoted: quoted, expanded: true})
 	}
 	return nil
 }
@@ -199,7 +343,7 @@ func (e *expansion) transformParameter(ctx context.Context, p *parameterExpansio
 	case p.slice != nil:
 		return e.parameterSlice(ctx, p.slice, value)
 	case p.replace != nil:
-		pattern, err := e.expandFields(ctx, p.replace.pattern, false, true)
+		pattern, err := e.expandFields(ctx, p.replace.pattern, patternField)
 		if err != nil {
 			return "", err
 		}
@@ -213,7 +357,7 @@ func (e *expansion) transformParameter(ctx context.Context, p *parameterExpansio
 			With: env.bind("replacement", replacement[0].value),
 		}
 	default:
-		pattern, err := e.expandFields(ctx, p.operand, false, true)
+		pattern, err := e.expandFields(ctx, p.operand, patternField)
 		if err != nil {
 			return "", err
 		}

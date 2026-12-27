@@ -39,33 +39,93 @@ native comparison cases for the plain, cold, warm and evicted paths.
 
 ## Command audit coverage
 
-These comparisons reproduce cases from [#35](https://github.com/Suhaibinator/AgentFS/issues/35).
-The Linux reference uses default noninteractive Bash and GNU utilities.
-For example, Bash diagnoses the failed redirect in
-`export X=1 >missing/out; echo survived`, leaves X unset and runs the
-following command. The audit's POSIX shell exits early. The Bash case is
-in `TestLinuxCacheBashAssignments`. The macOS-only observations in the audit
-are useful for cross-platform testing. The reference for `uniq -du`,
-recursive `grep` prefixes and locale-sensitive sorting remains GNU/Linux.
+The [audit in #35](https://github.com/Suhaibinator/AgentFS/issues/35) compared
+several operating systems and shells. The table maps its 56 cases to native
+comparisons against the Linux reference. It includes coverage added in
+[#42](https://github.com/Suhaibinator/AgentFS/pull/42). The original audit
+scripts were unavailable, so these tests reconstruct the reported examples.
 
-| Cases | Native comparisons |
+- **Shell selection.** In default Bash, `export X=1 >missing/out; echo survived`
+  reports the failed redirect, leaves X unset and prints `survived`. The POSIX
+  shell in the audit exits early.
+- **Platform choices.** The Linux comparisons use GNU behavior for blocked
+  paths with `rm -f`, binary matches, recursive grep prefixes, shared input
+  positions and `uniq`. Sorting uses byte order under `C` and `C.UTF-8`. Both
+  put `B` before `a`. The audit's macOS locale was `en_US.UTF-8`.
+- **Directory metadata.** A virtual directory counts as one 4 KiB block
+  for `find -size`. The native checks cover zero versus positive sizes
+  because exact allocation varies by filesystem. [Unit tests](../shell/find_expression_test.go)
+  check rounding for the virtual size.
+- **Workspace boundaries.** A rename can move the working directory within
+  its mount. An explicit Git switch can leave it as a private directory.
+  The [move guards](../shell/edit_test.go), [checkout guards](../shell/git_switch_ignored_test.go)
+  and [link checks](../shell/resolve_read_test.go) exercise cases that must
+  still fail to preserve the workspace.
+
+| Audit cases | Native comparisons |
 | --- | --- |
-| Assignment order, field splitting, errexit in substitutions, byte and character counts, globbing, CDPATH, PWD and pipefail | [Bash scripts](../conformance/bash_parity_linux_test.go) |
-| Function locals, multibyte reads, numeric tests, shifts, padded conversions and overflow | [Builtins](../conformance/builtin_parity_linux_test.go) and [printf](../conformance/printf_parity_linux_test.go) |
-| Open input descriptors after overwrites, moves and unlinks, shared offsets and permission failures | [Redirections](../conformance/redirection_parity_linux_test.go) |
-| Read-only destinations, forced copies, umask, empty operands, missing parents, find globs and deletion of dot | [File utilities](../conformance/file_utilities_linux_test.go) |
-| Directory links after replacing a tracked file with a private directory, including `ls link/` and `tree -d` | [Listings](../conformance/listing_links_linux_test.go) and [mount boundaries](../shell/resolve_read_test.go) |
-| Search flag order, grep character classes, sed pattern spaces, head offsets, seq operands and wc counts | [Text utilities](../conformance/text_parity_linux_test.go) |
-| Malformed ignore ranges and names containing newlines, relative status, negative log counts, tag precedence, binary detection and diff attributes | [Git ignores](../conformance/commands_linux_test.go) and [Git comparisons](../conformance/git_parity_linux_test.go) |
-| Switching branches with ignored files | [Git switches](../conformance/git_switch_ignored_linux_test.go) |
+| `ignore_malformed_range`, `ignore_newline` | [`TestLinuxCacheGitIgnore`](../conformance/commands_linux_test.go) |
+| `relative_status`, `negative_log_limit` | [`TestLinuxCacheGitStatusAndLog`](../conformance/git_parity_linux_test.go), [`TestLinuxGitNegativeLocalCount`](../conformance/git_parity_linux_test.go) |
+| `literal_tag_name`, `ambiguous_ref` | [`TestLinuxGitRevisionPrecedence`](../conformance/git_parity_linux_test.go) |
+| `late_nul`, `diff_attribute` | [`TestLinuxCacheGitBinaryWindow`](../conformance/git_parity_linux_test.go), [`TestLinuxCacheGitDiffAttributes`](../conformance/git_parity_linux_test.go) |
+| `switch_ignored_file`, `switch_removes_cwd` | [`TestLinuxGitSwitchIgnoredFiles`](../conformance/git_switch_ignored_linux_test.go), [`TestLinuxGitSwitchKeepsWorkingDirectory`](../conformance/git_switch_ignored_linux_test.go) |
+| `special_redirection`, `assignment_redirection`, `assignment_argument_order`, `bash_errexit` | [`TestLinuxCacheBashAssignments`](../conformance/bash_parity_linux_test.go), [`TestLinuxCacheBashConditionalSubstitution`](../conformance/bash_parity_linux_test.go) |
+| `assignment_quoted_at`, `bash_star_ifs`, `parameter_length` | [`TestLinuxCacheBashFields`](../conformance/bash_parity_linux_test.go) |
+| `bash_unclosed_bracket`, `case_equivalence` | [`TestLinuxCacheBashPatterns`](../conformance/bash_parity_linux_test.go) |
+| `cd_search_path`, `pwd_assignment` | [`TestLinuxCacheBashDirectories`](../conformance/bash_parity_linux_test.go) |
+| `pipefail_early_exit` | [`TestLinuxCacheBashPipefail`](../conformance/bash_parity_linux_test.go) |
+| `bash_local`, `read_multibyte` | [`TestLinuxCacheLocalAndRead`](../conformance/builtin_parity_linux_test.go) |
+| `bash_numeric_test`, `bash_large_shift` | [`TestLinuxCacheConditionalIntegers`](../conformance/builtin_parity_linux_test.go), [`TestLinuxCacheArithmeticShifts`](../conformance/builtin_parity_linux_test.go) |
+| `printf_padding`, `printf_overflow` | [`TestLinuxCachePrintfConversions`](../conformance/printf_parity_linux_test.go) |
+| `stdin_snapshot`, `documented_group_output` | [`TestLinuxCacheRedirectInput`](../conformance/redirection_parity_linux_test.go), [`TestLinuxCacheRedirectOutput`](../conformance/redirection_parity_linux_test.go) |
+| `cp_readonly`, `cp_force_mode`, `cp_umask` | [`TestLinuxCacheCopyReadOnly`](../conformance/file_utilities_linux_test.go), [`TestLinuxCacheCopyModes`](../conformance/file_utilities_linux_test.go) |
+| `mv_cwd` | [`TestLinuxCacheMoveWorkingDirectory`](../conformance/file_utilities_linux_test.go) |
+| `rm_empty`, `touch_empty`, `touch_missing`, `rm_blocked` | [`TestLinuxCacheMissingEditOperands`](../conformance/file_utilities_linux_test.go) |
+| `find_directory_size`, `find_delete_dot`, `find_c_glob` | [`TestLinuxCacheFindUtilities`](../conformance/file_utilities_linux_test.go) |
+| `wc_c_words`, `grep_unicode_space` | [`TestLinuxCacheWCWords`](../conformance/text_parity_linux_test.go), [`TestLinuxCacheLocaleClasses`](../conformance/text_parity_linux_test.go) |
+| `rg_flag_order`, `sed_pattern_space`, `seq_leading_space` | [`TestLinuxCacheRipgrepWordLineOrder`](../conformance/text_parity_linux_test.go), [`TestLinuxCacheSedPatternSpace`](../conformance/text_parity_linux_test.go), [`TestLinuxCacheSeqLeadingSpace`](../conformance/text_parity_linux_test.go) |
+| `head_repeated_stdin` | [`TestLinuxCacheHeadSharedInput`](../conformance/text_parity_linux_test.go) |
+| `grep_binary_anchor`, `grep_implicit_path`, `head_heredoc`, `tail_zero_stdin`, `uniq_unterminated`, `uniq_both_filters`, `sort_collation` | [`TestLinuxCacheGNUTextBehavior`](../conformance/text_parity_linux_test.go) |
+| `documented_ls_symlink`, `documented_tree_symlink` | [`TestLinuxCacheDirectoryLinkListings`](../conformance/listing_links_linux_test.go) |
 
-The following differences from #35 are still observable. Each example
-starts in a fresh directory. The last one requires a Git repository with
-a tracked `dir/file` on the current branch and no `dir` on branch `other`.
+Related Linux comparisons exercise [redirect target expansion](../conformance/redirect_words_linux_test.go),
+[declarations](../conformance/declarations_linux_test.go), and shared input
+offsets after [`head` and `tail`](../conformance/head_tail_linux_test.go)
+or [`grep`](../conformance/grep_offsets_linux_test.go).
 
-| Script | Native result | AgentFS |
-| --- | --- | --- |
-| `{ echo first; seen=$(cat out); } >out; echo "$seen"` | Prints `first` | Prints an empty line because the group buffers redirected output |
-| `mkdir d; touch d/file; find d -type d -size +0c` | Prints `d` on filesystems with nonzero directory sizes | Directory size is zero |
-| `mkdir -p d/sub; cd d/sub; mv ../../d ../../renamed` | Renames the parent directory | Refuses to move an ancestor of the saved working directory |
-| `cd dir; git switch other` | Switches to the target branch | Refuses a switch that would remove the saved working directory |
+The [redirection tests](../conformance/redirection_parity_linux_test.go)
+also check diagnostic order when the two streams share a file or pipe.
+For example, `sed -n p a.txt missing 2>&1` reports the missing file before
+flushing a short `a.txt`. GNU `grep` flushes earlier matches before
+reporting a missing input.
+
+Some failures intentionally differ from the GNU utilities. AgentFS rolls
+back a failed multi-operand edit, rejects an empty recursive copy
+destination, and prints usage for its supported options. See the
+[file operation tests](../shell/edit_test.go) for the rollback and
+working directory guarantees.
+
+## Additional edge cases
+
+The [nested parameter tests](../conformance/quoted_nested_linux_test.go)
+check that an assignment can select a later `$@` in the same word and
+that each command substitution runs once. The [bracket tests](../conformance/nested_brackets_linux_test.go)
+compare Bash and GNU `find` when an equivalence class contains a bracket
+or a wildcard can match more than one part of a name.
+
+Some combinations still differ from the Linux reference.
+
+- With `x` unset and the default `IFS`, mixing quoted and unquoted `$@`
+  in `f() { printf '<%s>' p${x:-$@"$@"}s; }; f '' ''` prints `<p><s>`
+  in Bash. AgentFS prints `<p><><s>`.
+- Some malformed bracket expressions differ from Bash. For patterns
+  with hundreds of ambiguous brackets separated by stars, enforcing
+  Bash's matching order can exceed Go's regular expression nesting
+  limit. AgentFS then tries the same pattern without the ordering rule.
+- AgentFS reads each `.gitattributes` file once per diff or show command.
+  Git can repeat a warning for an invalid attribute name when it rereads
+  the file. Both ignore the entire malformed rule.
+- When standard output and diagnostics share a destination, the order
+  of large, colorized `rg` results can differ at a buffer boundary.
+  Without `--sort path`, native parallel searches can also return files
+  in a different order.

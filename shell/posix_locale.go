@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/rangetable"
 )
 
 // In glibc C.UTF-8 the three non-breaking spaces and U+0085 do
@@ -17,13 +19,64 @@ import (
 // [:space:] only. Both classes also include their ASCII members.
 const posixExtraBlanks = `\x{1680}\x{2000}-\x{2006}\x{2008}-\x{200A}\x{205F}\x{3000}`
 
+// The reference glibc uses Unicode 16. Its C.UTF-8 locale reserves [:digit:]
+// for ASCII. All other decimal digits and the Other_Alphabetic marks and
+// symbols belong to [:alpha:], so they must be excluded from [:punct:].
+var (
+	posixAssigned = rangetable.Assigned("16.0.0")
+	posixAlnum    = rangetable.Merge(unicode.L, unicode.Nl, unicode.Nd, unicode.Other_Alphabetic)
+	posixLetters  = posixNonASCII(posixAlnum, nil)
+	posixSymbols  = posixNonASCII(rangetable.Merge(unicode.M, unicode.P, unicode.S, unicode.Cf, unicode.No),
+		unicode.Other_Alphabetic) + `\p{Co}`
+	// glibc includes titlecase letters in upper. The four titlecase
+	// digraphs with separate uppercase forms also count as lower.
+	// U+0295 changed from Ll to Lo after Unicode 16.
+	posixUpper = posixNonASCII(rangetable.Merge(unicode.Lu, unicode.Lt, unicode.Other_Uppercase), nil)
+	posixLower = posixNonASCII(rangetable.Merge(unicode.Ll, unicode.Other_Lowercase), nil) +
+		"\u01c5\u01c8\u01cb\u01f2\u0295"
+)
+
+// Non-breaking spaces are graphical punctuation. Other space separators
+// are printable, and the line and paragraph separators are controls.
+const posixNonBreaking = `\x{A0}\x{2007}\x{202F}`
+
 var unicodePOSIXClasses = map[string]string{
 	"blank": `[:blank:]` + posixExtraBlanks,
 	"space": `[:space:]` + posixExtraBlanks + `\x{2028}\x{2029}`,
-	"alpha": `\p{L}`,
-	"upper": `\p{Lu}`,
-	"lower": `\p{Ll}`,
-	"alnum": `\p{L}\p{Nd}`,
+	"cntrl": `\p{Cc}\p{Zl}\p{Zp}`,
+	"print": `[:print:]\p{Zs}` + posixLetters + posixSymbols,
+	"graph": `[:graph:]` + posixLetters + posixSymbols + posixNonBreaking,
+	"punct": `[:punct:]` + posixSymbols + posixNonBreaking,
+	"alpha": `[:alpha:]` + posixLetters,
+	"upper": `[:upper:]` + posixUpper,
+	"lower": `[:lower:]` + posixLower,
+	"alnum": `[:alnum:]` + posixLetters,
+}
+
+// Build compact ranges once for use inside larger, possibly negated
+// bracket expressions. All regex metacharacters are ASCII.
+func posixNonASCII(table, exclude *unicode.RangeTable) string {
+	var members strings.Builder
+	var first, last rune
+	flush := func() {
+		if last > first {
+			members.WriteByte('-')
+			members.WriteRune(last)
+		}
+	}
+	rangetable.Visit(table, func(r rune) {
+		if r < utf8.RuneSelf || !unicode.Is(posixAssigned, r) || exclude != nil && unicode.Is(exclude, r) {
+			return
+		}
+		if r != last+1 {
+			flush()
+			members.WriteRune(r)
+			first = r
+		}
+		last = r
+	})
+	flush()
+	return members.String()
 }
 
 func decodePOSIXRune(text string, byteMode bool) (rune, int) {
@@ -140,6 +193,12 @@ func foldPOSIXBracket(class string, dialect posixDialect) string {
 	if kelvin {
 		excluded = []rune{'K', 'k'}
 	}
+	return bracketWithout(ranges, negated, excluded...)
+}
+
+// bracketWithout writes inclusive pairs of endpoints, omitting the given
+// members in ascending order before applying negation.
+func bracketWithout(ranges []rune, negated bool, excluded ...rune) string {
 	var result strings.Builder
 	result.WriteByte('[')
 	if negated {

@@ -1,14 +1,17 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"path"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -46,10 +49,15 @@ func (s ignoreRules) extend(dir string, own []ignoreRule) {
 	s[dir] = append(rules, own...)
 }
 
-// excludes reports whether the rules in effect in the parent of the
-// absolute path name exclude it.
+// excludes applies Git's byte-oriented patterns. Keep the directory cache
+// keyed by unmodified paths and convert once for all matching rules.
 func (s ignoreRules) excludes(name string, isDir bool) bool {
-	return ignoredPath(s[path.Dir(name)], name, isDir)
+	rules := s[path.Dir(name)]
+	if len(rules) == 0 {
+		return false
+	}
+	ignored, _ := ignoreDecision(rules, patternBytes(name), isDir)
+	return ignored
 }
 
 // Ripgrep keeps valid rules when a file also contains malformed globs.
@@ -216,12 +224,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 	}
 }
 
-// ignoredPath applies gitignore precedence: the last matching rule wins.
-func ignoredPath(rules []ignoreRule, name string, isDir bool) bool {
-	ignored, _ := ignoreDecision(rules, name, isDir)
-	return ignored
-}
-
+// The last matching rule wins.
 // A matching inclusion is distinct from having no rule: it takes precedence
 // over any exclusion from a lower-priority type of ignore file.
 func ignoreDecision(rules []ignoreRule, name string, isDir bool) (ignored, matched bool) {
@@ -237,45 +240,67 @@ func ignoreDecision(rules []ignoreRule, name string, isDir bool) (ignored, match
 	return false, false
 }
 
-// parseIgnoreFile reads gitignore syntax: comments, negation with !, a
-// trailing / for directories, and globs anchored to the file's directory
-// when they contain a slash before their end.
+// Ripgrep uses ignore-file syntax for -g overrides too. Preserve the
+// spelling before removing ! and / for diagnostics.
+func splitIgnoreLine(line string, ripgrep bool) (display, pattern string, negate, dirOnly bool) {
+	if ripgrep {
+		if !strings.HasSuffix(line, "\\ ") {
+			line = strings.TrimRightFunc(line, unicode.IsSpace)
+		}
+	} else if trimmed := strings.TrimRight(line, " "); len(trimmed) != len(line) {
+		// Git pairs escaped backslashes before checking whether the
+		// first trailing space was escaped.
+		slashes := len(trimmed) - len(strings.TrimRight(trimmed, "\\"))
+		if slashes%2 == 1 {
+			line = line[:len(trimmed)+1]
+		} else {
+			line = trimmed
+		}
+	}
+	if line == "" || line[0] == '#' {
+		return "", "", false, false
+	}
+	pattern, negate = strings.CutPrefix(line, "!")
+	// Git counts the escape as the first metacharacter when deciding
+	// whether a later ** can cross directories. Leave it for ignoreGlob.
+	if ripgrep && len(line) > 1 && line[0] == '\\' && (line[1] == '#' || line[1] == '!') {
+		pattern = line[1:]
+	}
+	pattern, dirOnly = strings.CutSuffix(pattern, "/")
+	if ripgrep && dirOnly {
+		pattern = strings.TrimSuffix(pattern, "\\")
+	}
+	if ripgrep && line == "!" {
+		// The empty negated pattern matches every basename.
+		pattern = "**"
+	}
+	return line, pattern, negate, dirOnly
+}
+
+// parseIgnoreFile anchors patterns containing a slash before their end
+// to the file's directory.
 // Git skips invalid rules silently. Ripgrep also accepts brace alternatives
 // and reports each malformed rule via warn.
 func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, error)) []ignoreRule {
-	translate := ignoreGlob
+	translate := gitIgnoreGlob
 	if warn != nil {
-		translate = overrideGlob
+		translate = ripgrepPathGlob
 	}
+	dir = patternBytes(dir)
 	number := 0
 	var rules []ignoreRule
 	for line := range strings.SplitSeq(content, "\n") {
 		number++
-		line = strings.TrimSuffix(line, "\r")
-		// Trailing spaces are ignored unless escaped with a backslash.
-		for strings.HasSuffix(line, " ") && !strings.HasSuffix(line, "\\ ") {
-			line = line[:len(line)-1]
-		}
-		if line == "" || line[0] == '#' {
+		display, pattern, negate, dirOnly := splitIgnoreLine(strings.TrimSuffix(line, "\r"), warn != nil)
+		if pattern == "" {
 			continue
 		}
-		rule := ignoreRule{dir: dir}
-		if line[0] == '!' {
-			rule.negate, line = true, line[1:]
-		} else if line[0] == '\\' && len(line) > 1 && (line[1] == '#' || line[1] == '!') {
-			line = line[1:]
-		}
-		if before, ok := strings.CutSuffix(line, "/"); ok {
-			rule.dirOnly, line = true, before
-		}
-		if line == "" {
-			continue
-		}
-		anchored := strings.Contains(line, "/")
-		expression, err := translate(strings.TrimPrefix(line, "/"))
+		rule := ignoreRule{dir: dir, negate: negate, dirOnly: dirOnly}
+		anchored := strings.Contains(pattern, "/")
+		expression, err := translate(pattern)
 		if err != nil {
 			if warn != nil {
-				warn(number, line, err)
+				warn(number, display, err)
 			}
 			continue
 		}
@@ -288,7 +313,7 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 		}
 		if rule.pattern, err = regexp.Compile(flags + "^" + expression + "$"); err != nil {
 			if warn != nil {
-				warn(number, line, errors.New("invalid glob"))
+				warn(number, display, errors.New("invalid glob"))
 			}
 			continue
 		}
@@ -297,52 +322,139 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 	return rules
 }
 
-// ignoreGlob translates a gitignore glob into a Go regular expression that
+func gitIgnoreGlob(glob string) (string, error) {
+	return ignoreGlob(patternBytes(glob), posixDialect{gitWildmatch: true, shellBracketEscapes: true})
+}
+
+// Git never matches a directory separator with a bracket expression,
+// including a negated class or a range that happens to span '/'.
+func gitIgnoreBracket(glob string, start int, dialect posixDialect) (string, int, error) {
+	class, next, err := posixBracketDialect(glob, start, dialect)
+	if err != nil {
+		return "", 0, err
+	}
+	if strings.HasPrefix(class, "[^") {
+		return "[^/" + class[2:], next, nil
+	}
+	parsed, err := syntax.Parse(class, syntax.Perl)
+	if err != nil {
+		return "", 0, err
+	}
+	if !classContains(parsed, '/') {
+		return class, next, nil
+	}
+	if parsed.Op == syntax.OpLiteral {
+		return "", 0, errors.New("bracket expression matches only a directory separator")
+	}
+	return bracketWithout(parsed.Rune, false, '/'), next, nil
+}
+
+// ignoreGlob translates a gitignore-style glob into a Go regular expression that
 // matches a slash-separated relative path.
-func ignoreGlob(glob string) (string, error) {
-	var out strings.Builder
+func ignoreGlob(glob string, dialect posixDialect) (string, error) {
+	// Git compares the literal prefix of a path pattern before invoking
+	// wildmatch. A run of stars there starts the remaining pattern, even
+	// in e.g. dir/sub**/file. Basename-only rules never span directories.
+	firstMeta := -1
+	if dialect.gitWildmatch && strings.Contains(glob, "/") {
+		glob = strings.TrimPrefix(glob, "/")
+		firstMeta = strings.IndexAny(glob, "\\*?[")
+	}
+	var out bytes.Buffer
+	// Ripgrep supports brace alternatives. Keep them in one expression
+	// so adjacent groups never expand into a product of patterns. Track
+	// output offsets so even an empty nested group can be dropped.
+	const open = "(?:"
+	type group struct{ start, part int }
+	var groups []group
+	branch, prefixEnd := 0, -1
 	for i := 0; i < len(glob); i++ {
 		c := glob[i]
 		switch {
-		case strings.HasPrefix(glob[i:], "**/") && (i == 0 || glob[i-1] == '/'):
-			out.WriteString("(?:.*/)?")
-			i += 2
-		case glob[i:] == "**" && (i == 0 || glob[i-1] == '/'):
-			out.WriteString(".*")
-			i++
 		case c == '*':
-			out.WriteString("[^/]*")
+			start := i
+			for i+1 < len(glob) && glob[i+1] == '*' {
+				i++
+			}
+			boundary := start == branch || start == firstMeta || glob[start-1] == '/'
+			recursive := boundary && (i == start+1 || dialect.gitWildmatch && i > start)
+			rest := glob[i+1:]
+			endBranch := len(groups) > 0 && rest != "" && (rest[0] == ',' || rest[0] == '}')
+			switch {
+			// Inside braces a bare ** is an ordinary wildcard. An
+			// initial **/ absorbs further ** components in the prefix.
+			case recursive && endBranch && start == prefixEnd:
+				continue
+			case recursive && (rest == "" || endBranch && start != branch):
+				out.WriteString(".*")
+			case recursive && strings.HasPrefix(rest, "/"):
+				if start != prefixEnd {
+					out.WriteString("(?:.*/)?")
+				}
+				i++
+				if len(groups) > 0 && (start == branch || start == prefixEnd) {
+					prefixEnd = i + 1
+				}
+			case recursive && dialect.gitWildmatch && strings.HasPrefix(rest, "\\/"):
+				out.WriteString(".*")
+			default:
+				out.WriteString("[^/]*")
+			}
 		case c == '?':
 			out.WriteString("[^/]")
-		case c == '[':
-			end, ok := posixBracketEnd(glob, i)
-			if !ok {
-				out.WriteString(`\[`)
-				continue
-			}
-			body := glob[i+1 : end-1]
-			if strings.HasPrefix(body, "!") {
-				body = "^" + body[1:]
-			}
-			class, _, err := posixBracket("["+body+"]", 0, false)
-			if r, ok := errors.AsType[reversedRange](err); ok {
-				return "", fmt.Errorf("invalid range; '%c' > '%c'", r.low, r.high)
-			}
+		case c == '[' && dialect.gitWildmatch:
+			class, end, err := gitIgnoreBracket(glob, i, dialect)
 			if err != nil {
 				return "", err
 			}
 			out.WriteString(class)
 			i = end - 1
+		case c == '[':
+			end, err := ripgrepClass(&out, glob, i)
+			if err != nil {
+				return "", err
+			}
+			i = end - 1
+		case c == '{' && !dialect.gitWildmatch:
+			out.WriteString(open)
+			groups = append(groups, group{out.Len(), out.Len()})
+			branch = i + 1
+		case c == ',' && len(groups) > 0:
+			g := &groups[len(groups)-1]
+			if out.Len() != g.part {
+				out.WriteByte('|')
+				g.part = out.Len()
+			}
+			branch = i + 1
+		case c == '}' && !dialect.gitWildmatch:
+			if len(groups) == 0 {
+				return "", errors.New("unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)")
+			}
+			g := groups[len(groups)-1]
+			groups = groups[:len(groups)-1]
+			if out.Len() == g.start {
+				out.Truncate(g.start - len(open))
+				continue
+			}
+			if out.Len() == g.part {
+				out.Truncate(g.part - 1) // trailing separator
+			}
+			out.WriteByte(')')
 		case c == '\\' && i+1 < len(glob):
 			i++
 			_, size := utf8.DecodeRuneInString(glob[i:])
 			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
 			i += size - 1
+		case c == '\\':
+			return "", errors.New("dangling '\\'")
 		default:
 			_, size := utf8.DecodeRuneInString(glob[i:])
 			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
 			i += size - 1
 		}
+	}
+	if len(groups) > 0 {
+		return "", errors.New("unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)")
 	}
 	return out.String(), nil
 }

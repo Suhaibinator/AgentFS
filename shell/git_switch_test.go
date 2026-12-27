@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"strings"
 	"testing"
@@ -434,10 +435,20 @@ func TestGitCheckoutGuardsAndAtomicity(t *testing.T) {
 	if err := f.fs.Chdir(f.ctx, "/project/new"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.git("checkout", "v1.0"); err == nil || !strings.Contains(err.Error(), "commit "+gitAbbrev(f.base)+" does not contain the current directory /project/new") {
-		t.Fatalf("checkout without the current directory: %v", err)
+	call := &Call{FS: f.fs, Stdout: io.Discard, Stderr: io.Discard}
+	if err := CheckoutBranch(f.ctx, call, "other"); err == nil || !strings.Contains(err.Error(), "does not contain the current directory /project/new") {
+		t.Fatalf("host checkout without the current directory: %v", err)
 	}
 	f.expectHead("missing directory", onMain)
+	f.failLog = true
+	if _, _, err := f.git("checkout", "v1.0"); err == nil || !strings.Contains(err.Error(), "log unavailable") {
+		t.Fatalf("checkout with failing feedback: %v", err)
+	}
+	f.failLog = false
+	f.expectHead("failed feedback", onMain)
+	if _, ok := f.fs.State.Overlay["/project/new"]; ok {
+		t.Fatal("failed checkout created a private directory")
+	}
 	if err := f.fs.Chdir(f.ctx, "/project"); err != nil {
 		t.Fatal(err)
 	}

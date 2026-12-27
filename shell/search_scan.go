@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"iter"
 	"strconv"
 	"time"
@@ -57,12 +58,24 @@ type searchRun struct {
 	without, multiline, needPositions, countMatches bool
 
 	printedGroup, printedHeading bool
+	wroteOutput                  bool
 	matched, searched            bool
 	outputErr                    error
 }
 
 func (s *searchRun) writeResult(value string) error {
-	s.outputErr = writeText(s.call.Stdout, value)
+	out, buffered := s.call.Stdout.(*bufferedUtilityOutput)
+	switch {
+	case buffered && s.ripgrep:
+		s.outputErr = out.writeRipgrep(value)
+	case buffered && len(value) >= out.Size() && !s.options.flags['o']:
+		// GNU grep writes whole records with fwrite. With -o it writes
+		// the terminator separately, so a final full block stays pending.
+		s.outputErr = writeGNUBlock(out, []byte(value), !s.wroteOutput)
+	default:
+		s.outputErr = writeText(s.call.Stdout, value)
+	}
+	s.wroteOutput = s.wroteOutput || len(value) > 0
 	return s.outputErr
 }
 
@@ -78,7 +91,7 @@ func (s *searchRun) selects(line []byte) bool {
 
 // search reads one input. It returns stopTextSearch when -q has found a
 // match, which ends the whole search.
-func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool) (result error) {
+func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool, stdin io.Reader, shared *redirectFile) (result error) {
 	options, flags := s.options, s.options.flags
 	mode := s.inputMode(explicit)
 	s.searched = true
@@ -170,6 +183,14 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		}
 	}
 	count, selected := 0, 0
+	// GNU grep -m leaves seekable stdin just after the final selected
+	// record, even if it prints more records as trailing context. An
+	// unterminated last record has no delimiter to include in the offset.
+	resumeAfterMatch := func(offset int) {
+		if !s.ripgrep && stdin != nil && selected == options.maxCount {
+			restoreReadAhead(stdin, int64(max(0, len(data)-offset)))
+		}
+	}
 	found := func() (bool, error) {
 		// GNU grep -L reports the ordinary match status. Ripgrep
 		// --files-without-match succeeds when a name was emitted.
@@ -249,6 +270,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		if flags['I'] {
 			return finish()
 		}
+		offset := 0
 		for _, line := range splitSearchLines(data, "\n\x00") {
 			if selected == options.maxCount {
 				break
@@ -256,14 +278,19 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			offset += len(line) + 1
 			if !s.selects(line) {
 				continue
 			}
 			if stop, err := found(); stop || err != nil {
 				return err
 			}
+			resumeAfterMatch(offset)
 			if !flags['c'] {
-				return writeText(s.call.Stderr, fmt.Sprintf("grep: %s: binary file matches\n", name))
+				// The diagnostic replaces a selected group. GNU grep only
+				// writes the separator when the next text group starts.
+				s.printedGroup = true
+				return reportTextOperand(s.call, "grep", fmt.Errorf("%s: binary file matches", name))
 			}
 		}
 		return finish()
@@ -276,17 +303,54 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			around = s.contextLines(ctx, text, header, output)
 			around.json = reportJSON
 		}
+		// A shared stdin may already be partway through the file. Keep
+		// its initial offset before output changes the file size.
+		base := 0
+		input, _ := stdin.(*fileInput)
+		if input != nil {
+			base = int(input.Size()) - len(text)
+		}
+		// A mapped file stays at its original size. With a match limit
+		// on redirected stdin, ripgrep can read its newly published
+		// output while collecting trailing context.
+		follow := s.ripgrep && input != nil && showContext && options.after > 0 &&
+			mode == binaryAsText && !bom && options.encoding.fallback == nil && reportJSON == nil &&
+			!(flags['U'] && options.recordEnd == "\n" && s.patterns[0].hasLineAnchor())
 		offset := 0
-		for i, line := range splitSearchLines(text, options.recordEnd) {
+		for i := 0; ; i++ {
 			if err := ctx.Err(); err != nil {
 				return printed, true, err
 			}
-			start := offset
-			offset += len(line) + 1
-			limited := selected == options.maxCount
-			if limited && around.after == 0 {
+			if follow && selected == options.maxCount && around.after > 0 && input.Len() > 0 &&
+				(offset >= len(text) || bytes.IndexByte(text[offset:], options.recordEnd[0]) < 0) {
+				if offset > len(text) {
+					// The previous read ended without a line terminator.
+					offset = len(text)
+					i--
+				}
+				text = input.file.data[base:]
+				around.data = text
+				_, _ = input.Seek(0, io.SeekEnd)
+			}
+			if offset >= len(text) {
 				break
 			}
+			if shared != nil && selected == options.maxCount {
+				break
+			}
+			limited := selected == options.maxCount
+			if limited && around.after == 0 {
+				// The first short stdin read goes through Rust's 8 KiB
+				// buffer. The next command can still read the remainder.
+				const stdinBuffer = 8192
+				if follow && len(data) > stdinBuffer && offset <= stdinBuffer {
+					_, _ = input.Seek(int64(base+stdinBuffer), io.SeekStart)
+				}
+				break
+			}
+			line, _, _ := bytes.Cut(text[offset:], []byte(options.recordEnd))
+			start := offset
+			offset += len(line) + 1
 			subject := options.subject(line, offset <= len(text))
 			selection := subject
 			if options.crlf && flags['U'] {
@@ -314,6 +378,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				if stop, err := found(); stop || err != nil {
 					return printed, true, err
 				}
+				resumeAfterMatch(offset)
 				if showContext {
 					if err := around.before(ctx, i, start, options.before); err != nil {
 						return printed, true, err
@@ -361,7 +426,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				continue
 			}
 			if s.needPositions {
-				wrote, err := options.printMatches(ctx, s.patterns[0], string(line), header, i, start, s.ripgrep, offset <= len(text), output)
+				wrote, err := s.printLineMatches(ctx, string(line), header, i, start, offset <= len(text), false, output)
 				printed = printed || wrote
 				if err != nil {
 					return printed, true, err
@@ -373,10 +438,28 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			}
 			printed = true
 			terminated := offset <= len(text)
-			body, end := options.lineBody(string(line), terminated, false)
-			if err := output(options.matchPrefix(header, i, -1, start) + body + end); err != nil {
+			record := options.plainLine(string(line), terminated, false)
+			if s.ripgrep {
+				if err := s.writeLine(header, i, -1, start, options.matchSeparator, record, output); err != nil {
+					return printed, true, err
+				}
+				continue
+			}
+			prefix := options.matchPrefix(header, i, -1, start)
+			// GNU grep writes the prefix separately. A prefixed line that just
+			// fills the first block stays buffered until the next write.
+			if _, buffered := s.call.Stdout.(*bufferedUtilityOutput); buffered && prefix != "" {
+				if err := output(prefix); err != nil {
+					return printed, true, err
+				}
+				prefix = ""
+			}
+			if err := output(prefix + record.body + record.end); err != nil {
 				return printed, true, err
 			}
+		}
+		if shared != nil && around.after > 0 && offset <= len(text) {
+			return printed, false, around.follow(ctx, shared, base, offset)
 		}
 		return printed, false, nil
 	}

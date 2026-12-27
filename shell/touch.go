@@ -52,6 +52,15 @@ func touch(ctx context.Context, call *Call) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// GNU touch treats "-" as the open standard output descriptor,
+		// even after --. Only a named regular output has virtual metadata.
+		if name == "-" {
+			output := outputRedirect(call.Stdout)
+			if output == nil || output.file.path == "" {
+				continue
+			}
+			name = output.file.path
+		}
 		// The empty operand names a missing file for touch. It must never
 		// be resolved to the current working directory.
 		if noCreate && name == "" {
@@ -80,7 +89,7 @@ func touch(ctx context.Context, call *Call) error {
 		if noCreate || strings.HasSuffix(name, "/") {
 			action = "setting times of"
 		}
-		if _, err := fmt.Fprintf(call.Stderr, "touch: %s '%s': %s\n", action, name, reason); err != nil {
+		if _, err := fmt.Fprintf(call.Stderr, "touch: %s %s: %s\n", action, call.quotePath(name), reason); err != nil {
 			return err
 		}
 		status = 1

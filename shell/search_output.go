@@ -15,26 +15,70 @@ func (o *textSearch) matchPrefix(header string, line, column, offset int) string
 }
 
 func (o *textSearch) linePrefix(header string, line, column, offset int, separator string) string {
-	header = o.styleHeader(header, separator)
-	if o.flags['n'] {
-		header += o.style(lineStyle, strconv.Itoa(line+1)) + separator
+	if !o.flags['n'] && !(o.column && column >= 0) && !o.flags['b'] {
+		return o.styleHeader(header, separator)
 	}
-	if o.column && column >= 0 {
-		header += o.style(columnStyle, strconv.Itoa(column+1)) + separator
-	}
-	if o.flags['b'] {
-		header += o.style(columnStyle, strconv.Itoa(offset)) + separator
-	}
-	return header
+	fields := o.prefixFields(header, line, column, offset, separator)
+	return strings.Join(fields[:], "")
 }
 
-func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, output func(string) error) (bool, error) {
-	return o.printLineMatches(ctx, pattern, text, header, line, offset, ripgrep, terminated, false, output)
+// Ripgrep writes each field and separator separately. A block can end
+// between any two of them, even in the middle of the prefix.
+func (o *textSearch) prefixFields(header string, line, column, offset int, separator string) (fields [8]string) {
+	if header != "" {
+		fields[0], fields[1] = o.style(pathStyle, header[:len(header)-1]), separator
+		if strings.HasSuffix(header, "\x00") {
+			fields[1] = "\x00"
+		}
+	}
+	if o.flags['n'] {
+		fields[2], fields[3] = o.style(lineStyle, strconv.Itoa(line+1)), separator
+	}
+	if o.column && column >= 0 {
+		fields[4], fields[5] = o.style(columnStyle, strconv.Itoa(column+1)), separator
+	}
+	if o.flags['b'] {
+		fields[6], fields[7] = o.style(columnStyle, strconv.Itoa(offset)), separator
+	}
+	return fields
+}
+
+type searchLine struct {
+	body, notice, end string
+	terminated        bool
+}
+
+func (s *searchRun) writeLine(header string, line, column, offset int, separator string, record searchLine, output func(string) error) error {
+	o := s.options
+	if _, buffered := s.call.Stdout.(*bufferedUtilityOutput); !buffered || !s.ripgrep {
+		return output(o.linePrefix(header, line, column, offset, separator) + record.body + record.notice + record.end)
+	}
+	for _, field := range o.prefixFields(header, line, column, offset, separator) {
+		if field != "" {
+			if err := output(field); err != nil {
+				return err
+			}
+		}
+	}
+	// An existing terminator belongs to the original record. Ripgrep
+	// writes a preview, its omission notice and a generated end separately.
+	if record.terminated {
+		return output(record.body + record.end)
+	}
+	for _, part := range [...]string{record.body, record.notice, record.end} {
+		if part != "" {
+			if err := output(part); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Inverted searches print matches on context lines. In multiline mode
 // the matcher sees the record terminator even though the printer elides it.
-func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated, contextLine bool, output func(string) error) (bool, error) {
+func (s *searchRun) printLineMatches(ctx context.Context, text, header string, line, offset int, terminated, contextLine bool, output func(string) error) (bool, error) {
+	o, pattern, ripgrep := s.options, s.patterns[0], s.ripgrep
 	printed := false
 	separator := o.matchSeparator
 	if contextLine {
@@ -131,7 +175,14 @@ func (o *textSearch) printLineMatches(ctx context.Context, pattern *lineRegexp, 
 		if o.vimgrep && !o.flags['o'] {
 			pos += start
 		}
-		if err := output(o.linePrefix(header, line, start, pos, separator) + body + ending); err != nil {
+		var err error
+		if o.colorMatches() {
+			err = output(o.linePrefix(header, line, start, pos, separator) + body + ending)
+		} else {
+			record := searchLine{body: body, end: ending, terminated: terminated && !o.flags['o']}
+			err = s.writeLine(header, line, start, pos, separator, record, output)
+		}
+		if err != nil {
 			return printed, err
 		}
 		if !o.flags['o'] && !o.vimgrep {
@@ -233,15 +284,15 @@ func (o *textSearch) omission(preview string, contextLine bool, count int) strin
 	return "[Omitted long matching line]"
 }
 
-func (o *textSearch) lineBody(text string, terminated, contextLine bool) (body, ending string) {
+func (o *textSearch) plainLine(text string, terminated, contextLine bool) searchLine {
 	text = o.trimmed(text)
 	if !o.tooLong(text, terminated) {
-		return text, o.lineEnd(terminated, false)
+		return searchLine{body: text, end: o.lineEnd(terminated, false), terminated: terminated}
 	}
 	if o.crlf && terminated {
 		text = strings.TrimSuffix(text, "\r")
 	}
-	return o.omission(o.linePreview(text), contextLine, -1), o.outputEnd()
+	return searchLine{body: o.linePreview(text), notice: o.omission("", contextLine, -1), end: o.outputEnd()}
 }
 
 func (o *textSearch) matchBody(text string, multiline bool) string {

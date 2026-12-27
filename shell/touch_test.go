@@ -36,6 +36,17 @@ func TestTouchVirtualMetadata(t *testing.T) {
 	}
 }
 
+func TestTouchStandardOutput(t *testing.T) {
+	ws := syntaxWorkspace(t)
+	status, out, diag := runScript(t, ws, "{ touch stamp; touch -; } >>a.txt; find a.txt -newer stamp; cat a.txt")
+	if status != 0 || out != "a.txt\nalpha\n" || diag != "" {
+		t.Fatalf("status %d, stdout %q, stderr %q", status, out, diag)
+	}
+	if _, err := ws.Stat(t.Context(), "-"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("literal dash after touch -: %v", err)
+	}
+}
+
 func TestTouchPathErrors(t *testing.T) {
 	workspace := syntaxWorkspace(t)
 	ctx := t.Context()

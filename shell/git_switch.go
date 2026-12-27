@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -117,6 +118,14 @@ func gitHex(s string) bool {
 	return s != "" && strings.Trim(strings.ToLower(s), "0123456789abcdef") == ""
 }
 
+// Both refs/heads/B and heads/B qualify a branch, and likewise for tags.
+func gitQualifiedName(ref, prefix string) (string, bool) {
+	if name, ok := strings.CutPrefix(strings.TrimPrefix(ref, "refs/"), prefix); ok && name != "" {
+		return name, true
+	}
+	return ref, false
+}
+
 // gitRevisionSyntax reports refs that need revision parsing beyond a name.
 func gitRevisionSyntax(ref string) bool {
 	return ref == "@" || ref == "-" || strings.ContainsAny(ref, "~^:") || strings.Contains(ref, "@{") || strings.Contains(ref, "..")
@@ -138,10 +147,7 @@ func (r gitRepo) tagCommit(ctx context.Context, tag string) (string, bool, error
 // Git tries a qualified spelling before interpreting the same string
 // literally. For example, tags/release can also name refs/tags/tags/release.
 func (r gitRepo) tagTarget(ctx context.Context, ref string) (gitTarget, bool, error) {
-	tag, qualified := strings.CutPrefix(ref, "refs/tags/")
-	if !qualified {
-		tag, qualified = strings.CutPrefix(ref, "tags/")
-	}
+	tag, qualified := gitQualifiedName(ref, "tags/")
 	id, ok, err := r.tagCommit(ctx, tag)
 	if err != nil {
 		return gitTarget{}, false, err
@@ -217,17 +223,22 @@ func (r gitRepo) resolveTarget(ctx context.Context, req gitSwitchRequest, ref st
 		if err != nil {
 			return target, false, err
 		}
-		// Git warns when the name is also a tag. The lookup only affects
-		// the warning and a detached label, so a provider error here must
-		// not block switching to a branch that already resolved.
-		_, ambiguous, _ := r.tagCommit(ctx, ref)
+		// Git warns when the name is also a tag or a qualified branch.
+		// These lookups only affect the warning and a detached label.
+		// A provider error must not block an already resolved branch.
+		_, ambiguous, _ := r.tagTarget(ctx, ref)
+		if name, ok := gitQualifiedName(ref, "heads/"); ok && !ambiguous {
+			_, ambiguous, _ = branchCommit(name)
+		}
 		return gitTarget{kind: "branch", commit: id, name: ref, ambiguous: ambiguous}, true, nil
 	}
-	for _, prefix := range []string{"refs/heads/", "heads/"} {
-		if name, ok := strings.CutPrefix(ref, prefix); ok && name != "" {
-			if id, ok, err := branchCommit(name); ok || err != nil {
-				return gitTarget{kind: "qualified", commit: id, name: name}, ok, err
+	if name, ok := gitQualifiedName(ref, "heads/"); ok {
+		if id, ok, err := branchCommit(name); ok || err != nil {
+			if err != nil {
+				return target, false, err
 			}
+			_, ambiguous, _ := r.tagCommit(ctx, ref)
+			return gitTarget{kind: "qualified", commit: id, name: name, ambiguous: ambiguous}, true, nil
 		}
 	}
 	// As in git, refs/tags/X wins over a remote-tracking spelling of X.
@@ -291,8 +302,9 @@ func (r gitRepo) subject(ctx context.Context, commit string) (string, error) {
 	return gitSubject(commits[0].Message), nil
 }
 
-// Only explicit Git commands may carry ignored files to another revision.
-// Host commands such as gh pr checkout require a clean overlay.
+// Only explicit Git commands may carry ignored files or working directories
+// to another revision. Host commands such as gh pr checkout require a clean
+// overlay and a working directory in the target.
 type gitSwitchPolicy uint8
 
 const (
@@ -341,23 +353,23 @@ func (r gitRepo) checkout(ctx context.Context, command string, args []string, po
 		}
 		return r.fatal(1, "error: pathspec '%s' did not match any file(s) known to git. %s\n", ref, gitRefHint)
 	}
+	if target.ambiguous {
+		// Git warns even with --quiet and before refusing a non-branch.
+		if err := r.warnAmbiguous(ref); err != nil {
+			return err
+		}
+	}
 	if command == "switch" && !req.detach && target.kind != "branch" {
 		got := "'" + ref + "'"
 		switch {
+		case target.ambiguous || target.kind == "commit":
+			got = "commit " + got
 		case target.kind == "tag":
 			got = "tag '" + target.name + "'"
-		case target.kind == "commit":
-			got = "commit " + got
 		case target.kind == "qualified" || (target.kind == "head" && target.name != ""):
 			got = "'refs/heads/" + target.name + "'"
 		}
 		return r.fatal(128, "fatal: a branch is expected, got %s\nhint: If you want to detach HEAD at the commit, try again with the --detach option.\n", got)
-	}
-	if target.ambiguous {
-		// Git warns even with --quiet.
-		if err := r.warnAmbiguous(ref); err != nil {
-			return err
-		}
 	}
 	current := r.mount
 	if target.kind == "head" && !req.detach {
@@ -437,35 +449,134 @@ func gitSameHead(current, next vfs.Mount) bool {
 		current.Commit == next.Commit && current.Branch == next.Branch
 }
 
-// canKeepIgnored checks an untracked file against the current ignore rules,
-// then walks the target tree one component at a time. A missing entry makes
-// the path safe. A file, symlink or gitlink anywhere on the path, or a
-// directory at the leaf, would collide with the local file.
-func (r gitRepo) canKeepIgnored(ctx context.Context, next vfs.Mount, ignores *gitIgnores, p string) (bool, error) {
-	if ignored, err := ignores.ignored(ctx, p); err != nil || !ignored {
-		return false, err
+// A directory implied by an ignored file or a working directory would
+// disappear when its last child was removed. Record each missing ancestor
+// explicitly, stopping before the first existing target directory.
+type gitSwitchDirs map[string]bool
+
+func (dirs gitSwitchDirs) add(dir, parent string) {
+	for ; dir != parent && !dirs[dir]; dir = path.Dir(dir) {
+		dirs[dir] = true
 	}
+}
+
+// ignoredSwitchParent checks an untracked file against the current ignore
+// rules before consulting the target tree.
+func (r gitRepo) ignoredSwitchParent(ctx context.Context, next vfs.Mount, ignores *gitIgnores, p string) (string, error) {
+	if ignored, err := ignores.ignored(ctx, p); err != nil || !ignored {
+		return "", err
+	}
+	return r.switchPathParent(ctx, next, p)
+}
+
+// switchPathParent returns the nearest existing directory above a path
+// that can be kept in the same repository. An empty result means the path
+// would cover a target entry or descend through a file, symlink or gitlink.
+func (r gitRepo) switchPathParent(ctx context.Context, next vfs.Mount, p string) (string, error) {
 	dir := ""
 	for part := range strings.SplitSeq(r.relative(p), "/") {
 		entry, found, err := scm.LookupEntry(ctx, r.provider, next.Repository, next.Commit, dir, part)
 		if err != nil {
-			return false, err
+			return "", err
 		}
 		if !found {
-			return true, nil
+			return path.Join(r.root, dir), nil
 		}
 		if !entry.Mode.IsDir() {
-			return false, nil
+			return "", nil
 		}
 		dir = path.Join(dir, part)
 	}
-	return false, nil
+	return "", nil
+}
+
+// Git leaves the working directory in place when a switch removes its last
+// tracked file. In an explicit same-repository switch we can keep it as a
+// private directory. Host checkouts require it to exist in the target tree.
+// Check the invoking shell and every suspended shell before changing state.
+func (r gitRepo) switchWorkingDirs(ctx context.Context, next vfs.Mount, allowPrivate bool, private gitSwitchDirs) error {
+	dirs := []string{r.call.FS.State.Cwd}
+	if shell := r.call.shell; shell != nil {
+		for cwd := range shell.savedCwds {
+			dirs = append(dirs, *cwd)
+		}
+		slices.Sort(dirs)
+	}
+	provider := r.provider
+	if next.Provider != r.mount.Provider {
+		provider = r.call.FS.Provider(next.Provider)
+		if provider == nil {
+			return fmt.Errorf("Git provider %q unavailable", next.Provider)
+		}
+	}
+	for _, dir := range slices.Compact(dirs) {
+		// The virtual device directory is independent of a root mount.
+		if dir == r.root || !gitWithin(dir, r.root) || dir == path.Dir(vfs.NullDevice) {
+			continue
+		}
+		_, err := provider.ReadDir(ctx, next.Repository, next.Commit, r.relative(dir))
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if allowPrivate && !gitWithin(dir, path.Dir(vfs.NullDevice)) {
+			parent, err := r.switchPathParent(ctx, next, dir)
+			if err != nil {
+				return err
+			}
+			if parent != "" {
+				private.add(dir, parent)
+				continue
+			}
+		}
+		if next.Branch != "" {
+			return fmt.Errorf("branch %q does not contain the current directory %s", next.Branch, dir)
+		}
+		return fmt.Errorf("commit %s does not contain the current directory %s", gitAbbrev(next.Commit), dir)
+	}
+	return nil
+}
+
+// A checkout replaces changed entries. Descriptors for those entries keep
+// their old bytes, while descriptors for unchanged paths remain attached.
+// Collect the changes before the switch so a failed checkout affects none.
+func (r gitRepo) replacedOpenFiles(ctx context.Context, next vfs.Mount, keep map[string]bool) ([]string, error) {
+	sameRepo := r.mount.Provider == next.Provider && r.mount.Repository == next.Repository
+	if r.call.shell == nil || sameRepo && r.mount.Commit == next.Commit {
+		return nil, nil
+	}
+	target := r
+	target.mount = next
+	var replaced []string
+	for p := range r.call.shell.files {
+		if keep[p] || !r.owns(p) {
+			continue
+		}
+		if !sameRepo {
+			replaced = append(replaced, p)
+			continue
+		}
+		old, err := r.base(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		file, err := target.localFile(ctx, nil, p)
+		if err != nil {
+			return nil, err
+		}
+		if gitChange(old, file) != ' ' {
+			replaced = append(replaced, p)
+		}
+	}
+	return replaced, nil
 }
 
 // switchMount moves the mount's HEAD to next if no working changes, staged
 // changes or unpublished commits would be lost. Only ignored untracked files
 // can be kept, within the same repository and after checking the target tree.
-// The current directory must still exist in next. ready runs
+// All active working directories must remain usable. ready runs
 // after those checks and before any change, and its error leaves the state
 // untouched. When next leaves HEAD where it is, nothing changes. switchMount
 // never writes output.
@@ -481,11 +592,34 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 		return fmt.Errorf("checkout requires an empty index and no unpublished commits")
 	}
 	var ignores *gitIgnores
-	if policy == gitKeepIgnored && next.Provider == r.mount.Provider && next.Repository == r.mount.Repository {
+	allowPrivate := policy == gitKeepIgnored && next.Provider == r.mount.Provider && next.Repository == r.mount.Repository
+	if allowPrivate {
 		ignores = r.ignores()
 	}
 	keep := make(map[string]bool)
+	privateDirs := make(gitSwitchDirs)
 	for _, p := range gitPaths(r.candidates(r.root)) {
+		// A private directory may be empty or no longer be the cwd.
+		// It yields to an incoming tracked entry. A directory replacing
+		// a tracked file must still go through the dirty-file check.
+		if allowPrivate && state.Overlay[p].Kind == vfs.Dir {
+			entry, err := r.call.FS.BaseStat(ctx, p)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				parent, err := r.switchPathParent(ctx, next, p)
+				if err != nil {
+					return err
+				}
+				if parent != "" {
+					privateDirs.add(p, parent)
+				}
+				continue
+			case err != nil:
+				return err
+			case entry.Mode.IsDir():
+				continue
+			}
+		}
 		base, index, work, err := r.files(ctx, p)
 		if err != nil {
 			return err
@@ -493,16 +627,17 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 		if gitChange(base, index) == ' ' && gitChange(index, work) == ' ' {
 			continue
 		}
-		safe := false
+		parent := ""
 		if ignores != nil && !base.found && !index.found && work.found && state.Overlay[p].Kind == vfs.File {
-			safe, err = r.canKeepIgnored(ctx, next, ignores, p)
+			parent, err = r.ignoredSwitchParent(ctx, next, ignores, p)
 			if err != nil {
 				return err
 			}
 		}
-		if !safe {
+		if parent == "" {
 			return fmt.Errorf("checkout would overwrite local changes: %s", r.relative(p))
 		}
+		privateDirs.add(path.Dir(p), parent)
 		// Retain private parent directories and their modification times.
 		for name := p; !keep[name]; name = path.Dir(name) {
 			keep[name] = true
@@ -511,23 +646,13 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 			}
 		}
 	}
-	if state.Cwd != r.root && gitWithin(state.Cwd, r.root) {
-		provider := r.provider
-		if next.Provider != r.mount.Provider {
-			provider = r.call.FS.Provider(next.Provider)
-			if provider == nil {
-				return fmt.Errorf("Git provider %q unavailable", next.Provider)
-			}
-		}
-		if _, err := provider.ReadDir(ctx, next.Repository, next.Commit, r.relative(state.Cwd)); err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-			if next.Branch != "" {
-				return fmt.Errorf("branch %q does not contain the current directory %s", next.Branch, state.Cwd)
-			}
-			return fmt.Errorf("commit %s does not contain the current directory %s", gitAbbrev(next.Commit), state.Cwd)
-		}
+	if err := r.switchWorkingDirs(ctx, next, allowPrivate, privateDirs); err != nil {
+		return err
+	}
+	maps.Copy(keep, privateDirs)
+	replaced, err := r.replacedOpenFiles(ctx, next, keep)
+	if err != nil {
+		return err
 	}
 	if ready != nil {
 		if err := ready(ctx); err != nil {
@@ -538,6 +663,9 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 		return err
 	}
 	state.Mounts[r.root] = next
+	for _, p := range replaced {
+		r.call.shell.files.unlink(p)
+	}
 	for p, node := range state.Overlay {
 		if r.owns(p) && (!keep[p] || node.Kind == vfs.Delete) {
 			delete(state.Overlay, p)
@@ -546,6 +674,11 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 	for p := range state.Modified {
 		if r.owns(p) && !keep[p] {
 			delete(state.Modified, p)
+		}
+	}
+	for dir := range privateDirs {
+		if state.Overlay[dir].Kind != vfs.Dir {
+			state.Overlay[dir] = vfs.Node{Kind: vfs.Dir, Mode: fs.ModeDir | 0755}
 		}
 	}
 	return nil

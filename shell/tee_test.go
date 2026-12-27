@@ -7,7 +7,9 @@ import (
 	"io"
 	"io/fs"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
 )
 
 func TestTeeDestinations(t *testing.T) {
@@ -61,6 +63,74 @@ func TestTeeLimitsAndEarlyReader(t *testing.T) {
 	}
 }
 
+func TestTeeReadFailureKeepsForwardedBytes(t *testing.T) {
+	for _, script := range []string{"tee saved", "tee -a a.txt saved"} {
+		t.Run(script, func(t *testing.T) {
+			ws := syntaxWorkspace(t)
+			engine := New()
+			engine.Stdin = func(string, io.Writer) io.Reader {
+				return io.MultiReader(strings.NewReader("partial\n"), iotest.ErrReader(syscall.EIO))
+			}
+			var out, diag strings.Builder
+			code, err := engine.Run(t.Context(), ws, script, &out, &diag)
+			if err != nil || code != 1 || out.String() != "partial\n" || diag.String() != "tee: read error: Input/output error\n" {
+				t.Errorf("tee = %d, %v, stdout %q, stderr %q", code, err, out.String(), diag.String())
+			}
+			original := "alpha\n"
+			if strings.HasPrefix(script, "tee -a") {
+				original += "partial\n"
+			}
+			for name, want := range map[string]string{"saved": "partial\n", "a.txt": original} {
+				if data, err := ws.ReadFile(t.Context(), name); err != nil || string(data) != want {
+					t.Errorf("%s = %q, %v, want %q", name, data, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestTeePendingGitEdits(t *testing.T) {
+	// Fill the pipe so the reader runs between tee's first and last blocks.
+	for _, tc := range []struct {
+		command, status, diagnostic string
+	}{
+		{"git switch -q --detach v1.0", " M file.txt\n", "git: checkout would overwrite local changes: file.txt\n"},
+		{"git add file.txt", "MM file.txt\n", ""},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			f := newSwitchFixture(t)
+			script := "seq 1 20000 | tee -a file.txt | { read -r line; " + tc.command + "; cat >/dev/null; }; head -n 2 file.txt; tail -n 1 file.txt; git status --short"
+			code, out, diag := runScript(t, f.fs, script)
+			if code != 0 || out != "second\n1\n20000\n"+tc.status || f.mount().Branch != "main" {
+				t.Fatalf("status %d, stdout %q, stderr %q, branch %q", code, out, diag, f.mount().Branch)
+			}
+			if diag != tc.diagnostic {
+				t.Fatalf("unexpected stderr %q", diag)
+			}
+		})
+	}
+}
+
+func TestTeeIndependentAppends(t *testing.T) {
+	ws := syntaxWorkspace(t)
+	script := "seq 1 20000 | tee -a first second | { read -r line; echo private >>first; cat >/dev/null; }"
+	if code, out, diag := runScript(t, ws, script); code != 0 || out != "" || diag != "" {
+		t.Fatalf("status %d, stdout %q, stderr %q", code, out, diag)
+	}
+	first, err := ws.ReadFile(t.Context(), "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ws.ReadFile(t.Context(), "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra := []byte("private\n")
+	if bytes.Count(first, extra) != 1 || !bytes.Equal(bytes.Replace(first, extra, nil, 1), second) {
+		t.Fatal("a separate append did not stay in its own file")
+	}
+}
+
 func TestTeeCancelsBeforeOpening(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -75,20 +145,32 @@ func TestTeeCancelsBeforeOpening(t *testing.T) {
 }
 
 func TestTeeAppendBudget(t *testing.T) {
-	input := bytes.Repeat([]byte("A"), teeBlockSize)
-	input = append(input, 'B')
-	limit := 1 + len(input)*2
-	remaining := limit
-	got, err := teeAppend([]byte("x"), input, 2, limit, &remaining)
+	block := bytes.Repeat([]byte("A"), teeBlockSize)
+	limit := 1 + (len(block)+1)*2
+	output := teeOutput{
+		ctx: t.Context(), input: &limitedBuffer{limit: limit}, remaining: limit,
+		fail: func(_ string, err error) error { return err },
+	}
+	target := func(previous string, copies int) teeTarget {
+		file := &redirectFile{limit: limit, data: []byte(previous)}
+		return teeTarget{redirectWriter: redirectWriter{file: file, append: true}, copies: copies}
+	}
+	output.targets = []teeTarget{target("x", 2), target("", 1)}
+	if _, err := output.Write(block); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := output.Write([]byte("B")); err != nil {
+		t.Fatal(err)
+	}
 	want := "x" + strings.Repeat("A", teeBlockSize*2) + "BB"
-	if err != nil || string(got) != want || remaining != 0 {
-		t.Fatalf("repeated destination: %d bytes, %d left, %v", len(got), remaining, err)
+	if got := output.targets[0].file.data; string(got) != want || output.remaining != 0 {
+		t.Fatalf("repeated destination: %d bytes, %d left", len(got), output.remaining)
 	}
-	if _, err := teeAppend([]byte("y"), input, 1, limit, &remaining); !errors.Is(err, ErrIntermediateLimit) {
+	if got := output.targets[1].file; got.shared != output.input || !bytes.Equal(got.data, output.input.Bytes()) {
+		t.Fatal("empty destination did not share input")
+	}
+	extra := target("y", 1)
+	if err := extra.writeBlock(&output, block); !errors.Is(err, ErrIntermediateLimit) {
 		t.Fatalf("combined appends exceeded budget: %v", err)
-	}
-	got, err = teeAppend(nil, input, 1, limit, &remaining)
-	if err != nil || !bytes.Equal(got, input) || remaining != 0 {
-		t.Fatalf("shared input: %d bytes, %d left, %v", len(got), remaining, err)
 	}
 }

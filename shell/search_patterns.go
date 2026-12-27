@@ -34,7 +34,9 @@ func (o *textSearch) loadPatterns(ctx context.Context, c *Call, rg bool) (patter
 				return nil, false, errors.New("error reading -f/--file from stdin: stdin has already been consumed")
 			}
 			usedStdin = true
-			name = "<stdin>"
+			if rg {
+				name = "<stdin>"
+			}
 			if c.Stdin != nil {
 				data, err = io.ReadAll(io.LimitReader(textContextReader{ctx, c.Stdin}, int64(budget)+1))
 			}
@@ -159,7 +161,7 @@ func (options *textSearch) compilePatterns(c *Call, rawPatterns []string, ripgre
 			if ripgrep && !options.byteMode {
 				word = ripgrepWordClass
 			} else if !ripgrep && utf8Locale {
-				word = `\p{L}\p{Nd}_`
+				word = shellGlobClass("word", true)
 			}
 			delimiter := "[^" + word + "]"
 			pattern = "(?:^|" + delimiter + ")(?:" + pattern + ")(?:$|" + delimiter + ")"

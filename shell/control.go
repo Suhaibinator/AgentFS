@@ -98,10 +98,21 @@ func isShellFlow(err error) bool {
 func (r *runner) subshell() (*runner, func()) {
 	state := r.fsys.State
 	cwd, env, functions := state.Cwd, state.Env, state.Functions
+	r.savedCwds[&cwd] = savedWorkingDir{r, env}
 	state.Env, state.Functions = maps.Clone(env), maps.Clone(functions)
 	child := *r
 	child.locals = maps.Clone(r.locals)
-	return &child, func() { state.Cwd, state.Env, state.Functions = cwd, env, functions }
+	st := r.budget.running
+	if st != nil {
+		st.shell = &child
+	}
+	return &child, func() {
+		delete(r.savedCwds, &cwd)
+		if st != nil {
+			st.shell = r
+		}
+		state.Cwd, state.Env, state.Functions = cwd, env, functions
+	}
 }
 
 // checkUtility checks the target of timeout or xargs before invocation.
@@ -144,6 +155,14 @@ func (c *Call) invokeUtility(ctx context.Context, args []string) (int, error) {
 	}
 	call := *c
 	call.shell, call.Args = child, args
+	// find flushes before -exec. Its child inherits the descriptor and
+	// manages its own output buffering.
+	if out, ok := call.Stdout.(*bufferedUtilityOutput); ok {
+		if err := out.Flush(); err != nil {
+			return 1, err
+		}
+		call.Stdout = out.dst
+	}
 	return subshellStatus(child.engine.invoke(ctx, &call))
 }
 
@@ -176,7 +195,7 @@ func isLimitError(err error) bool {
 
 func (r *runner) expansion(call *Call) expansion {
 	return expansion{
-		fs: r.fsys, status: call.status, nounset: r.nounset, positionals: r.positionals,
+		fs: r.fsys, status: call.status, nounset: r.nounset, positionals: r.positionals, localPWD: r.localPWD,
 		step: r.budget.take,
 		substitute: func(ctx context.Context, body []pipeline, status int, assigned map[string]string) (string, int, error) {
 			if err := r.budget.take(ctx); err != nil {
@@ -194,7 +213,7 @@ func (r *runner) expansion(call *Call) expansion {
 			buffer := &limitedBuffer{limit: r.limit}
 			io := call.streams()
 			io.stdout = &checkedWriter{writer: buffer, budget: r.budget}
-			code, err := child.list(ctx, body, io, status, false)
+			code, err := child.list(ctx, body, io, status, call.ignoreErrexit)
 			code, err = subshellStatus(code, err)
 			return buffer.String(), code, errors.Join(err, io.stdout.err, writeFailure(io.stderr))
 		},
@@ -376,20 +395,23 @@ func (r *runner) invoke(ctx context.Context, call *Call, ignoreErrexit bool) (in
 	positionals, loopDepth, inFunction := r.positionals, r.loopDepth, r.inFunction
 	defer func() { r.positionals, r.loopDepth, r.inFunction = positionals, loopDepth, inFunction }()
 	r.positionals, r.loopDepth, r.inFunction = call.Args[1:], 0, true
-	outerLocals, outerAssignments := r.locals, r.functionAssignments
+	outerLocals, outerAssignments, outerPWD := r.locals, r.functionAssignments, r.localPWD
 	r.locals = make(map[string]savedVariable)
 	// An uninitialized local can inherit a temporary assignment from
 	// any active caller. Keep each function frame's set independent.
 	if len(call.temporaryAssignments) > 0 {
 		r.functionAssignments = call.temporaryAssignments
+		if _, prefixed := call.temporaryAssignments["PWD"]; prefixed {
+			r.localPWD = true
+		}
 		if len(outerAssignments) > 0 {
 			r.functionAssignments = maps.Clone(outerAssignments)
 			maps.Copy(r.functionAssignments, call.temporaryAssignments)
 		}
 	}
 	defer func() {
-		restoreVariables(r.fsys.State.Env, r.locals)
-		r.locals, r.functionAssignments = outerLocals, outerAssignments
+		r.restoreVariables(r.locals)
+		r.locals, r.functionAssignments, r.localPWD = outerLocals, outerAssignments, outerPWD
 	}()
 	frame := *call
 	frame.Args = nil

@@ -55,7 +55,7 @@ func TestShellSyntax(t *testing.T) {
 		{"overridden input", "cat <a.txt <b.txt"},
 		{"input overrides pipeline", "echo piped 2>/dev/null | cat <a.txt"},
 		{"output overrides pipeline", "echo data >out | cat; cat out"},
-		{"redirect unquoted spaced expansion", "AFS_PATH='two words'; cat <$AFS_PATH"},
+		{"redirect unquoted spaced expansion with empty IFS", "AFS_PATH='two words'; IFS=; cat <$AFS_PATH"},
 		{"redirect quoted spaced expansion", "AFS_PATH='two words'; cat <\"$AFS_PATH\""},
 		{"redirect literal wildcard path", "echo here >'*.out'; cat <*.out"},
 		{"output truncates already open input", "cat <a.txt >a.txt; cat a.txt"},
@@ -117,7 +117,7 @@ func TestShellSyntaxBoundaries(t *testing.T) {
 		{"quoted empty forces a field before ifs", "IFS=:; AFS_WORD=:value; echo left \"\"$AFS_WORD right"},
 		{"output redirection keeps earlier file effect", "echo old >out; cat >out <missing || echo recovered; cat out"},
 		{"input redirection failure skips later output", "echo old >out; cat <missing >out || echo recovered; cat out"},
-		{"noninteractive redirect does not expand globs", "echo literal >'*.txt'; cat <*.txt"},
+		{"quoted redirect does not expand globs", "echo literal >'*.txt'; cat <'*.txt'"},
 		{"redirect word expands before temporary environment", "AFS_PATH=a.txt; AFS_PATH=b.txt cat <$AFS_PATH"},
 		{"heredoc delimiter can contain literal braces", "AFS_END=END; cat <<${AFS_END}\nvalue=$AFS_END\n${AFS_END}\n"},
 		{"quoted heredoc keeps leading tab when no dash", "cat <<'END'\n\t$AFS_UNSET\nEND\n"},
@@ -135,7 +135,7 @@ func TestShellSyntaxWorkflows(t *testing.T) {
 	tests := []struct {
 		name, script string
 	}{
-		{"search sorted data and append summary", "AFS_LOG='two words'; grep '^alpha' a.txt | sort | uniq >$AFS_LOG && echo done >>$AFS_LOG; cat <\"$AFS_LOG\""},
+		{"search sorted data and append summary", `AFS_LOG='two words'; grep '^alpha' a.txt | sort | uniq >"$AFS_LOG" && echo done >>"$AFS_LOG"; cat <"$AFS_LOG"`},
 		{"search alternate on failure", "grep '^missing' a.txt >out || grep '^beta' a.txt >out; head -n 1 <out"},
 		{"write from one directory and read from another", "cd dir && cat a.txt | head -n 1 >out; cd sub && cat ../out"},
 		{"pipeline cd does not affect relative redirection", "cd dir | cat >out; cat a.txt out"},
@@ -145,7 +145,7 @@ func TestShellSyntaxWorkflows(t *testing.T) {
 		{"assignment before shell word splitting", "IFS=:; AFS_INPUTS=a.txt:b.txt; IFS= cat $AFS_INPUTS"},
 		{"filename expansion after field splitting", "IFS=:; AFS_INPUTS='[a-b].txt:dir/*.txt'; cat $AFS_INPUTS"},
 		{"empty expansion can leave a redirect-only command", "echo old >out; $AFS_UNSET >out && cat out"},
-		{"here-document body assigned to spaced redirect", "AFS_LOG='two words'; AFS_WORD='one   two'; cat <<BODY >$AFS_LOG\n$AFS_WORD\nBODY\ncat <\"$AFS_LOG\""},
+		{"here-document body assigned to spaced redirect", "AFS_LOG='two words'; AFS_WORD='one   two'; cat <<BODY >\"$AFS_LOG\"\n$AFS_WORD\nBODY\ncat <\"$AFS_LOG\""},
 		{"condition skips its here-document and output", "false && cat <<BODY >out\nbody\nBODY\necho recovered"},
 		{"multiple pipeline stages with here-documents", "cat <<LEFT 2>/dev/null | cat <<RIGHT | head -n 1\nleft\nLEFT\nright\nRIGHT\n"},
 		{"read after output truncation", "cat >a.txt <a.txt; cat a.txt"},

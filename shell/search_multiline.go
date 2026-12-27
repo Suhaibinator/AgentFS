@@ -33,6 +33,17 @@ func (m *lineRegexp) needsWholeInput(terminator rune) bool {
 	return false
 }
 
+// In multiline mode ripgrep buffers the whole LF stream for line
+// anchors, even when the matcher can count one record at a time.
+func (m *lineRegexp) hasLineAnchor() bool {
+	for _, inst := range m.prog.Inst {
+		if inst.Op == syntax.InstEmptyWidth && syntax.EmptyOp(inst.Arg)&(syntax.EmptyBeginLine|syntax.EmptyEndLine) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // An inverted multiline search skips to the next record after the
 // first match. A second match on the same line must not exclude more
 // lines, even if it would extend beyond the end of the first match.
@@ -298,7 +309,8 @@ func (s *searchRun) searchMultiline(ctx context.Context, data []byte, header str
 			}
 			groupEnd = offset
 		} else if selected && !summary && !vim && (!flags['o'] || flags['v']) {
-			body, ending := o.lineBody(raw, terminated, false)
+			record := o.plainLine(raw, terminated, false)
+			body, ending := record.body+record.notice, record.end
 			if (s.needPositions || stats != nil) && !flags['v'] {
 				body, ending = o.trimmed(lineText), o.outputEnd()
 			}

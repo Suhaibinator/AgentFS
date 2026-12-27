@@ -287,6 +287,11 @@ func (p *astAdapter) validateArithmetic(x syntax.ArithmExpr, depth int, ternaryB
 			switch part := n.Parts[0].(type) {
 			case *syntax.Lit:
 				v := part.Value
+				// Bash accepts a bare hexadecimal prefix as zero, as does
+				// decimalArithmetic for variable and [[ ]] operands.
+				if v == "0x" || v == "0X" {
+					part.Value = "0"
+				}
 				if validName(v) || len(v) > 0 && v[0] >= '0' && v[0] <= '9' {
 					return nil
 				}

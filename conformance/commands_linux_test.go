@@ -96,11 +96,35 @@ func TestLinuxCacheReadDenied(t *testing.T) {
 	}
 }
 
-// Unlike ripgrep, Git silently skips an invalid range. A valid rule on
-// another line still applies, including to a path containing a newline.
+// Unlike ripgrep, Git keeps the first endpoint of a reversed range and
+// continues matching the other members of the class without a diagnostic.
 func TestLinuxCacheGitIgnore(t *testing.T) {
 	for _, script := range []string{
-		"printf '[z-a].txt\\n*.log\\n' >.gitignore; touch new.txt omit.log; git status --short; git add -A; git status --short",
+		"printf '[z-a].txt\\n*.log\\n' >.gitignore; touch new.txt z.txt y.txt omit.log; git status --short; git add -A; git status --short",
+		"echo '[0-2z-ac].out' >.gitignore; touch 1.out z.out a.out c.out; git status --short; git add -A; git status --short",
+		"echo '[!z-a].out' >.gitignore; touch z.out a.out y.out; git status --short; git add -A; git status --short",
+		"echo '[!]].out' >.gitignore; touch '].out' z.out; git add -A; git status --short",
+		"echo '[[:digit:]-z].out' >.gitignore; touch -- -.out 7.out k.out z.out; git add -A; git status --short",
+		"echo '[![:digit:]-z].out' >.gitignore; touch -- -.out 7.out k.out z.out; git add -A; git status --short",
+		"echo '[[:digit:]-a-c].out' >.gitignore; touch -- -.out 7.out b.out z.out; git add -A; git status --short",
+		"echo '[a-[:digit:]].out' >.gitignore; touch -- -.out 7.out a.out z.out; git add -A; git status --short",
+		"echo '[\\]].out' >.gitignore; touch '].out' z.out; git add -A; git status --short",
+		"echo '[a\\-z].out' >.gitignore; touch -- -.out a.out b.out z.out; git add -A; git status --short",
+		"echo '[a.out' >.gitignore; touch '[a.out' a.out; git add -A; git status --short",
+		"echo '[[=a=]].out' >.gitignore; touch 'a].out' a.out; git add -A; git status --short",
+		"echo 'one\\  ' >.gitignore; echo 'two\\\\  ' >>.gitignore; echo 'three\\\\\\  ' >>.gitignore; touch one 'one ' 'two\\' 'two\\ ' 'three\\' 'three\\ '; git add -A; git status --short",
+		"echo 'tail\\' >.gitignore; touch tail 'tail\\'; git add -A; git status --short",
+		"echo 'dir/***/hit' >.gitignore; mkdir -p dir/a/b; touch dir/hit dir/a/hit dir/a/b/hit dir/miss; git add -A; git status --short",
+		"echo 'dir/**\\/hit' >.gitignore; mkdir -p dir/a/b; touch dir/hit dir/a/hit dir/a/b/hit; git add -A; git status --short",
+		"echo 'dir/sub**/hit' >.gitignore; mkdir -p dir/sub/a; touch dir/subhit dir/sub/hit dir/sub/a/hit; git add -A; git status --short",
+		"echo 'd?r/sub**/hit' >.gitignore; mkdir -p dir/sub/a; touch dir/subhit dir/sub/hit dir/sub/a/hit; git add -A; git status --short",
+		`echo '\#**/*.txt' >.gitignore; mkdir -p '#src/sub'; touch '#notes.txt' '#src/x.txt' '#src/sub/x.txt'; git add -A; git status --short`,
+		`echo '\!**/*.txt' >.gitignore; mkdir -p '!src/sub'; touch '!notes.txt' '!src/x.txt' '!src/sub/x.txt'; git add -A; git status --short`,
+		`echo '/#**/*.txt' >.gitignore; mkdir -p '#src/sub'; touch '#notes.txt' '#src/x.txt' '#src/sub/x.txt'; git add -A; git status --short`,
+		"printf 'dir[!x]one\\ndir[.-0]two\\ndir[[:punct:]]three\\ndir[/]four\\n' >.gitignore; touch dir/one dir/two dir/three dir/four dir.one dir0two dir.three; git add -A; git status --short",
+		"printf '?.out\\n??.tmp\\né.log\\n' >.gitignore; touch é.out x.out é.tmp x.tmp é.log; git status --short; git add -A; git status --short",
+		"mkdir é; echo '[!x].out' >é/.gitignore; touch é/é.out é/y.out é/x.out; git add -A; git status --short",
+		"echo '[é].out' >.gitignore; touch é.out; git add -A; git status --short",
 		"echo 'out/**' >.gitignore; mkdir out; echo alpha >'out/one\ntwo'; git add -A; git status --short",
 	} {
 		t.Run(script, func(t *testing.T) {

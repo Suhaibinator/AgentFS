@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"path"
 	"slices"
 	"sort"
 	"strconv"
@@ -146,6 +147,15 @@ func (r gitRepo) candidates(scopes ...string) map[string]vfs.Node {
 	for p := range r.call.FS.State.Overlay {
 		if p != r.root && r.owns(p) {
 			paths[p] = vfs.Node{}
+		}
+	}
+	// Appending to a tracked file need not have created an overlay
+	// entry yet. Git still sees the bytes written before this command.
+	if shell := r.call.shell; shell != nil {
+		for p, file := range shell.files {
+			if file.dirty && r.owns(p) {
+				paths[p] = vfs.Node{}
+			}
 		}
 	}
 	for p := range paths {
@@ -446,13 +456,12 @@ func (r gitRepo) untrackedEntries(ctx context.Context, files []string) ([]string
 	var entries []string
 	for _, p := range files {
 		entry := p
-		for dir := r.root; ; {
-			rest := strings.TrimPrefix(p, dir+"/")
-			first, _, nested := strings.Cut(rest, "/")
+		for dir, rest := r.root, r.relative(p); ; {
+			first, tail, nested := strings.Cut(rest, "/")
 			if !nested {
 				break
 			}
-			dir = dir + "/" + first
+			dir, rest = path.Join(dir, first), tail
 			inside, err := tracked.under(ctx, dir)
 			if err != nil {
 				return nil, err
@@ -918,8 +927,10 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 		case arg == "--oneline":
 			oneLine = true
 			continue
+		case arg == "--" && len(args) == 0:
+			continue
 		case arg == "-n" || arg == "--max-count":
-			if len(args) == 0 {
+			if len(args) == 0 || args[0] == "--" {
 				if arg == "-n" {
 					return r.fatal(128, "error: -n requires an argument\n")
 				}
@@ -935,8 +946,9 @@ func (r gitRepo) log(ctx context.Context, args []string) error {
 		default:
 			return fmt.Errorf("unsupported git log argument %q. %s", arg, gitLogUsage)
 		}
-		// Git accepts any negative signed count as unlimited history.
-		count, err := strconv.ParseInt(arg, 10, 32)
+		// Git's decimal parser skips leading C whitespace and requires
+		// the rest to be an integer. Any negative count is unlimited.
+		count, err := strconv.ParseInt(strings.TrimLeft(arg, " \t\n\v\f\r"), 10, 32)
 		if err != nil {
 			return r.fatal(128, "fatal: '%s': not an integer\n", arg)
 		}

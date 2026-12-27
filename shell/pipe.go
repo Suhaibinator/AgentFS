@@ -334,6 +334,7 @@ type stage struct {
 
 	// The stage's shell state while another stage runs. A stage is a
 	// subshell: it has its own directory, variables and functions.
+	shell     *runner // the innermost subshell running in this stage
 	cwd       string
 	env       map[string]string
 	functions map[string][]byte
@@ -380,12 +381,14 @@ func (r *runner) stream(ctx context.Context, commands []simpleCommand, io stream
 		r: r, ctx: ctx, commands: commands, io: io, status: status, ignoreErrexit: ignoreErrexit,
 		outer: r.budget.running, cwd: state.Cwd, env: state.Env, functions: state.Functions,
 	}
+	r.savedCwds[&run.cwd] = savedWorkingDir{r, run.env}
+	defer delete(r.savedCwds, &run.cwd)
 	capacity := r.pipeCapacity(len(commands))
 	run.stages = make([]*stage, len(commands))
 	for i := range commands {
 		st := &stage{
 			run: run, index: i, resume: make(chan struct{}), events: make(chan stageEvent),
-			cwd: run.cwd, env: run.env, functions: run.functions,
+			env: run.env, functions: run.functions,
 		}
 		if i > 0 {
 			st.in = run.stages[i-1].out
@@ -564,6 +567,12 @@ func (run *pipelineRun) finish(st *stage) {
 // shell state, and this shell's state returns when it stops.
 func (run *pipelineRun) switchTo(st *stage) stageEvent {
 	budget, state := run.r.budget, run.r.fsys.State
+	if st.started {
+		delete(run.r.savedCwds, &st.cwd)
+	} else {
+		// An earlier stage may have moved the invoking shell's directory.
+		st.cwd = run.cwd
+	}
 	state.Cwd, state.Env, state.Functions = st.cwd, st.env, st.functions
 	budget.running, st.slice = st, budget.used
 	st.wait, st.waitPipe = waitNone, nil
@@ -577,6 +586,9 @@ func (run *pipelineRun) switchTo(st *stage) stageEvent {
 	event := <-st.events
 	budget.running = run.outer
 	st.cwd, st.env, st.functions = state.Cwd, state.Env, state.Functions
+	if !event.done {
+		run.r.savedCwds[&st.cwd] = savedWorkingDir{st.shell, st.env}
+	}
 	state.Cwd, state.Env, state.Functions = run.cwd, run.env, run.functions
 	return event
 }
@@ -601,15 +613,16 @@ func (st *stage) execute() (int, error) {
 	}
 	budget.stages++
 	defer func() { budget.stages-- }()
-	if err := budget.take(st.ctx); err != nil {
-		return 1, err
-	}
 	// The scheduler restores the invoking shell's state when the stage
 	// stops, so the stage only has to take its own copy.
 	state := r.fsys.State
 	state.Env, state.Functions = maps.Clone(state.Env), maps.Clone(state.Functions)
 	child := *r
 	child.locals = maps.Clone(r.locals)
+	st.shell = &child
+	if err := budget.take(st.ctx); err != nil {
+		return 1, err
+	}
 
 	out, diagnostics := &checkedWriter{writer: stageOutput{st, run.io.stdout}}, &checkedWriter{writer: stageOutput{st, run.io.stderr}}
 	if st.out != nil {

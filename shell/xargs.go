@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // Like GNU xargs, account for the utility name, its fixed arguments and
@@ -255,6 +256,12 @@ func xargsCommand(ctx context.Context, c *Call) error {
 			err = errXargsTooLong
 		}
 		if err != nil {
+			// GNU xargs sees an empty input on a directory and reports
+			// the stream error on close, after its usual empty invocation.
+			directory := errors.Is(err, syscall.EISDIR)
+			if directory {
+				err = io.EOF
+			}
 			// On a malformed last word, GNU xargs still runs the complete
 			// arguments accumulated before it. A read error stops immediately.
 			if err != io.EOF && err != errXargsSingle && err != errXargsDouble && err != errXargsTooLong {
@@ -267,6 +274,9 @@ func xargsCommand(ctx context.Context, c *Call) error {
 			}
 			if err != io.EOF {
 				return err
+			}
+			if directory {
+				return errors.New("error closing file")
 			}
 			return Exit(result)
 		}

@@ -61,22 +61,15 @@ func TestCopyTrailingSourceSlash(t *testing.T) {
 }
 
 func TestEditDialectConformance(t *testing.T) {
-	for _, tc := range []struct{ name, script string }{
-		{"copy_final_parent", "cp -R dir/sub/.. emptydir"},
-		{"remove_regular_with_slash", "rm -f a.txt/"},
-		{"remove_through_regular", "rm -f dir/a.txt/ghost"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// BSD reports an error for these exact operands. GNU copies the
-			// parent directory in the first case and suppresses ENOTDIR in
-			// the other two. AgentFS follows the BSD behavior.
-			if runtime.GOOS == "darwin" {
-				compare(t, tc.script)
-				return
-			}
-			requireUnchangedFailure(t, tc.script)
-		})
+	// BSD rejects a final ".." where GNU cp copies the parent directory.
+	// Forced removals through non-directories use the GNU behavior and
+	// are checked against Linux in TestLinuxCacheMissingEditOperands.
+	const script = "cp -R dir/sub/.. emptydir"
+	if runtime.GOOS == "darwin" {
+		compare(t, script)
+		return
 	}
+	requireUnchangedFailure(t, script)
 }
 
 // Every step is a fixed, relative command sequence. The generated order varies

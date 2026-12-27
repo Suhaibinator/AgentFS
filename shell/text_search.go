@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Suhaibinator/AgentFS/internal/searchscope"
@@ -94,6 +95,17 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -h, --help               Show this help
 `
 
+// A single -e argument can contain multiple newline-separated patterns.
+// An empty -f file contributes no patterns, unlike a file of blank lines.
+func onlyEmptyGrepPatterns(patterns []string) bool {
+	for _, pattern := range patterns {
+		if strings.Trim(pattern, "\n") != "" {
+			return false
+		}
+	}
+	return len(patterns) > 0
+}
+
 // Search failures use status 2, while status 1 indicates zero matching lines.
 func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	ctx, release := searchscope.Begin(ctx)
@@ -147,6 +159,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if err := options.loadIgnoreFiles(ctx, c); err != nil {
 		return failure(err)
 	}
+	without := flags['L'] && !flags['q']
 	var rawPatterns []string
 	var patternStdin bool
 	if !options.files {
@@ -154,7 +167,16 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if err != nil {
 			return failure(err)
 		}
-		if len(rawPatterns) == 0 && (ripgrep || !flags['v']) {
+		noMatches := len(rawPatterns) == 0
+		if !ripgrep && flags['v'] {
+			noMatches = !flags['w'] && !flags['x'] && onlyEmptyGrepPatterns(rawPatterns)
+		}
+		if noMatches {
+			options.maxCount = 0
+		}
+		// Only GNU grep -L still needs to open inputs and list their
+		// names when no lines can be selected.
+		if options.maxCount == 0 && (ripgrep || !without) {
 			return Exit(1)
 		}
 	}
@@ -165,14 +187,14 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if flags['0'] {
 		nameEnd = "\x00"
 	}
-	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
 	// Ripgrep includes the number of hidden matches in long-line previews
 	// when --stats is collecting match positions.
 	showPositions := flags['o'] || options.column || options.vimgrep || options.colorMatches() || options.template != nil ||
 		options.stats && !options.json && options.maxColumns > 0
 	needPositions := (showPositions && !flags['c'] || countMatches) && !flags['v'] && !flags['q'] && !flags['l'] && !without
-	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || ripgrep && showPositions && options.showContext)
+	contextPositions := options.showContext && (ripgrep && showPositions || flags['o'] && flags['v'])
+	patterns, err := options.compilePatterns(c, rawPatterns, ripgrep, needPositions || options.stats || contextPositions)
 	if err != nil {
 		return failure(err)
 	}
@@ -190,14 +212,14 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	multiline := flags['U'] && !options.files && patterns[0].needsWholeInput(rune(options.recordEnd[0]))
 	paths := options.paths
 	recursive := ripgrep || flags['r']
-	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin || options.files || patternStdin) {
+	// Ripgrep searches the working tree if stdin is a directory, unless
+	// the user explicitly selects stdin with a "-" operand.
+	_, directoryStdin := c.Stdin.(directoryInput)
+	if len(paths) == 0 && recursive && (!ripgrep || !c.HasStdin || directoryStdin || options.files || patternStdin) {
 		paths = []string{"."}
 	}
 	if len(paths) == 0 {
 		paths = []string{"-"}
-	}
-	if options.maxCount == 0 {
-		return Exit(1)
 	}
 	run := searchRun{
 		call: c, options: &options, ripgrep: ripgrep,
@@ -214,6 +236,16 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	// A failed input sets status 2 but does not suppress later files.
 	// Only -q may return success once a match has been found.
+	inputFailure := func(diagnostic error) error {
+		searchFailure = Exit(2)
+		if flags['s'] {
+			return nil
+		}
+		if !ripgrep {
+			return reportTextOperand(c, command, diagnostic)
+		}
+		return writeText(c.Stderr, fmt.Sprintf("%s: %s\n", command, diagnostic))
+	}
 	unreadable := func(name string, single bool, err error) error {
 		if run.outputErr != nil {
 			return run.outputErr
@@ -224,14 +256,39 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		searchFailure = Exit(2)
-		if flags['s'] {
-			return nil
+		return inputFailure(searchDiagnostic(ripgrep, single, name, err))
+	}
+	directoryError := func(name string, prefix bool, err error) error {
+		if err := unreadable(name, false, err); err != nil || ripgrep {
+			return err
 		}
-		diagnostic := searchDiagnostic(ripgrep, single, name, err)
-		return writeText(c.Stderr, fmt.Sprintf("%s: %s\n", command, diagnostic))
+		// GNU grep opened the input before the read failed. Its -c and
+		// -L output still includes this input with zero matches.
+		return run.search(ctx, name, nil, prefix, true, true, nil, nil)
+	}
+	output := outputRedirect(c.Stdout)
+	// GNU grep checks input identity before consuming any bytes, except
+	// for summary modes and match limits of one or less.
+	rejectOutput := output != nil && !ripgrep && options.maxCount > 1 && !flags['q'] && !flags['c'] && !flags['l'] && !without
+	outputConflict := func(name string) error {
+		return inputFailure(fmt.Errorf("%s: input file is also the output", name))
 	}
 	readFile := func(name, displayName string, prefix, explicit bool) error {
+		// Compare resolved paths so a followed link or a renamed redirect
+		// still refers to the same file.
+		var shared *redirectFile
+		if output != nil && c.FS.Abs(name) == output.file.path {
+			if rejectOutput {
+				return outputConflict(displayName)
+			}
+			if !ripgrep {
+				shared = output.file
+			}
+			// Ripgrep excludes its open stdout only during content walks.
+			if ripgrep && !options.files && !explicit {
+				return nil
+			}
+		}
 		// VFS entries need not carry a size. Use the effective bytes before
 		// decoding, including for private edits and --files with a limit.
 		limited := !explicit && options.maxFileSize != nil
@@ -239,6 +296,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if !options.files || limited {
 			var err error
 			data, err = c.FS.ReadFile(ctx, name)
+			if errors.Is(err, syscall.EISDIR) {
+				return directoryError(displayName, prefix, err)
+			}
 			if err != nil {
 				return unreadable(displayName, false, err)
 			}
@@ -259,7 +319,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if options.mmap != nil {
 			streamed = !*options.mmap
 		}
-		return run.search(ctx, displayName, data, prefix, explicit, streamed)
+		return run.search(ctx, displayName, data, prefix, explicit, streamed, nil, shared)
 	}
 	var prepareSearch func(context.Context, string) error
 	prepareDir := func(name string) error {
@@ -290,7 +350,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			if len(options.paths) == 0 {
 				name = strings.TrimPrefix(name, "./")
 			}
-			return writeText(c.Stderr, fmt.Sprintf("grep: %s: warning: recursive directory loop\n", name))
+			return reportTextOperand(c, "grep", fmt.Errorf("%s: warning: recursive directory loop", name))
 		},
 		file: func(name, displayName string, depth int) error {
 			if name == "" {
@@ -301,17 +361,27 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 					}
 					return run.writeResult(options.style(pathStyle, options.displayPath(displayName)) + nameEnd)
 				}
+				var shared *redirectFile
 				if !ripgrep {
 					displayName = "(standard input)"
+					if input, ok := stdin.(*fileInput); ok && output != nil && input.file == output.file {
+						if rejectOutput {
+							return outputConflict(displayName)
+						}
+						shared = input.file
+					}
 				}
 				data, err := io.ReadAll(io.LimitReader(textContextReader{ctx, stdin}, defaultIntermediateBytes+1))
+				if errors.Is(err, syscall.EISDIR) {
+					return directoryError(displayName, len(paths) > 1, err)
+				}
 				if err != nil {
 					return err
 				}
 				if len(data) > defaultIntermediateBytes {
 					return fmt.Errorf("standard input exceeds %d bytes. Save it to a file and search the file", defaultIntermediateBytes)
 				}
-				return run.search(ctx, displayName, data, len(paths) > 1, true, true)
+				return run.search(ctx, displayName, data, len(paths) > 1, true, true, stdin, shared)
 			}
 			if len(options.paths) == 0 {
 				displayName = strings.TrimPrefix(displayName, "./")

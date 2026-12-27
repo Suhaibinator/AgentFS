@@ -24,41 +24,106 @@ func navigationCommands() map[string]Command {
 	}
 }
 
-func pwd(_ context.Context, call *Call) error {
-	_, args, err := editOptions(call.Args, "LP")
+// A rename changes the path used for relative file access immediately.
+// Each shell retains its own cached pwd and its independently assignable
+// PWD variable. pwd -P refreshes the cache if its old path disappeared.
+func (r *runner) rememberMovedCwd(env map[string]string, oldCwd string) {
+	if r == nil {
+		return
+	}
+	if r.logicalCwd == "" {
+		r.logicalCwd = oldCwd
+	}
+	if _, explicit := env["PWD"]; !explicit && !r.localPWD {
+		env["PWD"] = oldCwd
+	}
+}
+
+func directoryOptions(args []string) (bool, []string, error) {
+	physical := false
+	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && args[0] != "--" {
+		if strings.Trim(args[0][1:], "LP") != "" {
+			return false, nil, usageErrorf("unsupported option %q", args[0])
+		}
+		physical = strings.HasSuffix(args[0], "P")
+		args = args[1:]
+	}
+	return physical, args, nil
+}
+
+// Bash's physical path calculation can still resolve the old spelling
+// when a rename is followed by recreation of the old path. Stat never
+// traverses a virtual symlink. Discard the cache for links as well.
+func usablePwdPath(ctx context.Context, call *Call, name string) bool {
+	entry, err := call.FS.Stat(ctx, name)
+	return err == nil && entry.Mode.Type() != fs.ModeSymlink
+}
+
+// Bash resolves the display path component by component. An old name
+// replaced by a regular file still exists for "." and "..", but a missing
+// component invalidates the cache even if ".." would remove it. Only the
+// display path uses these rules. The actual chdir checks the original name.
+func physicalCdDisplay(ctx context.Context, call *Call, dir, name string) string {
+	for part := range strings.SplitSeq(name, "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			if !usablePwdPath(ctx, call, dir) {
+				return ""
+			}
+			dir = path.Dir(dir)
+		default:
+			dir = path.Join(dir, part)
+		}
+	}
+	if usablePwdPath(ctx, call, dir) {
+		return dir
+	}
+	return ""
+}
+
+func pwd(ctx context.Context, call *Call) error {
+	physical, args, err := directoryOptions(call.Args)
 	if err != nil {
 		return err
+	}
+	if len(args) > 0 && args[0] == "--" {
+		args = args[1:]
 	}
 	if len(args) > 0 {
 		return usageErrorf("unexpected argument %q", args[0])
 	}
-	_, err = fmt.Fprintln(call.Stdout, call.FS.State.Cwd)
+	dir := call.FS.State.Cwd
+	if r := call.shell; r != nil && r.logicalCwd != "" {
+		if physical && !usablePwdPath(ctx, call, r.logicalCwd) {
+			r.logicalCwd = ""
+		} else {
+			dir = r.logicalCwd
+		}
+	}
+	_, err = fmt.Fprintln(call.Stdout, dir)
 	return err
 }
 
 func cd(ctx context.Context, call *Call) error {
-	args := call.Args
-	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && args[0] != "--" {
-		if strings.Trim(args[0][1:], "LP") != "" {
-			return usageErrorf("unsupported option %q", args[0])
-		}
-		args = args[1:]
+	physical, args, err := directoryOptions(call.Args)
+	if err != nil {
+		return err
 	}
-	previous := false
 	if len(args) != 0 && args[0] == "--" {
 		args = args[1:]
-	} else if len(args) > 0 && args[0] == "-" {
-		previous = true
 	}
 	if len(args) > 1 {
 		return usageErrorf("expected at most one path")
 	}
+	// In Bash, "-" selects OLDPWD even after the option terminator.
+	previous := len(args) == 1 && args[0] == "-"
 	env := call.FS.State.Env
 	fail := func(message string) error {
 		if call.Stderr == nil {
 			return errors.New(message)
 		}
-		if err := writeText(call.Stderr, fmt.Sprintf("bash: line %d: cd: %s\n", max(1, call.line), message)); err != nil {
+		if err := writeText(call.Stderr, fmt.Sprintf("%s: cd: %s\n", call.bashLocation(), message)); err != nil {
 			return err
 		}
 		return Exit(1)
@@ -80,20 +145,24 @@ func cd(ctx context.Context, call *Call) error {
 		}
 		target = home
 	}
-	if target == "" {
-		target = "."
-	}
-	from, ok := env["PWD"]
-	if !ok {
-		from = call.FS.State.Cwd
-	}
+	// An uninitialized local PWD hides the implicit working directory.
+	// Preserve its unset state in OLDPWD, since cd - accepts an empty value.
+	e := expansion{fs: call.FS, localPWD: call.shell != nil && call.shell.localPWD}
+	from, fromSet := e.lookupParameter("PWD")
 	search := ""
 	first, _, _ := strings.Cut(target, "/")
-	if !previous && len(args) == 1 && first != "" && first != "." && first != ".." {
+	if !previous && len(args) == 1 && !path.IsAbs(target) && first != "." && first != ".." {
 		search = env["CDPATH"]
 	}
-	found, err := cdSearch(ctx, call, search, target)
+	found, err := cdSearch(ctx, call, search, target, physical)
 	if err != nil {
+		// A missing entry may be below a regular file. Resolve the
+		// failing operand, including any cached directory prefix.
+		if failed, ok := err.(*fs.PathError); ok && errors.Is(err, fs.ErrNotExist) {
+			if _, lookup := call.statEditPath(ctx, failed.Path); lookup != nil {
+				err = lookup
+			}
+		}
 		if ctx.Err() != nil || isLimitError(err) {
 			return err
 		}
@@ -104,44 +173,132 @@ func cd(ctx context.Context, call *Call) error {
 		env = make(map[string]string)
 		call.FS.State.Env = env
 	}
-	env["OLDPWD"] = from
-	// Clear any explicit PWD assignment to expose the new working
-	// directory. Also retain both changes after a prefixed cd.
-	delete(env, "PWD")
+	if fromSet {
+		env["OLDPWD"] = from
+	} else {
+		delete(env, "OLDPWD")
+	}
+	// A cached display path and an uninitialized local both need an
+	// explicit value. Otherwise PWD defaults to the new working directory.
+	if call.shell != nil && call.shell.logicalCwd != "" {
+		env["PWD"] = call.shell.logicalCwd
+	} else if e.localPWD {
+		env["PWD"] = call.FS.State.Cwd
+	} else {
+		delete(env, "PWD")
+	}
 	delete(call.temporaryAssignments, "PWD")
 	delete(call.temporaryAssignments, "OLDPWD")
 	if previous {
 		return writeText(call.Stdout, target+"\n")
 	}
-	if found {
-		return writeText(call.Stdout, call.FS.State.Cwd+"\n")
+	if found != "" {
+		return writeText(call.Stdout, found+"\n")
 	}
 	return nil
 }
 
+// Logical cd tries a relative name under the shell's cached directory
+// first. If that lookup fails, Bash falls back to the actual directory.
+// Physical cd always uses the actual directory for the change itself.
+func changeDirectory(ctx context.Context, call *Call, name string, physical bool) error {
+	r := call.shell
+	if name == "" {
+		// Logical cd resolves an empty operand to the cached directory
+		// itself. Unlike ".", it cannot fall back to a relative chdir.
+		if physical {
+			return fs.ErrNotExist
+		}
+		name = call.FS.State.Cwd
+		if r != nil && r.logicalCwd != "" {
+			name = r.logicalCwd
+		}
+	}
+	var display string
+	var logicalErr error
+	if r != nil && r.logicalCwd != "" && !path.IsAbs(name) {
+		if physical {
+			display = physicalCdDisplay(ctx, call, r.logicalCwd, name)
+		} else {
+			logical := strings.TrimSuffix(r.logicalCwd, "/") + "/" + name
+			logicalErr = call.FS.Chdir(ctx, logical)
+			if logicalErr == nil {
+				r.logicalCwd = ""
+				return nil
+			}
+			if ctx.Err() != nil || isLimitError(logicalErr) {
+				return logicalErr
+			}
+		}
+	}
+	if err := call.FS.Chdir(ctx, name); err != nil {
+		// If both attempts fail, Bash diagnoses the logical attempt.
+		if logicalErr != nil && ctx.Err() == nil && !isLimitError(err) {
+			return logicalErr
+		}
+		return err
+	}
+	if r != nil {
+		r.logicalCwd = display
+	}
+	return nil
+}
+
+// Bash expands tildes when searching CDPATH even when a quoted assignment
+// preserved them. Resolve only names supplied by this shell's variables.
+func cdPathBase(call *Call, base string) string {
+	if base == "" {
+		return "."
+	}
+	prefix, _, _ := strings.Cut(base, "/")
+	var variable string
+	switch prefix {
+	case "~":
+		variable = "HOME"
+	case "~+":
+		variable = "PWD"
+	case "~-":
+		variable = "OLDPWD"
+	default:
+		return base
+	}
+	e := expansion{fs: call.FS, localPWD: call.shell != nil && call.shell.localPWD}
+	if dir, ok := e.lookupParameter(variable); ok {
+		return dir + base[len(prefix):]
+	}
+	return base
+}
+
 // Bash tries CDPATH entries in order, then the original path. Only
 // successful lookups through a nonempty entry print the new directory.
-func cdSearch(ctx context.Context, call *Call, search, target string) (bool, error) {
+// With -P the printed path preserves the spelling of the successful lookup.
+func cdSearch(ctx context.Context, call *Call, search, target string, physical bool) (string, error) {
 	if search != "" {
 		for base := range strings.SplitSeq(search, ":") {
 			if call.shell != nil {
 				if err := call.shell.budget.take(ctx); err != nil {
-					return false, err
+					return "", err
 				}
 			}
+			// Keep parent components for the VFS to check.
 			name := target
-			if base != "" {
-				// Keep parent components for the VFS to check.
-				name = base + "/" + target
+			if dir := cdPathBase(call, base); dir != "" {
+				name = strings.TrimSuffix(dir, "/") + "/" + target
 			}
-			if err := call.FS.Chdir(ctx, name); err == nil {
-				return base != "", nil
+			if err := changeDirectory(ctx, call, name, physical); err == nil {
+				if base == "" {
+					return "", nil
+				}
+				if physical {
+					return name, nil
+				}
+				return call.FS.State.Cwd, nil
 			} else if ctx.Err() != nil {
-				return false, ctx.Err()
+				return "", ctx.Err()
 			}
 		}
 	}
-	return false, call.FS.Chdir(ctx, target)
+	return "", changeDirectory(ctx, call, target, physical)
 }
 
 func ls(ctx context.Context, call *Call) error {
@@ -164,7 +321,7 @@ func ls(ctx context.Context, call *Call) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			operandErrors = append(operandErrors, fileDiagnostic("ls", target, err))
+			operandErrors = append(operandErrors, call.fileDiagnostic("ls", target, err))
 			continue
 		}
 		if entry.Mode.IsDir() && !options.flags['d'] {
@@ -182,7 +339,7 @@ func ls(ctx context.Context, call *Call) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			operandErrors = append(operandErrors, fileDiagnostic("ls", dir.name, err))
+			operandErrors = append(operandErrors, call.fileDiagnostic("ls", dir.name, err))
 			continue
 		}
 		if len(targets) > 1 {

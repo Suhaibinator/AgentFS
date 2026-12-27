@@ -6,14 +6,12 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Suhaibinator/AgentFS/scm"
-	"mvdan.cc/sh/v3/pattern"
 )
 
 type findExpression func(*findEntry) (bool, error)
@@ -23,6 +21,7 @@ type findParser struct {
 	args                                       []string
 	minDepth, maxDepth                         int
 	explicitAction, depthFirst, prune, deletes bool
+	needsSize                                  bool
 	execs                                      []*findExec
 	newer                                      []*findNewer
 }
@@ -33,6 +32,13 @@ type findEntry struct {
 	node   scm.Entry
 	pruned bool
 	walker *findWalker
+
+	statted  bool
+	reported bool
+	size     uint64
+	sizeErr  error
+	modified time.Time
+	timeErr  error
 }
 
 type findWalker struct {
@@ -81,9 +87,9 @@ func find(ctx context.Context, call *Call) error {
 
 	w := findWalker{parser: p, expr: expr}
 	for _, root := range roots {
-		entry, err := call.FS.Stat(ctx, root)
+		entry, err := call.statEditPath(ctx, root)
 		if err != nil {
-			if err := w.diagnostic(ctx, err); err != nil {
+			if err := w.pathError(ctx, root, err); err != nil {
 				return err
 			}
 			continue
@@ -211,7 +217,7 @@ func (p *findParser) unary(depth int) (findExpression, error) {
 			separator = "\x00"
 		}
 		return func(e *findEntry) (bool, error) {
-			return true, writeText(p.call.Stdout, e.target+separator)
+			return true, p.print(e.ctx, e.target+separator)
 		}, nil
 	case "-prune":
 		p.prune = true
@@ -223,6 +229,7 @@ func (p *findParser) unary(depth int) (findExpression, error) {
 		p.explicitAction, p.deletes = true, true
 		return findDelete, nil
 	case "-empty":
+		p.needsSize = true
 		return findEmpty, nil
 	case "-exec":
 		p.explicitAction = true
@@ -241,15 +248,31 @@ func (p *findParser) unary(depth int) (findExpression, error) {
 	}
 }
 
+func (p *findParser) print(ctx context.Context, line string) error {
+	// Fail at the offending -print, before a subsequent -delete. Flushing
+	// here would expose a partially filled block to later -size tests.
+	if out, ok := p.call.Stdout.(*bufferedUtilityOutput); ok && p.deletes {
+		w := outputRedirect(out)
+		// Refresh the append offset once per block. Both -exec and
+		// diagnostics flush the block before other writes can intervene.
+		if out.Buffered() == 0 {
+			if err := w.prepare(ctx); err != nil {
+				return err
+			}
+		}
+		if err := w.checkSize(out.Buffered() + len(line)); err != nil {
+			return err
+		}
+	}
+	return writeText(p.call.Stdout, line)
+}
+
 func (p *findParser) predicate(option, value string) (findExpression, error) {
 	switch option {
 	case "-name", "-iname", "-path", "-ipath":
 		basename := option == "-name" || option == "-iname"
-		mode := pattern.EntireString | pattern.NoGlobStar
-		if option == "-iname" || option == "-ipath" {
-			mode |= pattern.NoGlobCase
-		}
-		matches, err := compileFindGlob(value, mode, usesUTF8Locale(p.call.FS.State.Env))
+		fold := option == "-iname" || option == "-ipath"
+		matches, err := compileFindGlob(value, fold, usesUTF8Locale(p.call.FS.State.Env))
 		if err != nil {
 			return nil, usageErrorf("invalid %s pattern %q: %v", option, value, err)
 		}
@@ -278,6 +301,7 @@ func (p *findParser) predicate(option, value string) (findExpression, error) {
 		}
 		return findTrue, nil
 	case "-size":
+		p.needsSize = true
 		return findSize(value)
 	case "-newer":
 		newer := &findNewer{reference: value}
@@ -305,70 +329,92 @@ func findType(value string) (fs.FileMode, error) {
 	}
 }
 
-var unicodeFindClasses = strings.NewReplacer(
-	"[:alpha:]", "\\pL", "[:alnum:]", "\\pL\\p{Nd}",
-	"[:upper:]", "\\p{Lu}", "[:lower:]", "\\p{Ll}",
-	"[:word:]", "\\pL\\p{Nd}_",
-)
-
-func compileFindGlob(value string, mode pattern.Mode, utf8 bool) (func(string) bool, error) {
-	primary, err := compileFindPattern(value, mode, utf8)
+func compileFindGlob(value string, fold, utf8 bool) (func(string) bool, error) {
+	if !utf8 {
+		value = patternBytes(value)
+	}
+	primary, err := compileGlobPattern(value, posixDialect{fnmatch: true, unicodeClasses: utf8, ignoreCase: fold})
 	if err != nil {
 		return nil, err
 	}
 	if !utf8 {
-		return func(name string) bool {
-			input, _ := regexpByteInput(name, false)
-			return primary.MatchString(input)
-		}, nil
+		return func(name string) bool { return primary.MatchString(patternBytes(name)) }, nil
 	}
 	// GNU find also tries a byte match after a wide-character mismatch.
 	// For example, in C.UTF-8 both '?' and '??' match a two-byte letter.
 	if !strings.ContainsAny(value, "?[") {
 		return primary.MatchString, nil
 	}
-	fallback, err := compileFindPattern(value, mode, false)
+	bytePattern := patternBytes(value)
+	fallback, err := compileGlobPattern(bytePattern, posixDialect{fnmatch: true, ignoreCase: fold})
 	if err != nil {
 		// A valid character range can be invalid when split into bytes.
 		return primary.MatchString, nil
 	}
+	// A multibyte bracket member can change the pattern's meaning
+	// even when the path itself contains only ASCII bytes.
+	differentPattern := bytePattern != value
 	return func(name string) bool {
 		if primary.MatchString(name) {
 			return true
 		}
-		input, _ := regexpByteInput(name, false)
-		return input != name && fallback.MatchString(input)
+		input := patternBytes(name)
+		return (differentPattern || input != name) && fallback.MatchString(input)
 	}, nil
 }
 
-func compileFindPattern(value string, mode pattern.Mode, unicodeClasses bool) (*regexp.Regexp, error) {
-	// In the C locale, both the pattern and the path are sequences of
-	// bytes. Map each byte to one rune before compiling the glob so that
-	// '?' and bracket expressions also consume exactly one byte.
-	if !unicodeClasses {
-		value, _ = regexpByteInput(value, false)
+// GNU find reuses a single stat result for the entry, even after -exec
+// or -delete. Only fetch blob contents when a predicate needs the size.
+// Defer any errors until the corresponding predicate actually runs.
+func (e *findEntry) stat() {
+	if e.statted {
+		return
 	}
-	expression, err := pattern.Regexp(value, mode)
-	if err != nil {
-		return nil, err
+	e.statted = true
+	p := e.walker.parser
+	if len(p.newer) > 0 {
+		e.modified, e.timeErr = p.call.FS.ModTime(e.ctx, e.target)
 	}
-	if unicodeClasses {
-		expression = unicodeFindClasses.Replace(expression)
+	if !p.needsSize {
+		return
 	}
-	return regexp.Compile(expression)
+	switch {
+	case e.node.Mode.IsDir():
+		// Directory allocation is filesystem-dependent. Represent each
+		// virtual directory by one 4 KiB metadata block, even when empty.
+		e.size = 4 << 10
+	case e.node.Mode.IsRegular(), e.node.Mode.Type() == fs.ModeSymlink:
+		data, err := p.call.FS.ReadBlob(e.ctx, e.target)
+		e.size, e.sizeErr = uint64(len(data)), err
+	}
+}
+
+// A failed stat makes this test false and the command unsuccessful. The
+// remaining expression (in particular -o) can still run for this entry.
+func (e *findEntry) test(match bool, err error) (bool, error) {
+	if err == nil {
+		return match, nil
+	}
+	if _, ok := errors.AsType[*fs.PathError](err); !ok || isLimitError(err) || isContextInterruption(err) {
+		return false, err
+	}
+	if e.reported {
+		return false, nil
+	}
+	e.reported = true
+	return false, e.walker.pathError(e.ctx, e.target, err)
 }
 
 func findEmpty(e *findEntry) (bool, error) {
-	filesystem := e.walker.parser.call.FS
 	if e.node.Mode.IsDir() {
-		children, err := filesystem.ReadDir(e.ctx, e.target)
-		return err == nil && len(children) == 0, err
+		children, err := e.walker.parser.call.FS.ReadDir(e.ctx, e.target)
+		return e.test(len(children) == 0, err)
 	}
 	if !e.node.Mode.IsRegular() {
 		return false, nil
 	}
-	data, err := filesystem.ReadFile(e.ctx, e.target)
-	return err == nil && len(data) == 0, err
+	e.stat()
+	return e.test(e.size == 0, e.sizeErr)
 }
 
 func findSize(value string) (findExpression, error) {
@@ -389,15 +435,11 @@ func findSize(value string) (findExpression, error) {
 		return nil, usageErrorf("invalid -size argument %q", input)
 	}
 	return func(e *findEntry) (bool, error) {
-		var bytes uint64
-		if e.node.Mode.IsRegular() || e.node.Mode.Type() == fs.ModeSymlink {
-			data, err := e.walker.parser.call.FS.ReadBlob(e.ctx, e.target)
-			if err != nil {
-				return false, err
-			}
-			bytes = uint64(len(data))
+		e.stat()
+		if e.sizeErr != nil {
+			return e.test(false, e.sizeErr)
 		}
-		size := (bytes + unit - 1) / unit
+		size := (e.size + unit - 1) / unit
 		switch comparison {
 		case '+':
 			return size > target, nil
@@ -415,12 +457,13 @@ type findNewer struct {
 }
 
 func (n *findNewer) matches(e *findEntry) (bool, error) {
-	modified, err := e.walker.parser.call.FS.ModTime(e.ctx, e.target)
-	return modified.After(n.referenceTime), err
+	e.stat()
+	return e.test(e.modified.After(n.referenceTime), e.timeErr)
 }
 
 func findDelete(e *findEntry) (bool, error) {
-	filesystem := e.walker.parser.call.FS
+	call := e.walker.parser.call
+	filesystem := call.FS
 	if e.node.Mode.IsDir() {
 		// GNU find skips the literal starting "." before trying to remove
 		// the directory, even when -maxdepth left children behind.
@@ -428,19 +471,22 @@ func findDelete(e *findEntry) (bool, error) {
 			return true, nil
 		}
 		if path.Base(e.target) == "." {
-			return false, e.walker.diagnostic(e.ctx, fmt.Errorf("cannot delete '%s': Invalid argument", e.target))
+			return false, e.walker.diagnostic(e.ctx, fmt.Errorf("cannot delete %s: Invalid argument", call.quoteFindPath(e.target)))
 		}
 		children, err := filesystem.ReadDir(e.ctx, e.target)
 		if err != nil {
 			return false, err
 		}
 		if len(children) != 0 || path.Base(e.target) == ".." {
-			err := fmt.Errorf("cannot delete '%s': Directory not empty", e.target)
+			err := fmt.Errorf("cannot delete %s: Directory not empty", call.quoteFindPath(e.target))
 			return false, e.walker.diagnostic(e.ctx, err)
 		}
 	}
-	if err := filesystem.Remove(e.ctx, e.target, e.node.Mode.IsDir()); err != nil {
+	if err := call.removePath(e.ctx, e.target, e.node.Mode.IsDir()); err != nil {
 		return false, e.walker.diagnostic(e.ctx, err)
+	}
+	if r := call.shell; r != nil {
+		r.files.unlink(filesystem.Abs(e.target))
 	}
 	return true, nil
 }
@@ -451,6 +497,11 @@ func (w *findWalker) walk(ctx context.Context, target string, node scm.Entry, de
 	}
 	p := w.parser
 	e := &findEntry{ctx: ctx, target: target, node: node, walker: w}
+	// Starting points and directories already have stat data on entry.
+	// Other children can defer it until a predicate needs more than type.
+	if p.explicitAction && depth >= p.minDepth && (depth == 0 || node.Mode.IsDir()) {
+		e.stat()
+	}
 	visit := func() error {
 		if depth < p.minDepth {
 			return nil
@@ -472,7 +523,7 @@ func (w *findWalker) walk(ctx context.Context, target string, node scm.Entry, de
 	if node.Mode.IsDir() && (p.depthFirst || !e.pruned) && (p.maxDepth < 0 || depth < p.maxDepth) {
 		children, err := p.call.FS.ReadDir(ctx, target)
 		if err != nil {
-			return w.diagnostic(ctx, err)
+			return w.pathError(ctx, target, err)
 		}
 		prefix := target
 		if !strings.HasSuffix(prefix, "/") {
@@ -490,6 +541,14 @@ func (w *findWalker) walk(ctx context.Context, target string, node scm.Entry, de
 	return nil
 }
 
+func (w *findWalker) pathError(ctx context.Context, name string, err error) error {
+	if isLimitError(err) || isContextInterruption(err) {
+		return err
+	}
+	reason, _ := linuxError(err)
+	return w.diagnostic(ctx, fmt.Errorf("%s: %s", w.parser.call.quoteFindPath(name), reason))
+}
+
 func (w *findWalker) diagnostic(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
@@ -498,7 +557,7 @@ func (w *findWalker) diagnostic(ctx context.Context, err error) error {
 		return err
 	}
 	w.failed = true
-	return writeText(w.parser.call.Stderr, fmt.Sprintf("find: %v\n", err))
+	return reportTextOperand(w.parser.call, "find", err)
 }
 
 type findExec struct {

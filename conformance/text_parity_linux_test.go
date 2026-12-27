@@ -2,6 +2,41 @@ package conformance
 
 import "testing"
 
+func TestLinuxCacheTextOperandErrors(t *testing.T) {
+	for _, script := range []string{
+		"cat 'bad:word' foo]bar 'foo[bar' 'a=1' 'a#b' '#file' '~file'",
+		"echo x >'two words'; cat 'two words' >>'two words'",
+		"cut -f 1 'missing file'", "nl \"isn't\"", "wc -l 'missing file' a.txt",
+		"ls '' \"isn't\" 'missing file'", "echo test | tee 'missing dir/out' saved",
+		"head \"isn't\"", "mkdir \"isn't\"; tail \"isn't\"",
+		"cat é", "ls é", "head é", "tail é", "wc é",
+		"sort dir", "sort a.txt dir b.txt", "sort 'a b'", "sort ''",
+		"sort a.txt/sub", "sort dir/../missing", "mkdir 'a b'; sort 'a b'",
+		"uniq dir", "uniq a.txt/sub", "uniq missing", "uniq 'a b'", "uniq ''",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+	runOracle(t, oracleCase{linuxMatrix: true, utf8: true, script: "cat é; wc é; head é"})
+}
+
+func TestLinuxCachePrintableOperands(t *testing.T) {
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			"cat '👩‍💻.txt' 'no\u00a0break' 'wide\u3000space' 'private\ue000' 'valid\ufffd'",
+			"head '👩‍💻.txt' \"isn'\u200dt\" 'no\u00a0break' 'line\u2028break'",
+			// The VFS rejects invalid UTF-8 paths. Compare the quoted
+			// operands separately from the OS-specific error reason.
+			`bad=$(printf '\377'); cat "bad${bad}byte" "isn'${bad}t" 2>&1 | cut -d: -f2`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, utf8: utf8, script: script})
+			})
+		}
+	}
+}
+
 func TestLinuxCacheLocaleClasses(t *testing.T) {
 	for _, script := range []string{
 		"grep -n '^[[:space:]]$' spaces",
@@ -27,6 +62,35 @@ func TestLinuxCacheLocaleClasses(t *testing.T) {
 	}
 }
 
+func TestLinuxCachePrintableClasses(t *testing.T) {
+	// C.UTF-8 puts alphabetic marks and symbols in [:alpha:]. Other
+	// combining marks, including the acute accent, belong to [:punct:].
+	const glyphs = "a\n1\n \n!\n\t\n\u0085\n\u00a0\n\u00ad\n\u2007\n\u2028\n\u2029\n\u202f\n\u3000\né\nÉ\n١\n７\n界\n，\n🌈\n" +
+		"\u093e\n\u0301\n\u0345\n\u05b0\n\u094d\nⒶ\nⅣ\nx\u093e\nx\u0301\n" +
+		"ⓐ\nⅳ\nǅ\nǈ\nǋ\nǲ\nʕ\nᵈ\n🄰\n\u1f88\n\U00016ea0\n"
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`grep -n '^[[:print:]]$' glyphs`, `grep -n '^[[:graph:]]$' glyphs`,
+			`grep -n '^[[:punct:]]$' glyphs`, `grep -n '^[[:cntrl:]]$' glyphs`,
+			`grep -n '^[[:alpha:]]$' glyphs`, `grep -n '^[[:digit:]]$' glyphs`,
+			`grep -n '^[[:upper:]]$' glyphs`, `grep -n '^[[:lower:]]$' glyphs`,
+			`grep -in '^[[:upper:]]$' glyphs`, `grep -in '^[^[:lower:]]$' glyphs`,
+			`sed 's/[[:upper:]]/U/g; s/[[:lower:]]/l/g' glyphs`,
+			`for c in Ⓐ ⓐ Ⅳ ⅳ ǅ ʕ ᵈ 🄰; do case "$c" in [[:upper:]]) echo upper;; [[:lower:]]) echo lower;; *) echo other;; esac; done`,
+			`grep -n '^[[:alnum:]]$' glyphs`, `grep -n '^\w$' glyphs`, `grep -n '^\W$' glyphs`,
+			`grep -nw x glyphs`, `grep -nwo x glyphs`, `sed 's/\b/#/g' glyphs`,
+			`printf 'भारत!\n' | sed 's/[[:punct:]]//g'`,
+			`sed 's/[[:punct:]]/P/g; s/[[:cntrl:]]/C/g; s/[^[:graph:]]/_/g' glyphs`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, utf8: utf8, script: script, files: []extraFile{{
+					name: "glyphs", data: glyphs,
+				}}})
+			})
+		}
+	}
+}
+
 func TestLinuxCacheSedPatternSpace(t *testing.T) {
 	for _, script := range []string{
 		`printf 'x\n' | sed 's/x/\n/;s/./X/'`,
@@ -39,6 +103,38 @@ func TestLinuxCacheSedPatternSpace(t *testing.T) {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script})
 		})
+	}
+}
+
+func TestLinuxCacheSedOccurrences(t *testing.T) {
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`printf 'x\ny\n' | sed 's/x/a\nb/;s/./X/2'`,
+			`printf 'x\ny\n' | sed -n 's/x/a\nb/;s/./X/2gp'`,
+			`printf 'a1b2c3\n' | sed -En 's/([a-z])([0-9])/\2\1/g 2 p'`,
+			`printf 'aaba\nbbb\n' | sed 's/a*/X/2g'`,
+			`printf 'aéa\n界x\n' | sed 's/a*/X/2g'`,
+			`printf 'é界x\n' | sed -E 's/(a?)/<\1>/g'`,
+			`printf 'é界x\n' | sed 's/[a-z]*/X/g'`,
+			`printf 'é\n' | sed 's/[a-a]*/X/g'`,
+			`printf 'é\n' | sed -E 's/[a-a]{0}x*/X/g'`,
+			`printf 'é\n' | sed -E 's/([a-a]|[[:digit:]]){0,0}x*/X/g'`,
+			`printf 'é\n' | sed -E 's/[a-a]*[b-b]{0}x*/X/g'`,
+			`printf 'é界x\n' | sed -E 's/([\x61-\x61]?)/<\1>/2g'`,
+			`printf 'é界x\n' | sed 's/[[:digit:]]*/X/g'`,
+			`printf 'é界x\n' | sed 's/[a-]*/X/g'`,
+			`printf 'é界x\n' | sed 's/[ab]*/X/g'`,
+			`printf 'é\n' | sed 's/a*/X/g'`,
+			`printf 'é界x\n' | sed 's/\b/X/g'`,
+			`printf 'é界x\n' | sed 's/./<&>/02'`,
+			`sed -n '/a/s//X/p2' a.txt`,
+			`sed -i 's/a/A/2' a.txt; cat a.txt`,
+			`sed -n 's/a/A/2147483647p' a.txt`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, utf8: utf8, script: script})
+			})
+		}
 	}
 }
 
@@ -124,6 +220,7 @@ func TestLinuxCacheGNUTextBehavior(t *testing.T) {
 		"{ head -n 1; cat; } <<'EOF'\nfirst\nsecond\nEOF\n",
 		"{ tail -n 0; cat; } <a.txt",
 		"uniq b.txt", "printf 'alpha' | uniq",
+		"printf 'a\\nB\\n' | sort", "printf 'a\\nB\\n' | LC_ALL=C.UTF-8 sort",
 		"printf 'alpha\\nalpha\\n' | uniq -du", "printf 'alpha\\nalpha\\n' | uniq -ud",
 	} {
 		t.Run(script, func(t *testing.T) {

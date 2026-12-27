@@ -289,29 +289,62 @@ func (opts gitDiffOptions) printName(out io.Writer, delta gitDelta) error {
 	return writeText(out, string(gitChange(delta.old, delta.new))+sep+name(delta.path)+end)
 }
 
-// Unlike checkout, show prefers a tag when a branch has the same name.
-// Explicit branch refs and ordinary object IDs need no tag lookup.
-func (r gitRepo) showTag(ctx context.Context, ref string) (string, error) {
-	if ref == "HEAD" || strings.HasPrefix(ref, "refs/heads/") || strings.HasPrefix(ref, "heads/") ||
-		(ref != r.mount.Branch && len(ref) >= 4 && gitHex(ref)) {
-		return "", nil
+// showRef returns the revision to look up, plus its commit ID if already
+// resolved. The checked-out branch names HEAD, including local commits.
+// Unlike checkout, show tries qualified refs before literal names, and
+// tags before branches, even for a name resembling an abbreviated hash.
+func (r gitRepo) showRef(ctx context.Context, ref string) (string, string, error) {
+	if ref == "HEAD" || (len(ref) == 40 || len(ref) == 64) && gitHex(ref) {
+		return ref, "", nil
 	}
-	tag, found, err := r.tagTarget(ctx, ref)
-	if err != nil || !found {
-		return "", err
+	warn := func(ambiguous bool) error {
+		if !ambiguous && ref != r.mount.Branch {
+			// A failed check for a literal branch affects only the warning.
+			if _, err := r.provider.Resolve(ctx, r.mount.Repository, "refs/heads/"+ref); err != nil {
+				return ctx.Err()
+			}
+		}
+		return r.warnAmbiguous(ref)
 	}
-	ambiguous := tag.ambiguous || ref == r.mount.Branch
-	if !ambiguous && tag.name == ref {
-		// A failed check affects only the optional warning.
-		_, err := r.provider.Resolve(ctx, r.mount.Repository, "refs/heads/"+ref)
-		ambiguous = err == nil
-	}
-	if ambiguous {
-		if err := r.warnAmbiguous(ref); err != nil {
-			return "", err
+	branch, qualifiedBranch := gitQualifiedName(ref, "heads/")
+	if qualifiedBranch {
+		name := ref
+		var id string
+		var err error
+		if branch == r.mount.Branch {
+			name = "HEAD"
+		} else {
+			id, err = r.provider.Resolve(ctx, r.mount.Repository, "refs/heads/"+branch)
+		}
+		if err == nil {
+			_, literalTag, _ := r.tagCommit(ctx, ref)
+			return name, id, warn(literalTag)
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", "", err
 		}
 	}
-	return tag.commit, ctx.Err()
+	tag, found, err := r.tagTarget(ctx, ref)
+	if err != nil {
+		return "", "", err
+	}
+	if found {
+		return ref, tag.commit, warn(tag.ambiguous)
+	}
+	if ref == r.mount.Branch {
+		return "HEAD", "", nil
+	}
+	if _, qualifiedTag := gitQualifiedName(ref, "tags/"); !qualifiedTag && !qualifiedBranch {
+		if !strings.HasPrefix(ref, "refs/") {
+			return ref, "", nil
+		}
+		// Let providers resolve any other namespace they support first.
+		if id, err := r.provider.Resolve(ctx, r.mount.Repository, ref); !errors.Is(err, fs.ErrNotExist) {
+			return ref, id, err
+		}
+	}
+	// The qualified ref did not exist. Try a branch named literally.
+	return "refs/heads/" + ref, "", nil
 }
 
 func (r gitRepo) show(ctx context.Context, args []string) error {
@@ -351,21 +384,15 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 			return fmt.Errorf("invalid Git object path %q. Use git show HEAD:<file>", file)
 		}
 	}
-	tagID, err := r.showTag(ctx, ref)
+	ref, resolvedID, err := r.showRef(ctx, ref)
 	if err != nil {
 		return err
-	}
-	// The checked-out branch names HEAD, including unpublished local commits.
-	if branch := r.mount.Branch; tagID == "" && branch != "" && (ref == branch || ref == "heads/"+branch || ref == "refs/heads/"+branch) {
-		ref = "HEAD"
-	} else if strings.HasPrefix(ref, "heads/") {
-		ref = "refs/" + ref
 	}
 	state := r.call.FS.State
 	pending := state.Pending[r.root]
 	localIndex := -1
 	for i, p := range slices.Backward(pending) {
-		if (ref == "HEAD" && i == len(pending)-1) || (tagID == "" && ref != "HEAD" && strings.HasPrefix(p.ID, ref)) {
+		if (ref == "HEAD" && i == len(pending)-1) || (resolvedID == "" && ref != "HEAD" && strings.HasPrefix(p.ID, ref)) {
 			if localIndex >= 0 {
 				return fmt.Errorf("ambiguous commit %q", ref)
 			}
@@ -416,8 +443,8 @@ func (r gitRepo) show(ctx context.Context, args []string) error {
 		return r.showPatches(ctx, deltas)
 	}
 	id := r.mount.Commit
-	if tagID != "" {
-		id = tagID
+	if resolvedID != "" {
+		id = resolvedID
 	} else if ref != "HEAD" {
 		id, err = r.provider.Resolve(ctx, r.mount.Repository, ref)
 		if err != nil {

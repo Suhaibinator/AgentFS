@@ -4,11 +4,23 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"io/fs"
 	"strings"
 	"testing"
 
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
+
+func TestFindVirtualDirectorySize(t *testing.T) {
+	ws := syntaxWorkspace(t)
+	for _, size := range []string{"4096c", "2048w", "8b", "4k", "1M", "+4095c", "-4097c"} {
+		status, stdout, stderr := runScript(t, ws, "find dir -maxdepth 0 -size "+size)
+		if status != 0 || stdout != "dir\n" || stderr != "" {
+			t.Errorf("-size %s: status %d, stdout %q, stderr %q", size, status, stdout, stderr)
+		}
+	}
+}
 
 func TestFindExecUsesOnlyRegisteredCommands(t *testing.T) {
 	engine := New()
@@ -47,6 +59,46 @@ func TestFindExecAndDeletePreflight(t *testing.T) {
 	status, err = engine.Run(t.Context(), workspace, "find /project/a.txt -exec cat '{}' ';'", &out, &diagnostic)
 	if status != 1 || !errors.Is(err, ErrExecutionLimit) {
 		t.Fatalf("status %d, err %v, want nested step limit", status, err)
+	}
+}
+
+func TestFindRedirectLimitBeforeDelete(t *testing.T) {
+	for _, tc := range []struct {
+		action, redirect, initial string
+		firstDeleted              bool
+	}{
+		{"-print", ">out", "", true},
+		{"-print0", ">>out", "xxx", false},
+		{"-print", ">>out", "x", true},
+	} {
+		t.Run(tc.action+tc.redirect+tc.initial, func(t *testing.T) {
+			ws := syntaxWorkspace(t)
+			for _, name := range []string{"a", "b", "c"} {
+				if err := ws.WriteFile(t.Context(), name, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := ws.WriteFile(t.Context(), "out", []byte(tc.initial)); err != nil {
+				t.Fatal(err)
+			}
+			engine := New()
+			engine.MaxIntermediateBytes = 3
+			script := "find a b c " + tc.action + " -delete " + tc.redirect
+			status, err := engine.Run(t.Context(), ws, script, io.Discard, io.Discard)
+			if status != 1 || !errors.Is(err, ErrIntermediateLimit) {
+				t.Fatalf("status %d, error %v", status, err)
+			}
+			for _, name := range []string{"a", "b", "c"} {
+				_, err := ws.Stat(t.Context(), name)
+				if tc.firstDeleted && name == "a" {
+					if !errors.Is(err, fs.ErrNotExist) {
+						t.Errorf("first -delete did not run, stat error %v", err)
+					}
+				} else if err != nil {
+					t.Errorf("unexpected deletion of %q: %v", name, err)
+				}
+			}
+		})
 	}
 }
 

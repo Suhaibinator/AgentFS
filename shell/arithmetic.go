@@ -78,29 +78,26 @@ func decimalArithmetic(value string) (string, error) {
 	if len(value) > maxExpansionBytes {
 		return "", fmt.Errorf("arithmetic operand exceeds %d bytes", maxExpansionBytes)
 	}
-	text := strings.TrimSpace(value)
+	text := strings.Trim(value, " \t\n")
 	if text == "" {
 		return "0", nil
 	}
-	negative := text[0] == '-'
-	if negative || text[0] == '+' {
-		text = text[1:]
+	// Unary signs are operators and may be separated from the number.
+	negative := false
+	for len(text) != 0 && (text[0] == '-' || text[0] == '+') {
+		negative = negative != (text[0] == '-')
+		text = strings.TrimLeft(text[1:], " \t\n")
 	}
 	token := text
 	invalid := func(reason string) (string, error) {
 		return "", fmt.Errorf("%s: %s (error token is %q)", value, reason, token)
 	}
+	if text == "" {
+		token = strings.TrimLeft(value, " \t\n")
+		return invalid("syntax error: operand expected")
+	}
 	base := 10
-	if baseText, digits, custom := strings.Cut(text, "#"); custom {
-		if strings.HasPrefix(baseText, "0") {
-			return invalid("invalid number")
-		}
-		parsed, err := strconv.ParseUint(baseText, 10, 8)
-		if err != nil || parsed < 2 || parsed > 64 {
-			return invalid("invalid arithmetic base")
-		}
-		base, text = int(parsed), digits
-	} else if len(text) > 1 && text[0] == '0' {
+	if len(text) > 1 && text[0] == '0' {
 		base = 8
 		if text[1] == 'x' || text[1] == 'X' {
 			base, text = 16, text[2:]
@@ -108,6 +105,12 @@ func decimalArithmetic(value string) (string, error) {
 				return "0", nil
 			}
 		}
+	} else if baseText, digits, custom := strings.Cut(text, "#"); custom {
+		parsed, err := strconv.ParseUint(baseText, 10, 8)
+		if err != nil || parsed < 2 || parsed > 64 {
+			return invalid("invalid arithmetic base")
+		}
+		base, text = int(parsed), digits
 	}
 	if text == "" {
 		return invalid("invalid integer constant")
@@ -116,6 +119,9 @@ func decimalArithmetic(value string) (string, error) {
 	var number uint64
 	for i := 0; i < len(text); i++ {
 		c := text[i]
+		if c == '#' {
+			return invalid("invalid number")
+		}
 		if base <= 36 && 'A' <= c && c <= 'Z' {
 			c += 'a' - 'A'
 		}

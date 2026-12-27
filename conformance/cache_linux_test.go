@@ -267,6 +267,18 @@ func TestLinuxCacheIgnoreFiles(t *testing.T) {
 		"echo '[z-a].txt' > .ignore; rg --no-ignore-messages --sort path -l alpha .",
 		"echo '[z-a].txt' > extra; rg --ignore-file extra --sort path -l alpha .",
 		"rg -g '[z-a].txt' -l alpha .",
+		"echo 'a.txt\t' >.ignore; rg --sort path -l alpha .",
+		"echo 'a.txt\u00a0' >.rgignore; rg --sort path -l alpha .",
+		"echo 'a.txt\\ ' >.ignore; echo alpha >'a.txt '; rg --sort path -l alpha .",
+		"echo 'a.txt\\  ' >.ignore; rg --sort path -l alpha .",
+		"echo 'dir\\/' >.ignore; rg --sort path -l alpha .",
+		"echo '![z-a]/' >.ignore; rg --sort path -l alpha .",
+		"printf '*\\n!\\n' >.ignore; rg --sort path -l alpha .",
+		"echo 'tail\\' >extra; rg --ignore-file extra --sort path -l alpha .",
+		"rg --sort path -g 'a.txt  ' -l alpha .",
+		"rg --sort path -g '!a.txt\\' -l alpha .",
+		"rg --sort path -g '#ignored[' -l alpha .",
+		"rg --sort path -g '!' -l alpha .",
 		"echo '*.{txt,md}' > .ignore; rg --sort path -l alpha .",
 		"printf '# test\\n[z-a].txt\\n[missing\\n{bad\\n*.txt\\n' > .ignore; rg --sort path -l alpha .",
 		"rg --sort path --ignore-file extra -l alpha .",
@@ -284,6 +296,26 @@ func TestLinuxCacheIgnoreFiles(t *testing.T) {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
 				{name: "extra", data: "*.txt\n"}, {name: "more", data: "!/a.txt\n"},
+			}})
+		})
+	}
+}
+
+func TestLinuxCacheRipgrepGlobBytes(t *testing.T) {
+	for _, script := range []string{
+		"rg --sort path -g '?.out' --files .",
+		"rg --sort path -g '??.out' --files .",
+		"rg --sort path -g '[é].out' --files .",
+		"rg --sort path -g '[é-è].out' --files .",
+		"rg --sort path -g 'é/?.out' --files .",
+		"rg --sort path --glob-case-insensitive -g 'é.OUT' --files .",
+		"echo '?.out' >é/.ignore; rg --sort path --files é",
+		"echo '??.out' >.rgignore; rg --sort path -l alpha .",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "x.out", data: "alpha\n"}, {name: "é.out", data: "alpha\n"}, {name: "É.out", data: "alpha\n"},
+				{name: "é/x.out", data: "alpha\n"}, {name: "é/é.out", data: "alpha\n"},
 			}})
 		})
 	}

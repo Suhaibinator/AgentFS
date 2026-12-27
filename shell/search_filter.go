@@ -1,11 +1,13 @@
 package shell
 
 import (
+	"bytes"
 	"fmt"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 type fileRule struct {
@@ -30,13 +32,16 @@ func (r fileRules) decide(name string, dir bool) (include, decided bool) {
 	return false, !dir && r.hasIncludes
 }
 
-func (r *fileRules) add(glob string, include, fold bool) error {
-	pattern, dirOnly := strings.CutSuffix(glob, "/")
+func (r *fileRules) add(glob string, fold bool) error {
+	display, pattern, negate, dirOnly := splitIgnoreLine(glob, true)
+	if display == "" {
+		return nil
+	}
+	include := !negate
 	anchored := strings.Contains(pattern, "/")
-	pattern = strings.TrimPrefix(pattern, "/")
-	expr, err := overrideGlob(pattern)
+	expr, err := ripgrepPathGlob(pattern)
 	if err != nil {
-		return fmt.Errorf("error parsing glob '%s': %w", glob, err)
+		return fmt.Errorf("error parsing glob '%s': %w", display, err)
 	}
 	if !anchored {
 		expr = "(?:.*/)?" + expr
@@ -47,67 +52,59 @@ func (r *fileRules) add(glob string, include, fold bool) error {
 	}
 	re, err := regexp.Compile(flags + "^" + expr + "$")
 	if err != nil {
-		return fmt.Errorf("error parsing glob '%s': %w", glob, err)
+		return fmt.Errorf("error parsing glob '%s': %w", display, err)
 	}
 	r.rules = append(r.rules, fileRule{pattern: re, include: include, dirOnly: dirOnly})
 	r.hasIncludes = r.hasIncludes || include
 	return nil
 }
 
-// Translate brace alternatives in a single expression. Expanding a product
-// of alternating groups into separate patterns would cost exponential space.
-func overrideGlob(glob string) (string, error) {
-	var expr strings.Builder
-	start, depth := 0, 0
-	for i := 0; i < len(glob); i++ {
-		switch glob[i] {
-		case '\\':
-			i++
-			continue
-		case '[':
-			end, ok := posixBracketEnd(glob, i)
-			if !ok {
-				return "", fmt.Errorf("unclosed character class; missing ']'")
-			}
-			i = end - 1
-			continue
-		case '{', '}':
-		case ',':
-			if depth == 0 {
-				continue
-			}
-		default:
-			continue
-		}
-		part, err := ignoreGlob(glob[start:i])
-		if err != nil {
-			return "", err
-		}
-		expr.WriteString(part)
-		switch glob[i] {
-		case '{':
-			depth++
-			expr.WriteString("(?:")
-		case '}':
-			if depth == 0 {
-				return "", fmt.Errorf("unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)")
-			}
-			depth--
-			expr.WriteByte(')')
-		case ',':
-			expr.WriteByte('|')
-		}
-		start = i + 1
+// Ripgrep validates range endpoints as characters, then matches the path
+// as bytes. Keep the original characters in reversed-range diagnostics.
+func ripgrepPathGlob(pattern string) (string, error) {
+	expr, err := ignoreGlob(strings.TrimPrefix(pattern, "/"), posixDialect{})
+	return patternBytes(expr), err
+}
+
+// Globset has no nested POSIX classes or escapes inside a class. A ']'
+// is literal only as the first member, after any negation. Copy UTF-8
+// literals now so the completed expression can be encoded for byte matching.
+func ripgrepClass(out *bytes.Buffer, glob string, start int) (int, error) {
+	i := start + 1
+	out.WriteByte('[')
+	if i < len(glob) && (glob[i] == '!' || glob[i] == '^') {
+		out.WriteByte('^')
+		i++
 	}
-	if depth > 0 {
-		return "", fmt.Errorf("unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)")
+	member := func(r rune) {
+		if strings.ContainsRune(`\^-[]`, r) {
+			out.WriteByte('\\')
+		}
+		out.WriteRune(r)
 	}
-	part, err := ignoreGlob(glob[start:])
-	if err != nil {
-		return "", err
+	for first := true; i < len(glob); first = false {
+		if !first && glob[i] == ']' {
+			out.WriteByte(']')
+			return i + 1, nil
+		}
+		low, size := utf8.DecodeRuneInString(glob[i:])
+		i += size
+		high := low
+		// A chained range such as a-c-b replaces the high endpoint.
+		for i+1 < len(glob) && glob[i] == '-' && glob[i+1] != ']' {
+			high, size = utf8.DecodeRuneInString(glob[i+1:])
+			if low > high {
+				return 0, fmt.Errorf("invalid range; '%c' > '%c'", low, high)
+			}
+			i += 1 + size
+		}
+		member(low)
+		if high != low {
+			out.WriteByte('-')
+			member(high)
+		}
 	}
-	expr.WriteString(part)
-	return expr.String(), nil
+	return 0, fmt.Errorf("unclosed character class; missing ']'")
 }
 
 // Glob overrides take priority over ignore files. A type can whitelist a
@@ -115,13 +112,20 @@ func overrideGlob(glob string) (string, error) {
 func (o *textSearch) visible(cwd, name string, dir bool, families [][]ignoreRule) bool {
 	if len(o.globs.rules) != 0 {
 		relative := strings.TrimPrefix(name, strings.TrimSuffix(cwd, "/")+"/")
-		if include, decided := o.globs.decide(relative, dir); decided {
+		if include, decided := o.globs.decide(patternBytes(relative), dir); decided {
 			return include
 		}
 	}
 	whitelist := false
+	var encoded string
 	for _, family := range slices.Backward(families) {
-		if ignored, matched := ignoreDecision(family, name, dir); matched {
+		if len(family) == 0 {
+			continue
+		}
+		if encoded == "" {
+			encoded = patternBytes(name)
+		}
+		if ignored, matched := ignoreDecision(family, encoded, dir); matched {
 			if ignored {
 				return false
 			}

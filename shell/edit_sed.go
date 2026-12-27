@@ -1,15 +1,16 @@
 package shell
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"slices"
+	"regexp/syntax"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 )
@@ -21,12 +22,12 @@ type sedAddress struct {
 	expression bool
 }
 
-func (address sedAddress) matches(line []byte, number int, last bool, previous **lineRegexp) (bool, error) {
+func (address sedAddress) matches(line []byte, number int, last func() (bool, error), previous **lineRegexp) (bool, error) {
 	switch {
 	case address.line > 0:
 		return address.line == number, nil
 	case address.last:
-		return last, nil
+		return last()
 	case address.expression:
 		pattern, err := resolveSedRegexp(address.pattern, previous)
 		if err != nil {
@@ -45,6 +46,7 @@ type sedOperation struct {
 	pattern     *lineRegexp
 	replacement string
 	maxGroup    int
+	occurrence  int
 	global      bool
 	print       bool
 }
@@ -115,23 +117,21 @@ parse:
 	}
 	if inPlace {
 		if len(paths) == 0 {
-			return usageErrorf("-i requires at least one file")
+			return sedInputError(c, errors.New("no input files"), 4)
 		}
-		if slices.Contains(paths, "-") {
-			return usageErrorf("-i requires a file path")
-		}
+		// For an in-place edit, even "-" is a literal file name.
 		return atomicEdit(c, func() error {
 			for _, name := range paths {
-				entry, err := c.FS.Stat(ctx, name)
+				entry, err := c.statEditPath(ctx, name)
 				if err != nil {
-					return sedReadError(c, err)
+					return sedReadError(c, name, err)
 				}
 				if !entry.Mode.IsRegular() {
-					return sedInputError(c, fmt.Errorf("cannot edit %q: not a regular file", name), 4)
+					return sedInputError(c, fmt.Errorf("couldn't edit %s: not a regular file", name), 4)
 				}
-				data, err := c.FS.ReadFile(ctx, name)
+				data, err := readTextFile(ctx, c.FS, name)
 				if err != nil {
-					return sedReadError(c, err)
+					return sedReadError(c, name, err)
 				}
 				var output bytes.Buffer
 				file := &Call{Stdin: bytes.NewReader(data), Stdout: &output}
@@ -210,13 +210,9 @@ func parseSed(script string, dialect posixDialect) ([]sedOperation, error) {
 			if operation.pattern != nil && operation.maxGroup > operation.pattern.NumSubexp() {
 				return nil, fmt.Errorf("sed: replacement refers to undefined group %d", operation.maxGroup)
 			}
-			for script != "" && (script[0] == 'g' || script[0] == 'p') {
-				if script[0] == 'g' && operation.global {
-					return nil, errors.New("repeated sed substitution flag 'g'")
-				}
-				operation.global = operation.global || script[0] == 'g'
-				operation.print = operation.print || script[0] == 'p'
-				script = script[1:]
+			script, err = operation.parseSubstitutionFlags(script)
+			if err != nil {
+				return nil, err
 			}
 		default:
 			return nil, fmt.Errorf("unsupported sed command %q", operation.command)
@@ -227,6 +223,37 @@ func parseSed(script string, dialect posixDialect) ([]sedOperation, error) {
 		}
 		operations = append(operations, operation)
 	}
+}
+
+func (operation *sedOperation) parseSubstitutionFlags(script string) (string, error) {
+	for script != "" {
+		switch script[0] {
+		case ' ', '\t':
+		case 'g':
+			if operation.global {
+				return "", errors.New("repeated sed substitution flag 'g'")
+			}
+			operation.global = true
+		case 'p':
+			operation.print = true
+		default:
+			digits, rest := decimalDigits(script)
+			if digits == "" {
+				return script, nil
+			}
+			if operation.occurrence != 0 {
+				return "", errors.New("repeated sed substitution number")
+			}
+			number, err := strconv.Atoi(digits)
+			if err != nil || number == 0 {
+				return "", fmt.Errorf("invalid sed substitution number %q", digits)
+			}
+			operation.occurrence, script = number, rest
+			continue
+		}
+		script = script[1:]
+	}
+	return script, nil
 }
 
 func parseSedAddress(script string, dialect posixDialect) (sedAddress, string, error) {
@@ -300,7 +327,8 @@ func sedRegexp(value string, dialect posixDialect) (*lineRegexp, error) {
 		// character, even when the rest of sed runs in a UTF-8 locale.
 		dialect.byteMode, dialect.unicodeClasses = true, false
 	}
-	translated, err := translatePOSIX(value, dialect)
+	t := posixTranslator{pattern: value, dialect: dialect}
+	translated, err := t.translate()
 	if err != nil {
 		return nil, err
 	}
@@ -308,9 +336,32 @@ func sedRegexp(value string, dialect posixDialect) (*lineRegexp, error) {
 	// space. GNU sed's dot matches them along with other characters.
 	pattern, err := compilePOSIXLineRegexp("(?s)"+translated, dialect.unicodeClasses)
 	if err == nil {
+		if len(t.localeBrackets) == 0 && sedLiteralByteMatches(pattern) {
+			pattern.byteMode, pattern.rejectInvalid = true, false
+		}
 		pattern.Longest()
 	}
 	return pattern, err
+}
+
+// GNU sed can advance one byte after an empty match, even inside a UTF-8
+// character. Literal lists such as [ab] allow this, but even a singleton
+// range like [a-a] needs rune positions, as do named classes and dots.
+func sedLiteralByteMatches(pattern *lineRegexp) bool {
+	if pattern.byteMode || pattern.hasAssertions || !pattern.re.MatchString("") {
+		return false
+	}
+	for _, inst := range pattern.prog.Inst {
+		switch inst.Op {
+		case syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+			return false
+		case syntax.InstRune, syntax.InstRune1:
+			if len(inst.Rune) > 0 && inst.Rune[len(inst.Rune)-1] >= utf8.RuneSelf {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // GNU sed interprets numeric escapes before reading regex operators. Adjacent
@@ -355,22 +406,42 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 	ranges := make([]bool, len(operations))
 	lineNumber := 0
 	missingNewline := false
+	firstOutput := true
 	var previous *lineRegexp
-	process := func(raw string, last bool) error {
+	process := func(raw string, last func() (bool, error)) error {
 		lineNumber++
 		line := []byte(strings.TrimSuffix(raw, "\n"))
 		ending := ""
-		if !last || strings.HasSuffix(raw, "\n") {
+		if strings.HasSuffix(raw, "\n") {
 			ending = "\n"
 		}
 		// GNU sed ends each output of an unterminated last line with a
 		// newline when more output follows it.
 		writeLine := func() error {
+			prependNewline := missingNewline
+			missingNewline = ending == ""
+			if out, ok := c.Stdout.(*bufferedUtilityOutput); ok {
+				// sed uses fwrite for the body and a separate putc for
+				// the terminator. Only the body can publish a full block
+				// when the first line exactly fills the buffer.
+				if prependNewline {
+					if err := out.WriteByte('\n'); err != nil {
+						return err
+					}
+				}
+				if err := writeGNUBlock(out, line, firstOutput); err != nil {
+					return err
+				}
+				firstOutput = false
+				if !missingNewline {
+					return out.WriteByte('\n')
+				}
+				return nil
+			}
 			text := string(line) + ending
-			if missingNewline {
+			if prependNewline {
 				text = "\n" + text
 			}
-			missingNewline = ending == ""
 			return writeText(c.Stdout, text)
 		}
 		for j, operation := range operations {
@@ -390,7 +461,11 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 				case end.line > 0:
 					ranges[j] = lineNumber < end.line
 				case end.last:
-					ranges[j] = !last
+					done, err := last()
+					if err != nil {
+						return err
+					}
+					ranges[j] = !done
 				default:
 					ranges[j] = true
 					if inRange {
@@ -433,29 +508,10 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 		return nil
 	}
 
-	// Keep one input line pending so $ works across empty files and boundaries.
-	var pending string
-	err := sedInputs(ctx, c, paths, func(r io.Reader) error {
-		return textLines(ctx, r, func(line string) error {
-			if pending != "" {
-				if err := process(pending, false); err != nil {
-					return err
-				}
-			}
-			pending = line
-			return nil
-		})
-	})
-	if _, operandFailure := errors.AsType[exitError](err); err != nil && !operandFailure || pending == "" {
-		return err
-	}
-	if processErr := process(pending, true); processErr != nil {
-		return processErr
-	}
-	return err
+	return sedInputs(ctx, c, paths, process)
 }
 
-func sedInputs(ctx context.Context, c *Call, paths []string, read func(io.Reader) error) error {
+func sedInputs(ctx context.Context, c *Call, paths []string, process func(string, func() (bool, error)) error) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
@@ -463,43 +519,97 @@ func sedInputs(ctx context.Context, c *Call, paths []string, read func(io.Reader
 	if stdin == nil {
 		stdin = strings.NewReader("")
 	}
+	var input *bufio.Reader
+	var name string
 	var status error
-	for _, name := range paths {
-		if err := ctx.Err(); err != nil {
+	output := outputRedirect(c.Stdout)
+	var alias *fileInput
+	closeAlias := func() {
+		if alias != nil {
+			c.shell.files.closeInput(alias)
+			alias = nil
+		}
+	}
+	defer closeAlias()
+	// Advance to the next available byte, crossing empty operands. GNU
+	// sed treats a directory as empty when evaluating $, but a normal
+	// attempt to read the same operand fails.
+	advance := func(lookahead bool) error {
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if input != nil {
+				_, err := input.Peek(1)
+				if err == nil {
+					return nil
+				}
+				input = nil
+				if errors.Is(err, syscall.EISDIR) {
+					if !lookahead {
+						return sedInputError(c, fmt.Errorf("read error on %s: Is a directory", name), 4)
+					}
+				} else if err != io.EOF {
+					return err
+				}
+			}
+			closeAlias()
+			if len(paths) == 0 {
+				return nil
+			}
+			name, paths = paths[0], paths[1:]
+			if name == "-" {
+				name, input = "stdin", bufio.NewReader(stdin)
+				continue
+			}
+			path, data, err := readResolvedTextFile(ctx, c.FS, name)
+			switch {
+			case err == nil && output != nil && output.file.path == path:
+				// A named input has its own position but sees full blocks
+				// as they are appended, just like redirected stdin.
+				alias = output.file.openInput(data)
+				input = bufio.NewReader(alias)
+			case err == nil:
+				input = bufio.NewReader(bytes.NewReader(data))
+			case errors.Is(err, syscall.EISDIR):
+				input = bufio.NewReader(directoryInput{})
+			default:
+				if err := sedReadError(c, name, err); err != Exit(2) {
+					return err
+				}
+				status = Exit(2)
+			}
+		}
+	}
+	last := func() (bool, error) {
+		err := advance(true)
+		return input == nil, err
+	}
+	for {
+		if err := advance(false); err != nil {
 			return err
 		}
-		if name == "-" {
-			if err := read(stdin); err != nil {
-				return err
-			}
-			continue
+		if input == nil {
+			return status
 		}
-
-		data, err := c.FS.ReadFile(ctx, name)
-		if err == nil {
-			if err := read(bytes.NewReader(data)); err != nil {
-				return err
-			}
-			continue
+		line, err := input.ReadString('\n')
+		if err == io.EOF {
+			input = nil
+		} else if err != nil {
+			return err
 		}
-		if !errors.Is(err, fs.ErrNotExist) && ctx.Err() == nil {
-			if entry, statErr := c.FS.Stat(ctx, name); statErr == nil && entry.Mode.IsDir() {
-				return sedInputError(c, fmt.Errorf("read error on %q: is a directory", name), 4)
-			}
+		if err := process(line, last); err != nil {
+			return err
 		}
-		if readErr := sedReadError(c, err); readErr != Exit(2) {
-			return readErr
-		}
-		status = Exit(2)
 	}
-	return status
 }
 
-func sedReadError(c *Call, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+func sedReadError(c *Call, name string, err error) error {
+	if isContextInterruption(err) || isLimitError(err) {
 		return err
 	}
-	return sedInputError(c, err, 2)
+	reason, _ := linuxError(err)
+	return sedInputError(c, fmt.Errorf("can't read %s: %s", name, reason), 2)
 }
 
 func sedInputError(c *Call, err error, status int) error {
@@ -512,18 +622,24 @@ func sedInputError(c *Call, err error, status int) error {
 }
 
 func (operation sedOperation) substitute(line []byte) ([]byte, bool) {
-	limit := 1
+	// The number selects the first replacement. With g, GNU sed also
+	// replaces every subsequent match in the current pattern space.
+	first := max(1, operation.occurrence)
+	if first > len(line)+1 {
+		return line, false
+	}
+	limit := first
 	if operation.global {
 		limit = -1
 	}
 	matches := operation.pattern.FindAllSubmatchIndex(line, limit)
-	if len(matches) == 0 {
+	if len(matches) < first {
 		return line, false
 	}
 	var output bytes.Buffer
 	end := 0
 	var literal []byte
-	for _, match := range matches {
+	for _, match := range matches[first-1:] {
 		output.Write(line[end:match[0]])
 		replacement := sedCaseWriter{output: &output}
 		flushLiteral := func() {

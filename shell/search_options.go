@@ -3,6 +3,7 @@ package shell
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -65,6 +66,11 @@ type textSearch struct {
 
 func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 	options := textSearch{recordEnd: "\n", flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, maxDepth: -1, groupSeparator: "--\n", matchSeparator: ":", contextSeparator: "-"}
+	if !ripgrep {
+		// GNU grep distinguishes the default limit from an explicit
+		// negative -m when checking whether an input is also stdout.
+		options.maxCount = math.MaxInt
+	}
 	contextLines := -1
 	var operands []string
 	for len(args) > 0 {
@@ -145,8 +151,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 	}
 	for _, arg := range options.globArgs {
-		glob, negate := strings.CutPrefix(arg.value, "!")
-		if err := options.globs.add(glob, !negate, arg.fold || options.foldGlobs); err != nil {
+		if err := options.globs.add(arg.value, arg.fold || options.foldGlobs); err != nil {
 			return options, err
 		}
 	}
@@ -179,9 +184,6 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 	options.showContext = options.passthru || options.before > 0 || options.after > 0 || !ripgrep && (options.before == 0 || options.after == 0)
 	if ripgrep && options.groupSeparator != "" {
 		options.groupSeparator = strings.TrimSuffix(options.groupSeparator, "\n") + options.outputEnd()
-	}
-	if !ripgrep && options.flags['o'] {
-		options.showContext = false
 	}
 	options.before = max(0, options.before)
 	options.after = max(0, options.after)

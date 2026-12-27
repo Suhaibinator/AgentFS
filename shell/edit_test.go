@@ -134,14 +134,17 @@ func TestEditPathOperandsAndCopyPermissions(t *testing.T) {
 		{"cp", []string{"/project/a.txt/", "/project/copied"}},
 		{"cp", []string{"/project/a.txt", "/project/missing/../copied"}},
 		{"mv", []string{"/project/a.txt/", "/project/moved"}},
-		{"rm", []string{"-f", "/project/a.txt/"}},
-		{"rm", []string{"-f", "/project/a.txt/missing"}},
+		{"rm", []string{"/project/a.txt/"}},
+		{"rm", []string{"/project/a.txt/missing"}},
 		{"mkdir", []string{"-p", "/project/a.txt/../new"}},
 		{"apply_patch", []string{"*** Begin Patch\n*** Add File: /project/a.txt/../new\n+new\n*** End Patch"}},
 	} {
 		if err := run(test.command, test.args...); err == nil {
 			t.Errorf("%s %q succeeded", test.command, test.args)
 		}
+	}
+	if err := run("rm", "-f", "/project/a.txt/", "/project/a.txt/missing", "/project/a.txt/../a.txt"); err != nil {
+		t.Errorf("rm -f through non-directory: %v", err)
 	}
 	if contents, err := filesystem.ReadFile(ctx, "/project/a.txt"); err != nil || string(contents) != "executable" {
 		t.Fatalf("copy contents after failed commands = %q, error = %v", contents, err)
@@ -221,8 +224,64 @@ func TestRemoveSkipsDotOperands(t *testing.T) {
 	}
 	writeTestTree(t, workspace, map[string]string{"/w/.hidden": "h\n", "/w/visible": "v\n", "/w/.dir/x": "x\n"})
 	stdout, stderr, status := runShellScript(t, workspace, "cd /w; rm -rf .*; echo $?; ls -a; rm ./..; echo $?")
-	if status != 0 || stdout != "1\n.\n..\nvisible\n1\n" || strings.Count(stderr, "refusing to remove") != 3 {
+	if status != 0 || stdout != "1\n.\n..\nvisible\n1\n" ||
+		strings.Count(stderr, "refusing to remove") != 2 || !strings.HasSuffix(stderr, "rm: cannot remove './..': Is a directory\n") {
 		t.Fatalf("status %d, stdout %q, stderr %q", status, stdout, stderr)
+	}
+}
+
+func TestWorkingDirectoryGuardsAndRollback(t *testing.T) {
+	for _, script := range []string{
+		"mv ../dir /scratch",
+		"result=$(cd ..; mv dir /scratch)",
+		"mv ../dir ../missing ../dest",
+		"result=$(cd ..; mv dir missing dest)",
+		"rm -rf ../dir",
+		"result=$(cd ..; rm -rf dir)",
+		"mv .. ../moved",
+		"mv . ../moved",
+	} {
+		t.Run(script, func(t *testing.T) {
+			ws, _, _ := gitFixture(t)
+			if err := ws.Mkdir(t.Context(), "dest", false); err != nil {
+				t.Fatal(err)
+			}
+			stamp := ws.State.ModificationClock
+			status, out, diag := runScript(t, ws, "cd dir; "+script+"; echo $?; pwd; echo \"$PWD\"; cat file.txt")
+			if status != 0 || out != "1\n/project/dir\n/project/dir\nold\n" || diag == "" {
+				t.Fatalf("status %d, stdout %q, stderr %q", status, out, diag)
+			}
+			if ws.State.Cwd != "/project/dir" || ws.State.ModificationClock != stamp {
+				t.Fatalf("failed edit changed directory or tree: cwd=%q clock=%d, want %d", ws.State.Cwd, ws.State.ModificationClock, stamp)
+			}
+		})
+	}
+}
+
+func TestDeleteCannotRemoveSuspendedWorkingDirectory(t *testing.T) {
+	for _, script := range []string{
+		"result=$(cd ..; find d -delete)",
+		"result=$(cd ..; inner=$(find ./d -delete))",
+		"true | { cd ..; find d -delete; }",
+		"result=$(cd ..; rm -rf d)",
+	} {
+		t.Run(script, func(t *testing.T) {
+			ws := syntaxWorkspace(t)
+			status, out, diag := runScript(t, ws, "mkdir d; cd d; "+script+"; echo $?; pwd; test -d .")
+			if status != 0 || out != "1\n/w/d\n" || !strings.Contains(diag, "directory contains the working directory") || ws.State.Cwd != "/w/d" {
+				t.Fatalf("status %d, stdout %q, stderr %q, cwd %q", status, out, diag, ws.State.Cwd)
+			}
+		})
+	}
+}
+
+func TestMoveCannotDisplaceOpenDirectory(t *testing.T) {
+	for _, script := range []string{"mv ../../dir ..", "result=$(cd ../..; mv dir dest)"} {
+		ws, _, _ := gitFixture(t)
+		status, out, diag := runScript(t, ws, "mkdir -p dest/dir; cd dest/dir; "+script+"; echo $?; cat ../../dir/file.txt")
+		if status != 0 || out != "1\nold\n" || diag == "" || ws.State.Cwd != "/project/dest/dir" {
+			t.Fatalf("%q: status %d, stdout %q, stderr %q, cwd %q", script, status, out, diag, ws.State.Cwd)
+		}
 	}
 }
 
@@ -252,5 +311,33 @@ func TestCopyForceRollbackAndEmptyOperands(t *testing.T) {
 		if data, err := ws.ReadFile(ctx, "dest/a.txt"); err != nil || string(data) != "original" {
 			t.Fatalf("%q destination data %q, err=%v", script, data, err)
 		}
+	}
+}
+
+func TestCopyChecksReadPermissionBeforeForce(t *testing.T) {
+	ctx := t.Context()
+	ws, _, _ := gitFixture(t)
+	if err := ws.WriteFileMode(ctx, "src", []byte("private"), 0244); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.WriteFileMode(ctx, "dest", []byte("keep"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{"cp ./src new", "cp ./src dest", "cp -f ./src dest"} {
+		stamp := ws.State.ModificationClock
+		status, out, diag := runScript(t, ws, script)
+		if status != 1 || out != "" || diag != "cp: cannot open './src' for reading: Permission denied\n" || ws.State.ModificationClock != stamp {
+			t.Fatalf("%q: status %d, stdout %q, stderr %q, clock %d, want %d", script, status, out, diag, ws.State.ModificationClock, stamp)
+		}
+	}
+	if status, _, diag := runScript(t, ws, "mv src /scratch"); status != 1 || diag != "mv: cannot open 'src' for reading: Permission denied\n" {
+		t.Fatalf("move across mounts: status %d, stderr %q", status, diag)
+	}
+	// A rename within one filesystem doesn't open the source for reading.
+	if status, _, diag := runScript(t, ws, "mv src renamed"); status != 0 || diag != "" {
+		t.Fatalf("mv: status %d, stderr %q", status, diag)
+	}
+	if data, err := ws.ReadFile(ctx, "renamed"); err != nil || string(data) != "private" {
+		t.Fatalf("renamed: %q, %v", data, err)
 	}
 }

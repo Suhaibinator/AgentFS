@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -30,17 +32,21 @@ func textCommands() map[string]Command {
 	}
 }
 
-// textInputs opens each operand in order, using stdin for "-" or an empty list.
-func textInputs(ctx context.Context, c *Call, paths []string, read func(string, io.Reader) error) error {
-	return readTextInputs(ctx, c, paths, "", read)
-}
-
-// Commands that supply their name report operand errors and keep reading.
+// Open each operand in order, using stdin for "-" or an empty list.
 func readTextInputs(ctx context.Context, c *Call, paths []string, command string, read func(string, io.Reader) error) error {
-	return readTextOperands(ctx, c, paths, command, read, nil)
+	return readTextOperands(ctx, c, paths, command, func(in textOperand) error {
+		return read(in.name, in.reader)
+	}, nil)
 }
 
-func readTextOperands(ctx context.Context, c *Call, paths []string, command string, read func(string, io.Reader) error, unreadable func(string, error) error) error {
+type textOperand struct {
+	name   string
+	reader io.Reader
+	path   string // resolved path for a named file, empty for standard input
+	data   []byte // contents when the named file was opened
+}
+
+func readTextOperands(ctx context.Context, c *Call, paths []string, command string, read func(textOperand) error, unreadable func(string, error) error) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
@@ -50,32 +56,39 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if name == "-" {
+		in := textOperand{name: name}
+		var err error
+		if name != "-" {
+			in.path, in.data, err = readResolvedTextFile(ctx, c.FS, name)
+			in.reader = bytes.NewBuffer(in.data)
+		} else if _, directory := stdin.(directoryInput); directory {
+			err = syscall.EISDIR
+		} else {
 			if stdin == nil {
 				stdin = strings.NewReader("")
 			}
 			stdin = bufio.NewReader(stdin)
-			if err := read(name, stdin); err != nil {
+			in.reader = stdin
+		}
+		if err != nil {
+			if ctx.Err() != nil || isLimitError(err) {
 				return err
 			}
-			continue
-		}
-		data, err := readTextFile(ctx, c.FS, name)
-		if err != nil {
-			if command == "" || ctx.Err() != nil {
-				return err
+			// sort and uniq stop at the first unreadable input.
+			if command == "sort" || command == "uniq" {
+				return c.fileDiagnostic(command, name, err)
 			}
 			if unreadable != nil {
 				if err := unreadable(name, err); err != nil {
 					return err
 				}
-			} else if err := reportTextOperand(c, command, fileDiagnostic(command, name, err)); err != nil {
+			} else if err := reportTextOperand(c, command, c.fileDiagnostic(command, name, err)); err != nil {
 				return err
 			}
 			status = Exit(1)
 			continue
 		}
-		if err := read(name, bytes.NewBuffer(data)); err != nil {
+		if err := read(in); err != nil {
 			return err
 		}
 	}
@@ -83,6 +96,13 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 }
 
 func reportTextOperand(c *Call, command string, err error) error {
+	// GNU error() flushes stdout even when stderr goes to a different
+	// descriptor. A later operand can observe those bytes.
+	if out, ok := c.Stdout.(*bufferedUtilityOutput); ok {
+		if err := out.Flush(); err != nil {
+			return err
+		}
+	}
 	if c.Stderr == nil {
 		return nil
 	}
@@ -218,16 +238,20 @@ func catCommand(ctx context.Context, c *Call) error {
 	if err != nil {
 		return err
 	}
-	if flags == "" {
-		return readTextInputs(ctx, c, args, "cat", func(_ string, r io.Reader) error {
-			_, err := io.Copy(c.Stdout, textContextReader{ctx, r})
-			return err
-		})
-	}
+	output := outputRedirect(c.Stdout)
+	conflict := false
 	lineNumber := 0
 	atLineStart := true
-	return readTextInputs(ctx, c, args, "cat", func(_ string, r io.Reader) error {
-		return textLines(ctx, r, func(line string) error {
+	err = readTextOperands(ctx, c, args, "cat", func(in textOperand) error {
+		if output != nil && catOverlaps(c.Stdin, in, output) {
+			conflict = true
+			return reportTextOperand(c, "cat", fmt.Errorf("%s: input file is output file", c.quoteOperand(in.name)))
+		}
+		if flags == "" {
+			_, err := io.Copy(c.Stdout, textContextReader{ctx, in.reader})
+			return err
+		}
+		return textLines(ctx, in.reader, func(line string) error {
 			if atLineStart {
 				lineNumber++
 				line = fmt.Sprintf("%6d\t%s", lineNumber, line)
@@ -235,7 +259,25 @@ func catCommand(ctx context.Context, c *Call) error {
 			atLineStart = strings.HasSuffix(line, "\n")
 			return writeText(c.Stdout, line)
 		})
-	})
+	}, nil)
+	if err == nil && conflict {
+		return Exit(1)
+	}
+	return err
+}
+
+// GNU cat rejects copying unread bytes into the same file if the writer
+// would run ahead of the reader. A truncated or exhausted input is safe.
+func catOverlaps(stdin io.Reader, in textOperand, output *redirectWriter) bool {
+	if in.name == "-" {
+		input, ok := stdin.(*fileInput)
+		if !ok || input.file != output.file || input.Len() == 0 {
+			return false
+		}
+		pos, _ := input.Seek(0, io.SeekCurrent)
+		return output.append || int64(output.offset) > pos
+	}
+	return len(in.data) > 0 && in.path == output.file.path && (output.append || output.offset > 0)
 }
 
 type textContextReader struct {
@@ -252,7 +294,8 @@ func (r textContextReader) Read(p []byte) (int, error) {
 
 func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 	count := 10
-	fromStart := false
+	fromStart := !tail
+	argc := len(args)
 	var paths []string
 	for len(args) > 0 {
 		arg := args[0]
@@ -266,7 +309,6 @@ func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 			continue
 		}
 		value := strings.TrimPrefix(arg, "-")
-		explicit := true
 		switch {
 		case arg == "-n" || arg == "--lines":
 			if len(args) == 0 {
@@ -282,25 +324,61 @@ func lineCountArgs(args []string, tail bool) (int, bool, []string, error) {
 			if arg[1] < '0' || arg[1] > '9' {
 				return 0, false, nil, usageErrorf("unsupported option %q", arg)
 			}
-			explicit = false
+			if tail {
+				// Valid obsolete tail forms were converted to -n already.
+				return 0, false, nil, fmt.Errorf("option used in invalid context -- %c", arg[1])
+			}
+			if len(args) != argc-1 {
+				return 0, false, nil, fmt.Errorf("invalid trailing option -- %c\nTry 'head --help' for more information.", arg[1])
+			}
+			value = strings.TrimRight(value, "l")
+		}
+		if tail {
+			// GNU tail remembers a leading + across later -n options.
+			fromStart = fromStart || strings.HasPrefix(value, "+")
+		} else {
+			fromStart = !strings.HasPrefix(value, "-")
 		}
 		digits := value
-		fromStart = explicit && tail && strings.HasPrefix(value, "+")
-		if explicit && (strings.HasPrefix(value, "+") || (tail && strings.HasPrefix(value, "-"))) {
+		if strings.HasPrefix(value, "+") || strings.HasPrefix(value, "-") {
 			digits = digits[1:]
 		}
-		n, err := strconv.Atoi(digits)
-		if errors.Is(err, strconv.ErrRange) && digits != "" && strings.Trim(digits, "0123456789") == "" {
-			// Current GNU coreutils and uutils treat a count beyond the
-			// integer range as unlimited. Nothing here allocates by count.
-			n, err = math.MaxInt, nil
-		}
-		if err != nil || n < 0 || strings.HasPrefix(digits, "-") || strings.HasPrefix(digits, "+") {
+		n, err := strconv.ParseUint(digits, 10, 64)
+		if err != nil && (!errors.Is(err, strconv.ErrRange) || strings.Trim(digits, "0123456789") != "") {
 			return 0, false, nil, usageErrorf("invalid line count %q", value)
 		}
-		count = n
+		// GNU head treats an omitted count saturated at UINTMAX_MAX
+		// as zero lines requested, without consuming even a pipe.
+		if !tail && !fromStart && n == math.MaxUint64 {
+			count, fromStart = 0, true
+		} else {
+			count = int(min(n, math.MaxInt))
+		}
 	}
 	return count, fromStart, paths, nil
+}
+
+// lineWindow stores the last limit lines. Grow only as input arrives, even
+// when a requested count is larger than the maximum integer.
+type lineWindow struct {
+	limit int
+	lines []string
+	next  int
+}
+
+// push returns the line that just fell out of the window, if any.
+func (w *lineWindow) push(line string) string {
+	if w.limit == 0 {
+		return line
+	}
+	if len(w.lines) < w.limit {
+		w.lines = append(w.lines, line)
+		return ""
+	}
+	old := w.lines[w.next]
+	w.lines[w.next] = line
+	w.next = (w.next + 1) % w.limit
+	return old
 }
 
 func lineFileHeader(c *Call, name string, paths []string, index int) error {
@@ -318,112 +396,262 @@ func lineFileHeader(c *Call, name string, paths []string, index int) error {
 	return writeText(c.Stdout, fmt.Sprintf("==> %s <==\n", name))
 }
 
-// lineInputs reads head and tail operands. A directory operand can be opened
-// but not read, so both GNU and BSD print its header before the diagnostic and
-// continue with the next operand; a missing operand gets no header.
-func lineInputs(ctx context.Context, c *Call, paths []string, command string, header func(string) error, read func(string, io.Reader) error) error {
+type lineReadMode int
+
+const (
+	readLines      lineReadMode = iota
+	readHeadBlocks              // head can read its own output on subsequent reads.
+	openOnly                    // head -n 0 prints headers without reading.
+	copyFromStart               // tail -n +0 and +1 fail immediately on a read error.
+)
+
+// A directory operand opens successfully but fails when read, so it gets a
+// header. An operand that fails to open gets no header.
+func lineInputs(ctx context.Context, c *Call, paths []string, command string, mode lineReadMode, read func(io.Reader) error) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
+	output := outputRedirect(c.Stdout)
 	var status error
+	index := 0
 	for _, name := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		input := c.Stdin
+		_, directory := input.(directoryInput)
+		var path string
+		var data []byte
 		if name != "-" {
-			if entry, err := c.FS.Stat(ctx, name); err == nil && entry.Mode.IsDir() {
-				if err := header(name); err != nil {
-					return err
+			var err error
+			path, data, err = readResolvedTextFile(ctx, c.FS, name)
+			directory = errors.Is(err, syscall.EISDIR)
+			if err != nil && !directory {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				if err := writeText(c.Stderr, fmt.Sprintf("%s: error reading '%s': Is a directory\n", command, name)); err != nil {
+				if err := reportTextOperand(c, command, c.fileDiagnostic(command, name, err)); err != nil {
 					return err
 				}
 				status = Exit(1)
 				continue
 			}
+		} else if input == nil {
+			input = strings.NewReader("")
 		}
-		err := readTextInputs(ctx, c, []string{name}, command, func(name string, r io.Reader) error {
-			if err := header(name); err != nil {
-				return err
-			}
-			return read(name, r)
-		})
-		if _, ok := errors.AsType[exitError](err); ok {
-			status = err
+		if err := lineFileHeader(c, name, paths, index); err != nil {
+			return err
+		}
+		index++
+		if mode == openOnly {
 			continue
 		}
-		if err != nil {
+		if directory {
+			if name == "-" {
+				name = "standard input"
+			}
+			if err := reportTextOperand(c, command, fmt.Errorf("error reading %s: Is a directory", c.quotePath(name))); err != nil {
+				return err
+			}
+			status = Exit(1)
+			if mode == copyFromStart {
+				return status
+			}
+			continue
+		}
+		if output != nil && path != "" && path == output.file.path {
+			// The header may just have flushed a block to this file.
+			// A named head operand can also read subsequent writes,
+			// at an offset independent of any redirected stdin.
+			if output.file.dirty {
+				data = output.file.data
+			}
+			if mode == readHeadBlocks {
+				file := output.file.openInput(data)
+				err := read(file)
+				c.shell.files.closeInput(file)
+				if err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if name != "-" {
+			input = bytes.NewReader(data)
+		}
+		if mode == copyFromStart {
+			if _, err := io.Copy(c.Stdout, textContextReader{ctx, input}); err != nil {
+				return err
+			}
+		} else if err := read(input); err != nil {
 			return err
 		}
 	}
 	return status
 }
 
+const (
+	linuxFileBlock = 4 << 10 // Page and filesystem block size on the Linux reference.
+	headReadSize   = 8 << 10
+)
+
+// GNU head, grep, sed and uniq pass blocks to fwrite. Its first write and writes that
+// overflow the stdio buffer publish whole blocks, keeping any trailing
+// bytes private. A later write that just fills the buffer stays pending.
+func writeGNUBlock(w io.Writer, block []byte, first bool) error {
+	if out, ok := w.(*bufferedUtilityOutput); ok && (first || len(block) > out.Available()) {
+		n := len(block) - (out.Buffered()+len(block))%out.Size()
+		if n > 0 {
+			if _, err := out.Write(block[:n]); err != nil {
+				return err
+			}
+			if err := out.Flush(); err != nil {
+				return err
+			}
+			block = block[n:]
+		}
+	}
+	if len(block) == 0 {
+		return nil
+	}
+	n, err := w.Write(block)
+	if err == nil && n != len(block) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
 func headCommand(ctx context.Context, c *Call) error {
-	count, _, paths, err := lineCountArgs(c.Args, false)
+	count, fromStart, paths, err := lineCountArgs(c.Args, false)
 	if err != nil {
 		return err
 	}
-	done := errors.New("line limit reached")
-	index := 0
-	header := func(name string) error {
-		err := lineFileHeader(c, name, paths, index)
-		index++
-		return err
-	}
-	return lineInputs(ctx, c, paths, "head", header, func(name string, r io.Reader) error {
-		if count == 0 {
-			return nil
-		}
-		// A repeated "-" starts at the position left by the preceding
-		// operand. Discard its read-ahead buffer before seeking again.
-		settle := inputPosition(c.Stdin)
-		remaining, processed := count, int64(0)
-		err := textLines(ctx, r, func(line string) error {
-			if err := writeText(c.Stdout, line); err != nil {
+	if !fromStart && count > 0 {
+		return lineInputs(ctx, c, paths, "head", readLines, func(r io.Reader) error {
+			last := lineWindow{limit: count}
+			var omitted int64
+			printed := false
+			input := r
+			if file, ok := r.(*fileInput); ok {
+				// GNU head locates the suffix in the original file before
+				// copying the prefix, even if stdout appends to that file.
+				input = io.LimitReader(file, int64(file.Len()))
+			}
+			if err := textLines(ctx, input, func(line string) error {
+				out := last.push(line)
+				omitted += int64(len(line) - len(out))
+				if out == "" {
+					return nil
+				}
+				printed = true
+				return writeText(c.Stdout, out)
+			}); err != nil {
 				return err
 			}
-			processed += int64(len(line))
-			remaining--
-			if remaining == 0 {
-				return done
+			// Above one filesystem block GNU head scans backwards. If
+			// there is no prefix to copy, the descriptor stays just after
+			// the first read block relative to the initial position.
+			if file := sharedInputSeeker(r); !printed && omitted > 0 && file != nil {
+				if end, err := file.Seek(0, io.SeekCurrent); err == nil && end > linuxFileBlock {
+					omitted = max(0, omitted-headReadSize)
+				}
 			}
+			restoreReadAhead(r, omitted)
 			return nil
 		})
-		if err == done {
-			if name == "-" {
-				settle(processed)
+	}
+	if fromStart && count == 0 {
+		return lineInputs(ctx, c, paths, "head", openOnly, nil)
+	}
+	first := len(paths) <= 1 // Multiple files start with a header.
+	var buf [headReadSize]byte
+	return lineInputs(ctx, c, paths, "head", readHeadBlocks, func(r io.Reader) error {
+		remaining := count
+		if !fromStart {
+			// With -n -0, head copies small inputs as it reads. Above a
+			// filesystem block it copies only the initial file contents.
+			remaining = math.MaxInt
+			if file, ok := r.(*fileInput); ok && file.Size() > linuxFileBlock {
+				r = io.LimitReader(file, int64(file.Len()))
 			}
-			return nil
 		}
-		return err
+		input := textContextReader{ctx, r}
+		for {
+			n, err := input.Read(buf[:])
+			block := buf[:n]
+			for i, b := range block {
+				if b != '\n' {
+					continue
+				}
+				remaining--
+				if remaining == 0 {
+					block = block[:i+1]
+					// Repeated "-" operands share this offset. Pipes
+					// cannot return the unprinted suffix.
+					restoreReadAhead(r, int64(n-len(block)))
+					break
+				}
+			}
+			if err := writeGNUBlock(c.Stdout, block, first); err != nil {
+				return err
+			}
+			first = false
+			if remaining == 0 || err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
 	})
 }
 
-// tailObsoleteOffset matches the obsolescent "tail +N" form, which GNU and BSD
-// tail accept as the first argument when at most one file operand follows.
-var tailObsoleteOffset = regexp.MustCompile(`^\+([0-9]+)([bcl]?)(f?)$`)
+// GNU tail accepts a leading +N or -N only before at most one file
+// operand. A lone "-" is stdin, and "--" ends option processing.
+var tailObsoleteOffset = regexp.MustCompile(`^([+-][0-9]+)([bcl]?)(f?)$`)
+
+func tailOffsetArgs(args []string) ([]string, error) {
+	if len(args) == 0 {
+		return args, nil
+	}
+	match := tailObsoleteOffset.FindStringSubmatch(args[0])
+	if match == nil {
+		return args, nil
+	}
+	paths := args[1:]
+	if len(paths) > 0 && paths[0] == "--" {
+		paths = paths[1:]
+	} else if len(paths) > 0 && paths[0] != "-" && strings.HasPrefix(paths[0], "-") {
+		return args, nil
+	}
+	if len(paths) > 1 {
+		return args, nil
+	}
+	if match[2] == "b" || match[2] == "c" || match[3] != "" {
+		return nil, usageErrorf("unsupported obsolete option %q. Use tail -n +N for a line offset", args[0])
+	}
+	return append([]string{"-n", match[1], "--"}, paths...), nil
+}
 
 func tailCommand(ctx context.Context, c *Call) error {
-	args := c.Args
-	if len(args) > 0 && len(args) <= 2 {
-		if match := tailObsoleteOffset.FindStringSubmatch(args[0]); match != nil {
-			if match[2] == "b" || match[2] == "c" || match[3] != "" {
-				return usageErrorf("unsupported obsolete option %q. Use tail -n +N for a line offset", args[0])
-			}
-			args = append([]string{"-n", "+" + match[1], "--"}, args[1:]...)
-		}
+	args, err := tailOffsetArgs(c.Args)
+	if err != nil {
+		return err
 	}
 	count, fromStart, paths, err := lineCountArgs(args, true)
 	if err != nil {
 		return err
 	}
-	index := 0
-	header := func(name string) error {
-		err := lineFileHeader(c, name, paths, index)
-		index++
-		return err
+	if count == 0 && !fromStart {
+		// GNU tail exits before opening any inputs or printing headers.
+		return nil
 	}
-	return lineInputs(ctx, c, paths, "tail", header, func(name string, r io.Reader) error {
+	if fromStart && count <= 1 {
+		return lineInputs(ctx, c, paths, "tail", copyFromStart, nil)
+	}
+	return lineInputs(ctx, c, paths, "tail", readLines, func(r io.Reader) error {
 		if fromStart {
-			skip := max(0, count-1)
+			skip := count - 1
 			return textLines(ctx, r, func(line string) error {
 				if skip > 0 {
 					skip--
@@ -432,27 +660,18 @@ func tailCommand(ctx context.Context, c *Call) error {
 				return writeText(c.Stdout, line)
 			})
 		}
-		if count == 0 {
-			return nil
-		}
-		var lines []string
-		next := 0
+		last := lineWindow{limit: count}
 		if err := textLines(ctx, r, func(line string) error {
-			if len(lines) < count {
-				lines = append(lines, line)
-			} else {
-				lines[next] = line
-				next = (next + 1) % count
-			}
+			last.push(line)
 			return nil
 		}); err != nil {
 			return err
 		}
-		for i := range lines {
+		for i := range last.lines {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := writeText(c.Stdout, lines[(next+i)%len(lines)]); err != nil {
+			if err := writeText(c.Stdout, last.lines[(last.next+i)%len(last.lines)]); err != nil {
 				return err
 			}
 		}
@@ -469,6 +688,45 @@ func (counts *wordCounts) add(other wordCounts) {
 	counts.words += other.words
 	counts.bytes += other.bytes
 	counts.chars += other.chars
+}
+
+// An inherited host file has the same count and padding rules as a
+// redirected file. Seekability alone does not make a stream a regular file.
+func wcRegularInput(stdin io.Reader) (io.Seeker, int64) {
+	switch input := stdin.(type) {
+	case *fileInput:
+		return input, input.Size()
+	case *scriptInput:
+		if file, ok := input.reader().(interface {
+			io.Seeker
+			Stat() (fs.FileInfo, error)
+		}); ok {
+			if info, err := file.Stat(); err == nil && info.Mode().IsRegular() {
+				return file, info.Size()
+			}
+		}
+	}
+	return nil, 0
+}
+
+// Coreutils 9.7 double-checks the end of a page-aligned file by reading
+// its last partial chunk. It advances relative to the shared offset but
+// credits only the distance to the chunk boundary. After a prior command
+// read some bytes this can differ from counting the same input in a pipe.
+func wcSeekBytes(file io.Seeker, size int64) int {
+	if size == 0 || size%linuxFileBlock != 0 {
+		return 0
+	}
+	chunk := int64(linuxFileBlock + 1)
+	boundary := size / chunk * chunk
+	start, err := file.Seek(0, io.SeekCurrent)
+	if err != nil || start >= boundary {
+		return 0
+	}
+	if _, err := file.Seek(boundary, io.SeekCurrent); err != nil {
+		return 0
+	}
+	return int(boundary - start)
 }
 
 func wcCommand(ctx context.Context, c *Call) error {
@@ -498,23 +756,31 @@ func wcCommand(ctx context.Context, c *Call) error {
 	}
 	countWords := strings.ContainsRune(flags, 'w')
 	countChars := strings.ContainsRune(flags, 'm')
-	err = readTextOperands(ctx, c, paths, "wc", func(name string, r io.Reader) error {
-		counts, err := countText(ctx, r, countWords, countChars, env)
-		if err != nil {
-			return err
-		}
+	bytesOnly := !countWords && !strings.ContainsRune(flags, 'l') && !(countChars && usesUTF8Locale(env))
+	err = readTextOperands(ctx, c, paths, "wc", func(in textOperand) error {
+		name := in.name
+		var skipped int
 		switch {
 		case name == "-":
-			if f, ok := c.Stdin.(*fileInput); ok {
-				regularSize += f.Size()
+			if file, size := wcRegularInput(c.Stdin); file != nil {
+				regularSize += size
+				if bytesOnly {
+					skipped = wcSeekBytes(file, size)
+				}
 			} else {
 				width = streamWidth
 			}
-		case c.FS.Abs(name) == vfs.NullDevice:
+		case in.path == vfs.NullDevice:
 			width = streamWidth
 		default:
-			regularSize += int64(counts.bytes)
+			regularSize += int64(len(in.data))
 		}
+		counts, err := countText(ctx, in.reader, countWords, countChars, env)
+		if err != nil {
+			return err
+		}
+		counts.bytes += skipped
+		counts.chars += skipped
 		total.add(counts)
 		if len(paths) == 0 {
 			name = ""
@@ -522,15 +788,19 @@ func wcCommand(ctx context.Context, c *Call) error {
 		rows = append(rows, row{name: name, counts: counts})
 		return nil
 	}, func(name string, readErr error) error {
-		entry, err := c.FS.Stat(ctx, name)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err == nil && entry.Mode.IsDir() {
+		if errors.Is(readErr, syscall.EISDIR) {
 			width = streamWidth
-			rows = append(rows, row{name: name})
+			if len(paths) == 0 {
+				rows = append(rows, row{})
+				name = "standard input"
+			} else {
+				rows = append(rows, row{name: name})
+			}
 		}
-		rows = append(rows, row{diagnostic: fileDiagnostic("wc", name, readErr)})
+		rows = append(rows, row{diagnostic: c.fileDiagnostic("wc", name, readErr)})
 		return nil
 	})
 	if err != nil && err != Exit(1) {
@@ -667,7 +937,7 @@ func sortCommand(ctx context.Context, c *Call) error {
 	}
 	var lines []sortLine
 	numeric := strings.ContainsRune(flags, 'n')
-	err = textInputs(ctx, c, paths, func(_ string, r io.Reader) error {
+	err = readTextInputs(ctx, c, paths, "sort", func(_ string, r io.Reader) error {
 		return textLines(ctx, r, func(line string) error {
 			entry := sortLine{line: strings.TrimSuffix(line, "\n")}
 			if numeric {
@@ -768,33 +1038,62 @@ func uniqCommand(ctx context.Context, c *Call) error {
 	if len(paths) > 1 {
 		return usageErrorf("expected at most one input file")
 	}
+	firstOutput := true
 	var previous string
 	count := 0
 	flush := func() error {
 		if count == 0 || (count == 1 && strings.ContainsRune(flags, 'd')) || (count > 1 && strings.ContainsRune(flags, 'u')) {
 			return nil
 		}
+		prefix := ""
 		if strings.ContainsRune(flags, 'c') {
-			return writeText(c.Stdout, fmt.Sprintf("%7d %s\n", count, previous))
+			prefix = fmt.Sprintf("%7d ", count)
 		}
-		return writeText(c.Stdout, previous+"\n")
+		if out, ok := c.Stdout.(*bufferedUtilityOutput); ok {
+			// GNU uniq prints the count before passing the complete
+			// record, including its terminator, to fwrite.
+			if prefix != "" {
+				if err := writeText(out, prefix); err != nil {
+					return err
+				}
+				firstOutput = false
+			}
+			err := writeGNUBlock(out, []byte(previous+"\n"), firstOutput)
+			firstOutput = false
+			return err
+		}
+		return writeText(c.Stdout, prefix+previous+"\n")
 	}
-	err = textInputs(ctx, c, paths, func(_ string, r io.Reader) error {
-		return textLines(ctx, r, func(line string) error {
+	err = readTextOperands(ctx, c, paths, "uniq", func(in textOperand) error {
+		// A named input has its own position but can read blocks
+		// appended to the same file during this invocation.
+		if out := outputRedirect(c.Stdout); out != nil && in.path != "" && in.path == out.file.path {
+			file := out.file.openInput(in.data)
+			defer c.shell.files.closeInput(file)
+			in.reader = file
+		}
+		return textLines(ctx, in.reader, func(line string) error {
 			line = strings.TrimSuffix(line, "\n")
-			if line != previous && count > 0 {
+			if count > 0 && line == previous {
+				count++
+				return nil
+			}
+			if flags != "" {
 				if err := flush(); err != nil {
 					return err
 				}
-				count = 0
 			}
-			previous = line
-			count++
+			previous, count = line, 1
+			// Plain uniq can emit the first member of each run at once.
+			// The other modes need its count before deciding what to print.
+			if flags == "" {
+				return flush()
+			}
 			return nil
 		})
-	})
-	if err != nil {
-		return err
+	}, nil)
+	if err == nil && flags != "" {
+		err = flush()
 	}
-	return flush()
+	return err
 }

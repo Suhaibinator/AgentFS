@@ -42,7 +42,7 @@ func TestShellRun(t *testing.T) {
 		{"redirected stderr", "unavailable 2> errors; cat errors", "bash: line 1: unavailable: command not found\n", 0, ""},
 		{"redirect errors", "cat 2> setup-errors < missing-redirect || grep -c missing-redirect setup-errors", "1\n", 0, ""},
 		{"redirect to directory", "mkdir target-dir; echo x > target-dir; echo $?; echo x >> target-dir; echo $?", "1\n1\n", 0, "Is a directory"},
-		{"literal redirect", "REDIRECT='two words'; echo literal >$REDIRECT; cat <$REDIRECT", "literal\n", 0, ""},
+		{"literal redirect", `REDIRECT='two words'; echo literal >"$REDIRECT"; cat <"$REDIRECT"`, "literal\n", 0, ""},
 		{"same input and output", "echo original > same; cat < same > ./same; cat same", "", 0, ""},
 		{"same stdout and stderr", "both-streams > both 2>> ./both; cat both", "XONG\n", 0, ""},
 		{"glob", "> second.txt; > .hide.txt; echo *.txt '*.txt' \\*.txt .*.txt no-match.*", "file.txt second.txt *.txt *.txt .hide.txt no-match.*\n", 0, ""},

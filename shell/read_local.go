@@ -8,31 +8,50 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
 type savedVariable struct {
-	value   string
-	present bool
+	value       string
+	present     bool
+	implicitPWD bool
 }
 
-func restoreVariables(env map[string]string, saved map[string]savedVariable) {
+func (r *runner) saveVariable(name string) savedVariable {
+	state := r.fsys.State
+	value, present := state.Env[name]
+	if name == "PWD" && !present && !r.localPWD {
+		// A function can change the actual directory while its local PWD
+		// hides the caller's value. Remember that value independently.
+		return savedVariable{value: state.Cwd, implicitPWD: true}
+	}
+	return savedVariable{value: value, present: present}
+}
+
+func (r *runner) restoreVariables(saved map[string]savedVariable) {
+	state := r.fsys.State
 	for name, variable := range saved {
-		if variable.present {
-			env[name] = variable.value
+		if variable.present || variable.implicitPWD && variable.value != state.Cwd {
+			state.Env[name] = variable.value
 		} else {
-			delete(env, name)
+			delete(state.Env, name)
 		}
 	}
 }
 
 func localBuiltin(_ context.Context, c *Call) error {
-	if c.shell.locals == nil {
-		return usageErrorf("only available in a function")
+	if c.shell == nil || c.shell.locals == nil {
+		if err := writeText(c.Stderr, c.bashLocation()+": local: can only be used in a function\n"); err != nil {
+			return err
+		}
+		return Exit(1)
 	}
 	args := c.Args
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
+	} else if len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		return usageErrorf("unsupported option %q", args[0])
 	}
 	env := c.FS.State.Env
 	if len(args) == 0 {
@@ -43,20 +62,25 @@ func localBuiltin(_ context.Context, c *Call) error {
 		}
 		return nil
 	}
-	for _, arg := range args {
-		name, _, _ := strings.Cut(arg, "=")
-		if !validName(name) {
-			return usageErrorf("%q is not a valid variable name", name)
-		}
-	}
+	// A bad identifier sets the status but leaves the valid declarations
+	// on either side of it in effect for the rest of the function.
+	var status error
+	copiedAssignments := false
 	for _, arg := range args {
 		name, value, assigned := strings.Cut(arg, "=")
+		if !validName(name) {
+			if err := c.invalidIdentifier("local", arg); err != nil {
+				return err
+			}
+			status = Exit(1)
+			continue
+		}
+		outside, prefixed := c.temporaryAssignments[name]
 		if _, declared := c.shell.locals[name]; !declared {
-			if outside, prefixed := c.temporaryAssignments[name]; prefixed {
+			if prefixed {
 				c.shell.locals[name] = outside
 			} else {
-				previous, present := env[name]
-				c.shell.locals[name] = savedVariable{previous, present}
+				c.shell.locals[name] = c.shell.saveVariable(name)
 				// A new local normally shadows the outer variable with an
 				// unset value. Assignments preceding the function call are
 				// already local to that invocation, so retain their value.
@@ -64,13 +88,26 @@ func localBuiltin(_ context.Context, c *Call) error {
 					delete(env, name)
 				}
 			}
+			if name == "PWD" {
+				c.shell.localPWD = true
+			}
 		}
 		if assigned {
 			env[name] = value
 		}
+		// In "v=value local v", the new binding hides any function
+		// prefix from nested local declarations. A caller or its restore
+		// step may still need the original map.
+		if _, inherited := c.shell.functionAssignments[name]; prefixed && inherited {
+			if !copiedAssignments {
+				c.shell.functionAssignments = maps.Clone(c.shell.functionAssignments)
+				copiedAssignments = true
+			}
+			delete(c.shell.functionAssignments, name)
+		}
 		delete(c.temporaryAssignments, name)
 	}
-	return nil
+	return status
 }
 
 func readBuiltin(ctx context.Context, c *Call) error {
@@ -93,6 +130,12 @@ func readBuiltin(ctx context.Context, c *Call) error {
 		}
 	}
 	line, complete, err := readLine(ctx, c.Stdin, c.shell.limit, raw)
+	if errors.Is(err, syscall.EISDIR) {
+		if err := writeText(c.Stderr, c.bashLocation()+": read: read error: 0: Is a directory\n"); err != nil {
+			return err
+		}
+		return Exit(1)
+	}
 	if err != nil {
 		return err
 	}
@@ -212,9 +255,10 @@ func readFields(env map[string]string, names []string, line []readByte, ifs stri
 		}
 		return 1, isSeparator(b)
 	}
-	isSpace := func(b readByte) bool {
-		return isSeparator(b) && (b.value == ' ' || b.value == '\t' || b.value == '\n')
+	isIFSSpace := func(value byte) bool {
+		return delimiters[value] && (value == ' ' || value == '\t' || value == '\n')
 	}
+	isSpace := func(b readByte) bool { return !b.escaped && isIFSSpace(b.value) }
 	for len(line) > 0 && isSpace(line[0]) {
 		line = line[1:]
 	}
@@ -245,9 +289,10 @@ func readFields(env map[string]string, names []string, line []readByte, ifs stri
 		}
 		if i == len(names)-1 && next < len(line) {
 			// When fields outnumber names, the final name receives the
-			// unconsumed text, including its intervening separators.
+			// unconsumed text, including its intervening separators. Bash
+			// trims trailing IFS whitespace after unescaping this remainder.
 			fieldEnd = len(line)
-			for fieldEnd > 0 && isSpace(line[fieldEnd-1]) {
+			for fieldEnd > 0 && isIFSSpace(line[fieldEnd-1].value) {
 				fieldEnd--
 			}
 		}

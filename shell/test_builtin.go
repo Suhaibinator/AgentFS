@@ -181,6 +181,9 @@ func testUnary(ctx context.Context, workspace *vfs.FS, operator, value string) (
 	case "-c":
 		return mode&fs.ModeCharDevice != 0, nil
 	case "-s":
+		if mode.IsDir() {
+			return true, nil // directories have a nonzero size, as in find -size
+		}
 		if mode.IsRegular() {
 			data, err := workspace.ReadFile(ctx, value)
 			return len(data) != 0, err

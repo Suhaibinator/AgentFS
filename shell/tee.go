@@ -5,9 +5,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"slices"
-	"strings"
-	"syscall"
 
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
@@ -17,7 +14,7 @@ const teeBlockSize = 8192
 // Open destinations before reading, as for a shell redirect. Stream stdout
 // immediately, but keep just one bounded copy for all the files. Writing
 // each chunk back to the VFS would retain a blob for every growing prefix.
-func teeCommand(ctx context.Context, c *Call) error {
+func teeCommand(ctx context.Context, c *Call) (result error) {
 	appendMode := false
 	names, err := parseTextOptions(c.Args, map[string]string{"--append": "-a"}, nil, func(option, _ string) error {
 		if option != "-a" {
@@ -31,24 +28,38 @@ func teeCommand(ctx context.Context, c *Call) error {
 	}
 	r := c.shell
 	if r == nil {
-		r = &runner{limit: defaultIntermediateBytes}
+		r = &runner{fsys: c.FS, files: make(openFiles), limit: defaultIntermediateBytes}
 	}
 
-	writers := []io.Writer{c.Stdout}
-	stdout, stderr := teeRedirect(c.Stdout), teeRedirect(c.Stderr)
 	status := 0
 	fail := func(name string, err error) error {
 		if isContextInterruption(err) || isLimitError(err) {
 			return err
 		}
 		status = 1
-		return reportTextOperand(c, "tee", fileDiagnostic("tee", name, err))
+		return reportTextOperand(c, "tee", c.fileDiagnostic("tee", name, err))
 	}
-	type target struct {
-		name, path string
-		copies     int
+	// A suspended tee keeps its own descriptors. If the reader moves or
+	// unlinks an output, future blocks still go to the file we opened.
+	out := teeOutput{
+		ctx: ctx, input: &limitedBuffer{limit: r.limit},
+		remaining: max(32<<20, r.limit), fail: fail,
 	}
-	var targets []target
+	defer func() {
+		// A read error or a downstream pipe closing cannot undo blocks
+		// already forwarded. Only an interrupted execution discards them.
+		flush := !isLimitError(result) && !isContextInterruption(result)
+		for _, target := range out.targets {
+			if err := r.files.closeOutput(ctx, target.file, flush); err != nil {
+				if err := fail(target.name, err); err != nil {
+					result, flush = err, false
+				}
+			}
+		}
+		if result == nil {
+			result = Exit(status)
+		}
+	}()
 	seen := make(map[string]int)
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
@@ -56,18 +67,10 @@ func teeCommand(ctx context.Context, c *Call) error {
 		}
 		path := c.FS.Abs(name)
 		var openErr error
-		switch {
-		case name == "":
-			name, openErr = "''", fs.ErrNotExist
-		case strings.HasSuffix(name, "/"):
-			openErr = syscall.EISDIR
-		case path == vfs.NullDevice:
-			_, openErr = c.FS.Stat(ctx, name)
-			if openErr == nil {
-				continue
-			}
-		default:
-			openErr = r.openRedirect(ctx, c.FS, name, appendMode)
+		if name == "" {
+			openErr = fs.ErrNotExist
+		} else {
+			openErr = r.openRedirect(ctx, c, name, appendMode)
 		}
 		if openErr != nil {
 			if err := fail(name, openErr); err != nil {
@@ -75,111 +78,110 @@ func teeCommand(ctx context.Context, c *Call) error {
 			}
 			continue
 		}
-		// If the command also redirects to this file, share its buffer.
-		// Independent writes would lose one append when the redirect closes.
-		var shared *redirectFile
-		if stdout != nil && stdout.path == path {
-			shared = stdout
-		} else if stderr != nil && stderr.path == path {
-			shared = stderr
-		}
-		if shared != nil {
-			if !appendMode {
-				shared.data, shared.dirty = nil, true
-			}
-			writers = append(writers, &redirectWriter{file: shared, append: appendMode})
+		if path == vfs.NullDevice {
 			continue
 		}
 		if i, ok := seen[path]; ok {
 			// Non-appending descriptors start at the same offset.
 			if appendMode {
-				targets[i].copies++
+				out.targets[i].copies++
 			}
 			continue
 		}
-		seen[path] = len(targets)
-		targets = append(targets, target{name, path, 1})
+		seen[path] = len(out.targets)
+		file := r.redirectFile(path)
+		file.writers++
+		out.targets = append(out.targets, teeTarget{
+			redirectWriter: redirectWriter{file: file, append: appendMode},
+			name:           name, copies: 1,
+		})
 	}
 
-	input := &limitedBuffer{limit: r.limit}
-	if len(targets) != 0 {
-		writers = append(writers, input)
+	dst := c.Stdout
+	if len(out.targets) != 0 {
+		dst = io.MultiWriter(dst, &out)
 	}
-	_, copyErr := io.CopyBuffer(io.MultiWriter(writers...), textContextReader{ctx, c.Stdin}, make([]byte, teeBlockSize))
-	if isLimitError(copyErr) || isContextInterruption(copyErr) {
-		return copyErr
-	}
-	// A downstream reader may have stopped early. Keep the blocks tee
-	// already forwarded, then propagate the broken pipe without diagnosing it.
-	if input.Len() > 0 {
-		// Appending to many distinct prefixes creates a separate blob for
-		// each destination. Bound the combined work as well as each file.
-		remaining := max(32<<20, r.limit)
-		for _, file := range targets {
-			data := input.Bytes()
-			if appendMode {
-				previous, err := c.FS.ReadFile(ctx, file.path)
-				if err != nil {
-					if err := fail(file.name, err); err != nil {
-						return err
-					}
-					continue
-				}
-				data, err = teeAppend(previous, data, file.copies, r.limit, &remaining)
-				if err != nil {
-					return err
-				}
-			}
-			if err := c.FS.WriteFile(ctx, file.path, data); err != nil {
-				if err := fail(file.name, err); err != nil {
-					return err
-				}
-				continue
-			}
-			r.refreshInputs(file.path, data)
-		}
-	}
-	if copyErr != nil {
-		return copyErr
-	}
-	return Exit(status)
+	_, err = io.CopyBuffer(dst, teeInput{textContextReader{ctx, c.Stdin}}, make([]byte, teeBlockSize))
+	return err
 }
 
-func teeAppend(previous, data []byte, copies, limit int, remaining *int) ([]byte, error) {
-	// Empty destinations can all share the original input blob.
-	if len(previous) == 0 && copies == 1 {
-		return data, nil
+// Diagnose input failures separately from errors writing the same block.
+type teeInput struct{ textContextReader }
+
+func (r teeInput) Read(p []byte) (int, error) {
+	n, err := r.textContextReader.Read(p)
+	if err != nil && err != io.EOF && !isContextInterruption(err) && !isLimitError(err) && !isBrokenPipe(err) {
+		reason, _ := linuxError(err)
+		return n, fmt.Errorf("read error: %s", reason)
 	}
-	if len(data) > (limit-len(previous))/copies {
-		return nil, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, limit)
-	}
-	size := len(previous) + len(data)*copies
-	if size > *remaining {
-		return nil, fmt.Errorf("%w: combined tee append size", ErrIntermediateLimit)
-	}
-	*remaining -= size
-	// Repeated names append each input block once per operand.
-	joined := slices.Grow(previous, len(data)*copies)
-	for block := range slices.Chunk(data, teeBlockSize) {
-		for range copies {
-			joined = append(joined, block...)
-		}
-	}
-	return joined, nil
+	return n, err
 }
 
-// A pipeline's last stage inherits the enclosing shell's redirects.
-func teeRedirect(w io.Writer) *redirectFile {
-	for {
-		switch out := w.(type) {
-		case *checkedWriter:
-			w = out.writer
-		case stageOutput:
-			w = out.writer
-		case *redirectWriter:
-			return out.file
-		default:
-			return nil
+type teeTarget struct {
+	redirectWriter
+	name            string
+	copies, charged int
+	failed          bool
+}
+
+type teeOutput struct {
+	ctx       context.Context
+	input     *limitedBuffer
+	targets   []teeTarget
+	remaining int
+	fail      func(string, error) error
+}
+
+func (out *teeOutput) Write(block []byte) (int, error) {
+	if _, err := out.input.Write(block); err != nil {
+		return 0, err
+	}
+	for i := range out.targets {
+		t := &out.targets[i]
+		if t.failed {
+			continue
+		}
+		if err := t.writeBlock(out, block); err != nil {
+			t.failed = true
+			if err := out.fail(t.name, err); err != nil {
+				return 0, err
+			}
 		}
 	}
+	return len(block), nil
+}
+
+func (t *teeTarget) writeBlock(out *teeOutput, block []byte) error {
+	if err := t.prepare(out.ctx); err != nil {
+		return err
+	}
+	f := t.file
+	// Empty outputs can share the input until another writer changes
+	// one of them. Keep each descriptor's offset even after truncation.
+	if f.shared == out.input || out.input.Len() == len(block) && t.copies == 1 && len(f.data) == 0 {
+		if err := f.markWrite(out.ctx); err != nil {
+			return err
+		}
+		f.data, f.shared, f.dirty = out.input.Bytes(), out.input, true
+		t.offset = len(f.data)
+		f.refreshInputs()
+		return nil
+	}
+	// Existing contents and repeated appends need separate buffers.
+	// Bound their combined size as well as each individual file.
+	size := max(len(f.data), t.offset+len(block)*t.copies)
+	if size > f.limit {
+		return fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, f.limit)
+	}
+	if size > out.remaining+t.charged {
+		return fmt.Errorf("%w: combined tee append size", ErrIntermediateLimit)
+	}
+	out.remaining += t.charged - size
+	t.charged = size
+	for range t.copies {
+		if _, err := t.write(out.ctx, block); err != nil {
+			return err
+		}
+	}
+	return nil
 }

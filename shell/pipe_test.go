@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,32 @@ import (
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
+
+func TestSavedWorkingDirectories(t *testing.T) {
+	engine := pipeEngine(new(int))
+	engine.Commands["saved"] = func(_ context.Context, c *Call) error {
+		var names []string
+		for cwd, saved := range c.shell.savedCwds {
+			if saved.shell == nil || saved.shell == c.shell {
+				return fmt.Errorf("wrong saved shell at %s", *cwd)
+			}
+			names = append(names, saved.env["name"]+"="+*cwd)
+		}
+		slices.Sort(names)
+		_, err := fmt.Fprintln(c.Stdout, strings.Join(names, " "))
+		return err
+	}
+	// The pages command waits for the reader before writing its second
+	// page. The substitution sees the parent, writer and reader suspended.
+	script := "name=parent; { cd dir; name=writer; pages 2; } | " +
+		"{ cd dir/sub; name=reader; echo \"$(cd /; saved)\"; cat; }; saved"
+	var out, diagnostic bytes.Buffer
+	status, err := engine.Run(t.Context(), syntaxWorkspace(t), script, &out, &diagnostic)
+	const want = "parent=/w reader=/w/dir/sub writer=/w/dir\npage 1\npage 2\n\n"
+	if err != nil || status != 0 || out.String() != want || diagnostic.Len() != 0 {
+		t.Fatalf("status %d, error %v, stdout %q, stderr %q", status, err, out.String(), diagnostic.String())
+	}
+}
 
 // pipeEngine has a few commands for watching pipelines from the inside.
 //

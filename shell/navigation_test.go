@@ -138,7 +138,7 @@ func TestFilesystemUsageDiagnostics(t *testing.T) {
 func TestFilesystemLiteralOperandsAfterDoubleDash(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	filesystem := navigationFixture(t)
-	script := "mkdir -- - && cd -- - && mkdir -- --literal && ls -d -- --literal"
+	script := "mkdir -- - && cd -- ./- && mkdir -- --literal && ls -d -- --literal"
 	status, err := New().Run(context.Background(), filesystem, script, &stdout, &stderr)
 	if err != nil || status != 0 || stdout.String() != "--literal\n" || stderr.Len() != 0 {
 		t.Fatalf("status = %d, error = %v, stdout = %q, stderr = %q", status, err, stdout.String(), stderr.String())

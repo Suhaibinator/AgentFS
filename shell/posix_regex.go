@@ -83,7 +83,10 @@ func unicodeWordRune(r rune) bool {
 }
 
 func posixUnicodeWordRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+	if r < utf8.RuneSelf {
+		return asciiWordRune(r)
+	}
+	return unicode.Is(posixAlnum, r) && unicode.Is(posixAssigned, r)
 }
 
 func compileLineRegexp(pattern string, isWord func(rune) bool) (*lineRegexp, error) {
@@ -596,7 +599,16 @@ type posixDialect struct {
 	ignoreCase          bool
 	gnuGrep             bool
 	shellBracketEscapes bool
+	shellGlob           bool
+	fnmatch             bool
+	gitWildmatch        bool
 	warning             func(string)
+	// Ranges and named classes can simplify to the same program as a
+	// list of literals. GNU sed needs the distinction for empty matches.
+	noteLocaleBracket func()
+	// After a Bash wildcard, record the first branch of a nested
+	// bracket to recognize when a second wildcard is reached.
+	globChoice *string
 }
 
 var errRegexTrailingBackslash = errors.New("trailing backslash (\\) in regular expression")
@@ -608,7 +620,17 @@ func translatePOSIX(pattern string, dialect posixDialect) (string, error) {
 		posixClassNames[pattern[2:len(pattern)-2]] {
 		return "", errors.New("character class syntax is [[:space:]], not [:space:]")
 	}
-	t := posixTranslator{pattern: pattern, dialect: dialect, lastAtom: -1, branchStart: true}
+	t := posixTranslator{pattern: pattern, dialect: dialect}
+	return t.translate()
+}
+
+func (t *posixTranslator) translate() (string, error) {
+	t.lastAtom, t.branchStart = -1, true
+	if t.dialect.sed {
+		t.dialect.noteLocaleBracket = func() {
+			t.localeBrackets = append(t.localeBrackets, t.out.Len())
+		}
+	}
 	if err := t.run(); err != nil {
 		return "", err
 	}
@@ -624,6 +646,8 @@ type posixTranslator struct {
 	branchStart bool
 	groups      []int
 	markers     int
+
+	localeBrackets []int // output offsets of sed's ranges and named classes
 }
 
 func (t *posixTranslator) atom(text string) {
@@ -645,6 +669,12 @@ func (t *posixTranslator) literal(r rune) {
 func (t *posixTranslator) quantify(q string) error {
 	if t.quantified && t.dialect.sed && !t.dialect.extended {
 		return errors.New("invalid preceding regular expression")
+	}
+	// A zero repeat removes the whole preceding atom, including any
+	// locale-sensitive brackets inside a group.
+	if q == "{0}" || q == "{0,0}" {
+		n, _ := slices.BinarySearch(t.localeBrackets, t.lastAtom)
+		t.localeBrackets = t.localeBrackets[:n]
 	}
 	if t.quantified {
 		inner := t.out.String()[t.lastAtom:]
@@ -855,26 +885,13 @@ func (t *posixTranslator) escape(i int) (int, error) {
 	case '\'':
 		t.assertion(`\z`)
 		return i + 1, nil
-	case 'w':
-		if t.dialect.unicodeClasses {
-			t.atom(`[\p{L}\p{Nd}_]`)
-		} else {
-			t.atom(`[0-9A-Za-z_]`)
+	case 'w', 'W', 's', 'S':
+		name := "word"
+		if c == 's' || c == 'S' {
+			name = "space"
 		}
-		return i + 1, nil
-	case 'W':
-		if t.dialect.unicodeClasses {
-			t.atom(`[^\p{L}\p{Nd}_]`)
-		} else {
-			t.atom(`[^0-9A-Za-z_]`)
-		}
-		return i + 1, nil
-	case 's', 'S':
-		class := "[:space:]"
-		if t.dialect.unicodeClasses {
-			class = unicodePOSIXClasses["space"]
-		}
-		if c == 'S' {
+		class := shellGlobClass(name, t.dialect.unicodeClasses)
+		if c == 'W' || c == 'S' {
 			class = "^" + class
 		}
 		t.atom("[" + class + "]")
@@ -1002,6 +1019,7 @@ var posixClassNames = map[string]bool{
 }
 
 var errUnmatchedBracket = errors.New("unmatched [, [^, [:, [., or [=")
+var errInvalidRangeEnd = errors.New("invalid range end")
 
 // posixBracketEnd returns the offset after the bracket expression opening at
 // start, without validating its contents.
@@ -1030,40 +1048,110 @@ func posixBracketEnd(p string, start int) (int, bool) {
 	return 0, false
 }
 
-// Keep both endpoints for tools such as ripgrep that identify them.
-type reversedRange struct{ low, high rune }
-
-func (reversedRange) Error() string { return "invalid range end" }
-
-// posixBracket translates a POSIX bracket expression. Backslash is an
-// ordinary member, except for GNU sed's character escapes.
-func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
-	return posixBracketDialect(p, start, posixDialect{sed: sedEscapes})
-}
-
+// posixBracketDialect translates a bracket expression for the caller's syntax.
 func posixBracketDialect(p string, start int, dialect posixDialect) (string, int, error) {
 	i := start + 1
 	var class strings.Builder
 	class.WriteByte('[')
-	if i < len(p) && p[i] == '^' {
+	negated := i < len(p) && (p[i] == '^' || (dialect.shellGlob || dialect.gitWildmatch) && p[i] == '!')
+	if negated {
 		class.WriteByte('^')
 		i++
 	}
-	member := func() (rune, bool, error) {
+	header := class.Len()
+	// fnmatch folds individual characters and range endpoints. Named
+	// classes, collating symbols and equivalence classes remain exact.
+	foldFind := dialect.fnmatch && dialect.ignoreCase
+	if foldFind {
+		dialect.ignoreCase = false
+	}
+	invalidAt := 0
+	nested := 0
+	var matched bracketMatch
+	member := func(rangeEnd bool) (rune, bool, error) {
 		if i >= len(p) {
 			return 0, false, errUnmatchedBracket
 		}
 		if p[i] == '[' && i+1 < len(p) && strings.IndexByte(":=.", p[i+1]) >= 0 {
 			kind := p[i+1]
-			end := strings.Index(p[i+2:], string(kind)+"]")
-			if end < 0 {
-				return 0, false, errUnmatchedBracket
+			if dialect.shellGlob && !negated {
+				matched.nested(p, i, class.Len(), rangeEnd, dialect.fnmatch)
+			}
+			// Only a collating symbol can serve as a glob range
+			// endpoint. Other forms start with a literal '[' here.
+			if dialect.gitWildmatch && kind != ':' || dialect.shellGlob && rangeEnd && kind != '.' {
+				i++
+				return '[', true, nil
+			}
+			if dialect.shellGlob && kind == '=' {
+				// Bash recognizes exactly one character in [=x=]. Unlike
+				// a collating symbol, it does not start a range.
+				r, width := utf8.DecodeRuneInString(p[i+2:])
+				if width == 0 || !strings.HasPrefix(p[i+2+width:], "=]") {
+					i++
+					return '[', true, nil
+				}
+				if nested == 0 {
+					nested = i
+				}
+				i += width + 4
+				fmt.Fprintf(&class, `\x{%X}`, r)
+				// After a failed equivalence test Bash reads the next
+				// character as another member, even a closing bracket.
+				// A negated expression must take this path to match.
+				if !dialect.fnmatch && i < len(p) && p[i] == ']' {
+					if negated || matched.continueAfterEquivalence(p, i, class.String(), dialect) {
+						class.WriteString(`\x{5D}`)
+						i++
+					}
+				}
+				return 0, false, nil
+			}
+			var end int
+			if dialect.shellGlob && kind == ':' {
+				// With no closing colon Bash resumes at the colon,
+				// while fnmatch treats the inner '[' literally.
+				close := strings.IndexAny(p[i+2:], "[]")
+				if close < 0 {
+					return 0, false, errUnmatchedBracket
+				}
+				if close == 0 || p[i+2+close] != ']' || p[i+1+close] != ':' {
+					i++
+					return '[', dialect.fnmatch, nil
+				}
+				end = close - 1
+			} else {
+				end = strings.Index(p[i+2:], string(kind)+"]")
+				if end < 0 {
+					return 0, false, errUnmatchedBracket
+				}
+			}
+			if dialect.shellGlob && nested == 0 {
+				nested = i
 			}
 			name := p[i+2 : i+2+end]
 			i += end + 4
 			if kind == ':' {
+				if dialect.shellGlob {
+					if dialect.fnmatch && !posixClassNames[name] {
+						if invalidAt == 0 {
+							invalidAt = class.Len()
+						}
+						return 0, false, nil
+					}
+					class.WriteString(shellGlobClass(name, dialect.unicodeClasses))
+					return 0, false, nil
+				}
 				if !posixClassNames[name] {
 					return 0, false, fmt.Errorf("invalid character class name %q", name)
+				}
+				if dialect.noteLocaleBracket != nil {
+					dialect.noteLocaleBracket()
+				}
+				// GNU grep -i treats either case class as alphabetic,
+				// including letters that have no case distinction.
+				if dialect.gnuGrep && dialect.ignoreCase && (name == "upper" || name == "lower") {
+					name = "alpha"
 				}
 				if translated, ok := unicodePOSIXClasses[name]; ok && dialect.unicodeClasses {
 					class.WriteString(translated)
@@ -1076,6 +1164,12 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			}
 			r, width := utf8.DecodeRuneInString(name)
 			if width == 0 || width != len(name) {
+				if dialect.shellGlob {
+					if dialect.fnmatch && invalidAt == 0 {
+						invalidAt = class.Len()
+					}
+					return 0, false, nil
+				}
 				return 0, false, errors.New("invalid collation character")
 			}
 			return r, true, nil
@@ -1097,36 +1191,102 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 	}
 	for first := true; ; first = false {
 		if i >= len(p) {
-			return "", 0, errUnmatchedBracket
+			return "", nested, errUnmatchedBracket
 		}
 		if p[i] == ']' && !first {
+			if invalidAt != 0 {
+				// fnmatch stops at the first invalid member. A positive
+				// match can already have succeeded before reaching it.
+				if !negated && invalidAt > header {
+					return class.String()[:invalidAt] + "]", i + 1, nil
+				}
+				return `[^\s\S]`, i + 1, nil
+			}
+			if dialect.shellGlob && class.Len() == header {
+				// A class of only ignored members matches no characters.
+				if negated {
+					return `[\s\S]`, i + 1, nil
+				}
+				return `[^\s\S]`, i + 1, nil
+			}
 			class.WriteByte(']')
+			if matched.offset != 0 {
+				expression, next := matched.pattern(p, class.String(), i+1, dialect.globChoice)
+				return expression, next, nil
+			}
 			return foldPOSIXBracket(class.String(), dialect), i + 1, nil
 		}
-		low, isChar, err := member()
+		collating := dialect.shellGlob && strings.HasPrefix(p[i:], "[.")
+		low, isChar, err := member(false)
 		if err != nil {
 			return "", 0, err
 		}
-		if !isChar {
-			if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
-				return "", 0, errors.New("invalid range end")
+		hasRange := i+1 < len(p) && p[i] == '-' && p[i+1] != ']'
+		if !isChar && !collating {
+			// Git clears the previous range endpoint after a named
+			// class, so the following '-' starts a new member.
+			if !dialect.shellGlob && !dialect.gitWildmatch && hasRange {
+				return "", 0, errInvalidRangeEnd
 			}
 			continue
 		}
-		fmt.Fprintf(&class, `\x{%X}`, low)
-		if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
+		if foldFind && !collating {
+			low = unicode.ToLower(low)
+		}
+		if hasRange {
 			i++
-			if p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
-				return "", 0, errors.New("invalid range end")
+			if !dialect.shellGlob && p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
+				return "", 0, errInvalidRangeEnd
 			}
-			high, _, err := member()
+			highCollating := foldFind && strings.HasPrefix(p[i:], "[.")
+			high, validHigh, err := member(true)
 			if err != nil {
 				return "", 0, err
 			}
-			if high < low {
-				return "", 0, reversedRange{low, high}
+			// An invalid collating endpoint consumes the whole range.
+			if !isChar || !validHigh {
+				continue
 			}
-			fmt.Fprintf(&class, `-\x{%X}`, high)
+			if foldFind && !highCollating {
+				high = unicode.ToLower(high)
+			}
+			// glibc's C.UTF-8 fnmatch has wide collation weights only
+			// through U+00FF. After case conversion, a missing lower
+			// weight skips the range and a missing upper weight leaves
+			// just the lower endpoint. The byte fallback is independent.
+			if dialect.fnmatch && dialect.unicodeClasses {
+				if low > unicode.MaxLatin1 {
+					continue
+				}
+				if high > unicode.MaxLatin1 {
+					high = low
+				}
+			}
+			if foldFind {
+				writeFindFoldedRange(&class, low, high)
+				continue
+			}
+			if high >= low {
+				if dialect.noteLocaleBracket != nil {
+					dialect.noteLocaleBracket()
+				}
+				fmt.Fprintf(&class, `\x{%X}-\x{%X}`, low, high)
+				continue
+			}
+			// Bash ignores a descending range. Git checks the first
+			// member before reading the range and retains it literally.
+			if dialect.shellGlob {
+				continue
+			}
+			if !dialect.gitWildmatch {
+				return "", 0, errInvalidRangeEnd
+			}
+		} else if !isChar {
+			continue
+		} else if foldFind && !collating {
+			writeFindFoldedRange(&class, low, low)
+			continue
 		}
+		fmt.Fprintf(&class, `\x{%X}`, low)
 	}
 }

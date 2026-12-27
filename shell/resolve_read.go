@@ -32,6 +32,9 @@ func listingPath(ctx context.Context, filesystem *vfs.FS, name string, followDir
 }
 
 func resolveReadPath(ctx context.Context, filesystem *vfs.FS, name string, followLast bool) (string, scm.Entry, error) {
+	if name == "" {
+		return "", scm.Entry{}, fs.ErrNotExist
+	}
 	entry, err := filesystem.Stat(ctx, name)
 	if err == nil && (!followLast || entry.Mode.Type() != fs.ModeSymlink) {
 		return name, entry, nil
@@ -111,20 +114,25 @@ func resolveReadPath(ctx context.Context, filesystem *vfs.FS, name string, follo
 }
 
 func readTextFile(ctx context.Context, filesystem *vfs.FS, name string) ([]byte, error) {
-	if name == "" {
-		return nil, fs.ErrNotExist
-	}
+	_, data, err := readResolvedTextFile(ctx, filesystem, name)
+	return data, err
+}
+
+// Return the resolved virtual path with the data so a reader can compare
+// its input with an open file without traversing a link or mount twice.
+func readResolvedTextFile(ctx context.Context, filesystem *vfs.FS, name string) (string, []byte, error) {
 	resolved, entry, err := resolveTextPath(ctx, filesystem, name)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if entry.Mode.IsDir() {
-		return nil, syscall.EISDIR
+		return "", nil, syscall.EISDIR
 	}
 	// Match input redirection's owner permission check on the resolved
 	// regular file. Device reads such as /dev/null stay with the VFS.
 	if entry.Mode.IsRegular() && entry.Mode.Perm()&0400 == 0 {
-		return nil, fs.ErrPermission
+		return "", nil, fs.ErrPermission
 	}
-	return filesystem.ReadFile(ctx, resolved)
+	data, err := filesystem.ReadFile(ctx, resolved)
+	return filesystem.Abs(resolved), data, err
 }

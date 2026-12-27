@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"syscall"
 
 	"github.com/Suhaibinator/AgentFS/scm"
 )
@@ -50,6 +51,12 @@ func gofmtCommand(ctx context.Context, c *Call) error {
 			return Exit(2)
 		}
 		src, err := io.ReadAll(io.LimitReader(textContextReader{ctx, c.Stdin}, int64(f.limit)+1))
+		if errors.Is(err, syscall.EISDIR) {
+			if err := f.fileError("read", "/dev/stdin", err); err != nil {
+				return err
+			}
+			return Exit(f.status)
+		}
 		if err != nil {
 			return err
 		}
@@ -181,7 +188,7 @@ func (f *goFormatter) process(ctx context.Context, name string, src []byte, mode
 			return f.fileError("write", name, err)
 		}
 		if f.call.shell != nil {
-			f.call.shell.refreshInputs(f.call.FS.Abs(name), formatted)
+			f.call.shell.files.replace(f.call.FS.Abs(name), formatted)
 		}
 	}
 	if f.diff {

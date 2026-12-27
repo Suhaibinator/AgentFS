@@ -109,3 +109,16 @@ func TestExpansionErrorsAndLimits(t *testing.T) {
 		t.Fatalf("expected shared step limit, got status %d, error %v, stdout %q", status, err, &out)
 	}
 }
+
+func TestPositionalOperandExpansionLimit(t *testing.T) {
+	workspace := syntaxWorkspace(t)
+	workspace.State.Env["v"] = strings.Repeat("a", maxExpansionBytes/2)
+	status, _, diagnostic := runScript(t, workspace, `f() { IFS=:; : ${x:-$v:$@}; }; f b`)
+	if status != 0 || diagnostic != "" {
+		t.Fatalf("operand counted twice: status %d, stderr %q", status, diagnostic)
+	}
+	status, _, diagnostic = runScript(t, workspace, `f() { IFS=:; : ${x:-$v:$@}$v; }; f b`)
+	if status == 0 || !strings.Contains(diagnostic, "shell expansion exceeds") {
+		t.Fatalf("missing cumulative limit: status %d, stderr %q", status, diagnostic)
+	}
+}
