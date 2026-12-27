@@ -218,6 +218,10 @@ func (g *gitHubRemote) LookupEntry(ctx context.Context, repo, commit, dir, name 
 	return scm.LookupEntry(ctx, g.Provider, repo, commit, dir, name)
 }
 
+func (g *gitHubRemote) LookupTreeEntry(ctx context.Context, repo, commit, dir, name string) (scm.TreeEntry, bool, error) {
+	return scm.LookupTreeEntry(ctx, g.Provider, repo, commit, dir, name)
+}
+
 func (g *gitHubRemote) PrepareSearch(ctx context.Context, repo, commit string) error {
 	if preparer, ok := g.Provider.(scm.SearchPreparer); ok {
 		return preparer.PrepareSearch(ctx, repo, commit)

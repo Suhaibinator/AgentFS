@@ -528,13 +528,30 @@ func (p *provider) LookupEntry(ctx context.Context, repo, commit, dir, name stri
 	if !ok {
 		return scm.LookupEntry(ctx, p.Provider, repo, commit, dir, name)
 	}
+	entry, found := archivedChild(entries, name)
+	return entry.Entry(), found, nil
+}
+
+func (p *provider) LookupTreeEntry(ctx context.Context, repo, commit, dir, name string) (scm.TreeEntry, bool, error) {
+	entries, ok, err := p.archivedDir(ctx, repo, commit, dir)
+	if err != nil {
+		return scm.TreeEntry{}, false, err
+	}
+	if !ok {
+		return scm.LookupTreeEntry(ctx, p.Provider, repo, commit, dir, name)
+	}
+	entry, found := archivedChild(entries, name)
+	return entry, found, nil
+}
+
+func archivedChild(entries []scm.TreeEntry, name string) (scm.TreeEntry, bool) {
 	i, found := slices.BinarySearchFunc(entries, name, func(e scm.TreeEntry, name string) int {
 		return strings.Compare(e.Name, name)
 	})
 	if !found {
-		return scm.Entry{}, false, nil
+		return scm.TreeEntry{}, false
 	}
-	return entries[i].Entry(), true, nil
+	return entries[i], true
 }
 
 func (p *provider) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {

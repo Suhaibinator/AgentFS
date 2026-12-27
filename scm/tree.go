@@ -73,16 +73,46 @@ func LookupEntry(ctx context.Context, p Provider, repo, commit, dir, name string
 	if err != nil {
 		return Entry{}, false, err
 	}
-	var found Entry
-	for _, e := range entries {
-		if err := ValidateEntryName(e.Name); err != nil {
-			return Entry{}, false, err
+	return findChild(entries, name, func(e Entry) string { return e.Name })
+}
+
+// TreeEntryLookup is EntryLookup with the object IDs and guarantees of
+// TreeLister. Implementations must check access and use validated listings.
+type TreeEntryLookup interface {
+	LookupTreeEntry(ctx context.Context, repo, commit, dir, name string) (TreeEntry, bool, error)
+}
+
+// LookupTreeEntry finds one child with its object ID when available.
+func LookupTreeEntry(ctx context.Context, p Provider, repo, commit, dir, name string) (TreeEntry, bool, error) {
+	if lookup, ok := p.(TreeEntryLookup); ok {
+		return lookup.LookupTreeEntry(ctx, repo, commit, dir, name)
+	}
+	if lister, ok := p.(TreeLister); ok {
+		entries, err := lister.ListTree(ctx, repo, commit, dir)
+		if err != nil {
+			return TreeEntry{}, false, err
 		}
-		if found.Name == "" && e.Name == name {
-			found = e
+		return findChild(entries, name, func(e TreeEntry) string { return e.Name })
+	}
+	e, found, err := LookupEntry(ctx, p, repo, commit, dir, name)
+	return TreeEntry{Name: e.Name, Mode: e.Mode}, found, err
+}
+
+// Keep the first match but validate even the siblings that follow it.
+func findChild[T any](entries []T, name string, nameOf func(T) string) (T, bool, error) {
+	var child T
+	found := false
+	for _, e := range entries {
+		n := nameOf(e)
+		if err := ValidateEntryName(n); err != nil {
+			var zero T
+			return zero, false, err
+		}
+		if !found && n == name {
+			child, found = e, true
 		}
 	}
-	return found, found.Name != "", nil
+	return child, found, nil
 }
 
 // ValidateEntryName checks that a repository entry is one path component.

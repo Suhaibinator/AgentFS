@@ -121,12 +121,19 @@ func TestCacheSharesTreeAndChildLookups(t *testing.T) {
 	if _, found, err := LookupEntry(ctx, p, "repo", "tip", "sub", "missing"); err != nil || found {
 		t.Fatalf("missing child = %v, %v", found, err)
 	}
+	blob, found, err := LookupTreeEntry(ctx, p, "repo", "tip", "sub", "run")
+	if err != nil || !found || blob.Entry() != run || blob.OID != "tip" {
+		t.Fatalf("LookupTreeEntry = %v, %v, %v", blob, found, err)
+	}
 	if source.reads != 1 {
 		t.Fatalf("read tree %d times, want 1", source.reads)
 	}
 	allowed = false
 	if _, _, err := LookupEntry(ctx, p, "repo", "tip", "sub", "run"); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("revoked lookup: %v", err)
+	}
+	if _, _, err := LookupTreeEntry(ctx, p, "repo", "tip", "sub", "run"); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("revoked tree entry lookup: %v", err)
 	}
 	if _, err := ListTree(ctx, p, "repo", "tip", "sub"); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("revoked listing: %v", err)
@@ -159,5 +166,48 @@ func TestLookupChecksWholeDirectory(t *testing.T) {
 		if _, _, err := LookupEntry(t.Context(), p, "repo", "tip", "", "file"); err == nil {
 			t.Errorf("%T accepted an invalid sibling", p)
 		}
+	}
+}
+
+type listedTree struct {
+	Provider
+	entries []TreeEntry
+}
+
+func (p listedTree) ListTree(context.Context, string, string, string) ([]TreeEntry, error) {
+	return p.entries, nil
+}
+
+func TestLookupTreeEntryValidatesSiblingsAndKeepsFirstMatch(t *testing.T) {
+	first := TreeEntry{Name: "file", Mode: 0o644, OID: "first"}
+	source := listedTree{entries: []TreeEntry{first, {Name: "file", Mode: 0o755, OID: "second"}}}
+	allow := func(context.Context, string) error { return nil }
+	for _, p := range []Provider{source, NewCache(source, 0, allow), NewCache(source, 4096, allow)} {
+		entry, found, err := LookupTreeEntry(t.Context(), p, "repo", "tip", "", "file")
+		if err != nil || !found || entry != first {
+			t.Errorf("%T: lookup = %v, %v, %v", p, entry, found, err)
+		}
+		if _, found, err := LookupTreeEntry(t.Context(), p, "repo", "tip", "", "missing"); err != nil || found {
+			t.Errorf("%T: missing child = %v, %v", p, found, err)
+		}
+	}
+	source.entries[1].Name = "bad/name"
+	for _, p := range []Provider{source, NewCache(source, 4096, allow)} {
+		if _, _, err := LookupTreeEntry(t.Context(), p, "repo", "tip", "", "file"); err == nil {
+			t.Errorf("%T accepted an invalid sibling", p)
+		}
+	}
+}
+
+type lookupOnly struct{ Provider }
+
+func (lookupOnly) LookupEntry(_ context.Context, _, _, _, name string) (Entry, bool, error) {
+	return Entry{Name: name, Mode: 0o755}, true, nil
+}
+
+func TestLookupTreeEntryWithoutIDs(t *testing.T) {
+	entry, found, err := LookupTreeEntry(t.Context(), lookupOnly{}, "repo", "tip", "", "run")
+	if err != nil || !found || entry != (TreeEntry{Name: "run", Mode: 0o755}) {
+		t.Fatalf("lookup without IDs = %v, %v, %v", entry, found, err)
 	}
 }
