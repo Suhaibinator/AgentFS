@@ -617,7 +617,17 @@ func translatePOSIX(pattern string, dialect posixDialect) (string, error) {
 		posixClassNames[pattern[2:len(pattern)-2]] {
 		return "", errors.New("character class syntax is [[:space:]], not [:space:]")
 	}
-	t := posixTranslator{pattern: pattern, dialect: dialect, lastAtom: -1, branchStart: true}
+	t := posixTranslator{pattern: pattern, dialect: dialect}
+	return t.translate()
+}
+
+func (t *posixTranslator) translate() (string, error) {
+	t.lastAtom, t.branchStart = -1, true
+	if t.dialect.sed {
+		t.dialect.noteLocaleBracket = func() {
+			t.localeBrackets = append(t.localeBrackets, t.out.Len())
+		}
+	}
 	if err := t.run(); err != nil {
 		return "", err
 	}
@@ -633,6 +643,8 @@ type posixTranslator struct {
 	branchStart bool
 	groups      []int
 	markers     int
+
+	localeBrackets []int // output offsets of sed's ranges and named classes
 }
 
 func (t *posixTranslator) atom(text string) {
@@ -654,6 +666,12 @@ func (t *posixTranslator) literal(r rune) {
 func (t *posixTranslator) quantify(q string) error {
 	if t.quantified && t.dialect.sed && !t.dialect.extended {
 		return errors.New("invalid preceding regular expression")
+	}
+	// A zero repeat removes the whole preceding atom, including any
+	// locale-sensitive brackets inside a group.
+	if q == "{0}" || q == "{0,0}" {
+		n, _ := slices.BinarySearch(t.localeBrackets, t.lastAtom)
+		t.localeBrackets = t.localeBrackets[:n]
 	}
 	if t.quantified {
 		inner := t.out.String()[t.lastAtom:]
