@@ -168,6 +168,17 @@ func TestRipgrepDirectoryLinkIgnores(t *testing.T) {
 	}
 }
 
+func TestRipgrepRootIgnoreDiagnostics(t *testing.T) {
+	workspace := syntaxWorkspace(t)
+	writeTestTree(t, workspace, map[string]string{"/.ignore": "{broken\n"})
+	// The first diagnostic comes from the walk itself. The second is a
+	// parent error because / was not an ancestor of the first operand.
+	_, stderr, status := runShellScript(t, workspace, "rg --files --sort path / /w/dir")
+	if status != 2 || strings.Count(stderr, "/.ignore: line 1") != 2 {
+		t.Errorf("status %d, stderr %q", status, stderr)
+	}
+}
+
 func TestRipgrepLinkedGitMarkerErrors(t *testing.T) {
 	ctx := t.Context()
 	memory := scm.NewMemory()

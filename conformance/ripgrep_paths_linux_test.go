@@ -32,6 +32,28 @@ func TestLinuxCacheRipgrepDirectoryLinkIgnores(t *testing.T) {
 	}
 }
 
+// Only consecutive directory walks share parent diagnostics. The fixture's
+// dir/dangling points to none, so both spellings have the same ancestors.
+func TestLinuxCacheRipgrepParentDiagnostics(t *testing.T) {
+	for _, operands := range []string{
+		"dir/none/p dir/none/q",
+		"dir/dangling/p dir/none/q",
+		"dir/dangling/p bin dir/none/q",
+		"dir/dangling/p a.txt dir/none/q",
+		"dir/dangling/p missing dir/none/q",
+		"dir/dangling/p - dir/none/q",
+		"dir/none dir/dangling/q",
+		"dir/none dir/dangling",
+	} {
+		t.Run(operands, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, links: true, script: "rg --files --sort path " + operands, files: []extraFile{
+				{name: "dir/none/.ignore", data: "{broken\ndrop\n"},
+				{name: "dir/none/p/keep"}, {name: "dir/none/q/keep"}, {name: "dir/none/q/drop"},
+			}})
+		})
+	}
+}
+
 // Moving dir/link makes .git point to ../a.txt, initially a regular file.
 // Only a valid marker stops inheritance of the outer repository's rules.
 func TestLinuxCacheRipgrepLinkedGitMarker(t *testing.T) {

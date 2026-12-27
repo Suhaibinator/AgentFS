@@ -30,7 +30,7 @@ type textSearch struct {
 	maxFileSize                          *uint64
 	passthru                             bool
 	ignoreDiagnostic                     func(string, bool) error
-	warnedParents                        map[string]bool
+	previousDir                          string
 	noIgnoreMessages                     bool
 	ignoreFiles                          []string
 	extraRules                           []ignoreRule

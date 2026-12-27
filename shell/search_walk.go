@@ -93,6 +93,11 @@ func (w searchWalker) walkAll(ctx context.Context, paths []string) error {
 
 func (w searchWalker) walk(ctx context.Context, root string) error {
 	actual, entry, err := resolveTextPath(ctx, w.filesystem, root)
+	// A file or missing operand breaks the chain of shared parent
+	// diagnostics. Standard input bypasses walk and leaves it intact.
+	if w.ripgrep && (err != nil || !entry.Mode.IsDir()) {
+		w.options.previousDir = ""
+	}
 	if err != nil {
 		return err
 	}

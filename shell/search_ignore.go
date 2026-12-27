@@ -72,16 +72,10 @@ func (o *textSearch) ignoreRules(dir, display, content string, fold, parent bool
 		fmt.Fprintf(&warnings, "%s: line %d: error parsing glob '%s': %s", display, line, pattern, problem)
 	})
 	if warnings.Len() != 0 {
-		// Two operands can share a physical ancestor via a directory link.
-		// Ripgrep reports that parent's malformed file only once.
-		if parent && len(o.paths) > 1 {
-			if o.warnedParents[display] {
-				return rules, nil
-			}
-			if o.warnedParents == nil {
-				o.warnedParents = make(map[string]bool)
-			}
-			o.warnedParents[display] = true
+		// Consecutive directory operands share diagnostics only for
+		// strict ancestors of both resolved paths.
+		if parent && dir != o.previousDir && strings.HasPrefix(o.previousDir, strings.TrimSuffix(dir, "/")+"/") {
+			return rules, nil
 		}
 		return rules, o.ignoreDiagnostic(warnings.String(), parent)
 	}
@@ -297,6 +291,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target, actual string, options *te
 					return nil, err
 				}
 			}
+			options.previousDir = root
 		}
 		resolvedAbs := logicalDir
 		if dir != resolved {
