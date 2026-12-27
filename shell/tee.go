@@ -35,7 +35,6 @@ func teeCommand(ctx context.Context, c *Call) error {
 	}
 
 	writers := []io.Writer{c.Stdout}
-	stdout, stderr := teeRedirect(c.Stdout), teeRedirect(c.Stderr)
 	status := 0
 	fail := func(name string, err error) error {
 		if isContextInterruption(err) || isLimitError(err) {
@@ -77,16 +76,7 @@ func teeCommand(ctx context.Context, c *Call) error {
 		}
 		// If the command also redirects to this file, share its buffer.
 		// Independent writes would lose one append when the redirect closes.
-		var shared *redirectFile
-		if stdout != nil && stdout.path == path {
-			shared = stdout
-		} else if stderr != nil && stderr.path == path {
-			shared = stderr
-		}
-		if shared != nil {
-			if !appendMode {
-				shared.data, shared.dirty = nil, true
-			}
+		if shared := r.files[path]; shared != nil && shared.writers != 0 {
 			writers = append(writers, &redirectWriter{file: shared, append: appendMode})
 			continue
 		}
@@ -136,7 +126,7 @@ func teeCommand(ctx context.Context, c *Call) error {
 				}
 				continue
 			}
-			r.refreshInputs(file.path, data)
+			r.files.replace(file.path, data)
 		}
 	}
 	if copyErr != nil {
@@ -166,20 +156,4 @@ func teeAppend(previous, data []byte, copies, limit int, remaining *int) ([]byte
 		}
 	}
 	return joined, nil
-}
-
-// A pipeline's last stage inherits the enclosing shell's redirects.
-func teeRedirect(w io.Writer) *redirectFile {
-	for {
-		switch out := w.(type) {
-		case *checkedWriter:
-			w = out.writer
-		case stageOutput:
-			w = out.writer
-		case *redirectWriter:
-			return out.file
-		default:
-			return nil
-		}
-	}
 }

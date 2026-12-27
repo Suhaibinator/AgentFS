@@ -39,7 +39,7 @@ type Call struct {
 	compoundStatus       bool    // a body evaluated errexit for its own commands
 	ignoreErrexit        bool    // the command runs where errexit is ignored
 	temporaryAssignments map[string]savedVariable
-	inputTransfers       map[*fileInput]string // staged by atomicEdit
+	fileTransfers        map[*redirectFile]string // staged by atomicEdit
 }
 
 // Command implementations must honor context cancellation.
@@ -137,9 +137,10 @@ type runner struct {
 	// The active temporary bindings supplied by function callers.
 	functionAssignments map[string]savedVariable
 
-	// All open regular inputs in this execution, including those hidden
-	// by nested redirections. Subshells share this map with their parent.
-	inputs map[*fileInput]string
+	// Subshells share open files, including descriptors hidden by a
+	// nested redirection. Each independently opened descriptor has its
+	// own offset.
+	files openFiles
 
 	// Substitutions and pipelines share filesystem edits. A change to a
 	// working directory must also account for shells waiting to resume.
@@ -202,9 +203,11 @@ func (e *Engine) RunNext(ctx context.Context, fsys *vfs.FS, script string, statu
 	if limit <= 0 {
 		limit = defaultIntermediateBytes
 	}
-	r := &runner{engine: e, fsys: fsys, limit: limit, budget: budget, parsed: make(map[string]*functionDefinition)}
-	r.inputs = make(map[*fileInput]string)
-	r.savedCwds = make(map[*string]savedWorkingDir)
+	files := make(openFiles)
+	r := &runner{
+		engine: e, fsys: fsys.WithBufferedWrites(files.read), limit: limit, budget: budget,
+		parsed: make(map[string]*functionDefinition), files: files, savedCwds: make(map[*string]savedWorkingDir),
+	}
 	status, err = r.list(runCtx, pipelines, streams{stdin: &scriptInput{engine: e}, stdout: out, stderr: diagnostics}, status, false)
 	if ctxErr := executionContextError(ctx, runCtx); ctxErr != nil {
 		return 1, false, ctxErr
@@ -343,27 +346,27 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 	var redirections []*redirectFile
 	var redirectWriters []*checkedWriter
 	var openedInput *fileInput
-	files := make(map[string]*redirectFile)
 	diagnostics := call.Stderr
 	defer func() {
 		if openedInput != nil {
-			delete(r.inputs, openedInput)
+			r.files.closeInput(openedInput)
 		}
 		if runErr == nil || isShellFlow(runErr) {
 			for _, writer := range redirectWriters {
 				if writer.err != nil {
 					code, runErr = 1, writer.err
-					return
+					break
 				}
 			}
-			for _, file := range redirections {
-				if file.dirty {
-					if err := fsys.WriteFile(ctx, file.path, file.data); err != nil {
-						code, runErr = report(diagnostics, "", err)
-						return
-					}
-					r.refreshInputs(file.path, file.data)
+		}
+		for _, file := range redirections {
+			file.writers--
+			r.files.release(file)
+			if file.writers == 0 && file.dirty && file.path != "" && (runErr == nil || isShellFlow(runErr)) {
+				if err := fsys.WriteFile(ctx, file.path, file.data); err != nil {
+					code, runErr = report(diagnostics, "", err)
 				}
+				file.dirty = false
 			}
 		}
 	}()
@@ -372,7 +375,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 	call.ignoreErrexit = false
 	for _, redirect := range command.redirects {
 		if openedInput != nil && (redirect.operator == "<" || isHereDocument(redirect.operator)) {
-			delete(r.inputs, openedInput)
+			r.files.closeInput(openedInput)
 			openedInput = nil
 		}
 		if isHereDocument(redirect.operator) {
@@ -422,8 +425,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 				// that inspect their input descriptor, such as wc.
 				call.Stdin = strings.NewReader("")
 			} else {
-				openedInput = &fileInput{bytes.NewReader(contents)}
-				r.inputs[openedInput] = inputPath
+				openedInput = r.redirectFile(inputPath).openInput(contents)
 				call.Stdin = openedInput
 			}
 			continue
@@ -434,13 +436,9 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			if err := r.openRedirect(ctx, fsys, target, appendOutput); err != nil {
 				return redirectError(call, target, err)
 			}
-			filePath := fsys.Abs(target)
-			file := files[filePath]
-			if file == nil {
-				file = &redirectFile{budget: r.budget, fs: fsys, path: filePath, limit: r.limit}
-				files[filePath] = file
-				redirections = append(redirections, file)
-			}
+			file := r.redirectFile(fsys.Abs(target))
+			file.writers++
+			redirections = append(redirections, file)
 			checked := &checkedWriter{writer: &redirectWriter{file: file, append: appendOutput}}
 			redirectWriters = append(redirectWriters, checked)
 			writer = checked
@@ -670,7 +668,10 @@ func (s *scriptInput) Read(p []byte) (int, error) {
 // fileInput is standard input redirected from a file. The commands of a
 // brace group share it as they would share an open file description, so each
 // reads from where the previous one stopped.
-type fileInput struct{ *bytes.Reader }
+type fileInput struct {
+	*bytes.Reader
+	file *redirectFile
+}
 
 // inputPosition records where a utility starts reading standard input. A
 // utility that stops before the end of a redirected file reports the bytes it
@@ -686,12 +687,14 @@ func inputPosition(stdin io.Reader) func(processed int64) {
 }
 
 type redirectFile struct {
-	budget *stepBudget
-	fs     *vfs.FS
-	path   string
-	limit  int
-	data   []byte
-	dirty  bool
+	budget  *stepBudget
+	fs      *vfs.FS
+	path    string
+	limit   int
+	data    []byte
+	dirty   bool
+	writers int
+	inputs  map[*fileInput]bool
 }
 
 type redirectWriter struct {
@@ -710,7 +713,7 @@ func (w *redirectWriter) Write(data []byte) (int, error) {
 		return 0, err
 	}
 	if w.append {
-		if !file.dirty {
+		if !file.dirty && file.path != "" {
 			previous, err := file.fs.ReadFile(ctx, file.path)
 			if expiry := commandExpiry(ctx); expiry != nil {
 				return 0, expiry
@@ -732,6 +735,7 @@ func (w *redirectWriter) Write(data []byte) (int, error) {
 	copy(file.data[w.offset:end], data)
 	w.offset = end
 	file.dirty = true
+	file.refreshInputs()
 	return len(data), nil
 }
 
@@ -765,14 +769,10 @@ func (r *runner) openRedirect(ctx context.Context, fsys *vfs.FS, target string, 
 	}
 	path := fsys.Abs(target)
 	if err == nil {
-		r.refreshInputs(path, nil) // truncation takes effect before the next redirect
+		r.files.replace(path, nil) // truncation takes effect before the next redirect
 	} else {
-		// A new directory entry cannot refer to an already-open input.
-		for input, name := range r.inputs {
-			if name == path {
-				delete(r.inputs, input)
-			}
-		}
+		// A new directory entry cannot refer to an already-open file.
+		r.files.unlink(path)
 	}
 	return nil
 }

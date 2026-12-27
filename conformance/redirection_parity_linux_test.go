@@ -30,6 +30,38 @@ func TestLinuxCacheRedirectPermissions(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheRedirectOutput(t *testing.T) {
+	for _, script := range []string{
+		"{ echo first; seen=$(cat out); } >out; echo \"$seen\"",
+		"{ echo first; test -s out && echo second; seen=$(wc -c <out); } >out; echo \"$seen\"",
+		"{ echo first; cp out snapshot; echo second; } >out; cat snapshot out",
+		"{ echo first; seen=$(cat a.txt); echo second; } >>a.txt; echo \"$seen\"",
+		"{ echo first; echo second >>out; echo third; } >out; cat out",
+		"{ echo first; echo second >out; echo third; } >>out; cat out",
+		"{ echo first; : >out; echo third; } >out; cat out",
+		"{ echo first; echo second >&2; seen=$(cat out); } >out 2>&1; echo \"$seen\"",
+		"{ echo first; echo x >&2; seen=$(cat out); } >out 2>out; echo \"$seen\"",
+		"{ echo first; echo x >&2; seen=$(cat out); } >out 2>>out; echo \"$seen\"",
+		"{ echo first; echo second | cat; seen=$(cat out); } >out; echo \"$seen\"",
+		"f() { echo first; seen=$(cat out); echo last; }; f >out; echo \"$seen\"",
+		"{ echo first; { read value; echo next; read other; } <out; } >out; echo \"$value/$other\"",
+		"{ echo first; rm out; echo last; } >out; test ! -e out",
+		"{ echo first; rm out; echo new >out; echo last; } >out; cat out",
+		"{ echo first; mv out saved; echo new >out; echo last; } >out; cat saved out",
+		"{ echo first; mv dir moved; echo last; } >dir/out; cat moved/out",
+		"{ echo first; mv b.txt out; echo last; } >out; cat out",
+		"{ echo first; cp a.txt out; echo last; } >out; cat out",
+		"{ echo first; sed -i s/first/changed/ out; echo last; } >out; cat out",
+		"{ echo first; find out -delete; echo last; } >out; test ! -e out",
+		"{ echo first; echo next | tee -a out >/dev/null; echo last; } >>out; cat out",
+		"{ echo first; echo next | tee out >/dev/null; echo last; } >out; cat out",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheRedirectInput(t *testing.T) {
 	for _, script := range []string{
 		"echo old >f; { echo new >f; cat; } <f",

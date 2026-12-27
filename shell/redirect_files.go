@@ -1,0 +1,124 @@
+package shell
+
+import (
+	"bytes"
+	"io"
+
+	"github.com/Suhaibinator/AgentFS/vfs"
+)
+
+// All named descriptors for a file share its contents. Unlinking the
+// name leaves existing descriptors open but frees it for a new file.
+type openFiles map[string]*redirectFile
+
+func (r *runner) redirectFile(path string) *redirectFile {
+	file := r.files[path]
+	if file == nil {
+		file = &redirectFile{path: path, fs: r.fsys, budget: r.budget, limit: r.limit}
+		r.files[path] = file
+	}
+	return file
+}
+
+func (files openFiles) read(path string) ([]byte, bool) {
+	if file := files[path]; file != nil && file.dirty {
+		return file.data, true
+	}
+	return nil, false
+}
+
+func (files openFiles) release(file *redirectFile) {
+	if file.writers == 0 && len(file.inputs) == 0 {
+		delete(files, file.path)
+	}
+}
+
+func (files openFiles) unlink(path string) {
+	if file := files[path]; file != nil {
+		file.path = ""
+		delete(files, path)
+	}
+}
+
+func (f *redirectFile) openInput(contents []byte) *fileInput {
+	if f.inputs == nil {
+		f.inputs = make(map[*fileInput]bool)
+	}
+	if !f.dirty {
+		f.data = contents
+	}
+	input := &fileInput{Reader: bytes.NewReader(contents), file: f}
+	f.inputs[input] = true
+	return input
+}
+
+func (files openFiles) closeInput(input *fileInput) {
+	delete(input.file.inputs, input)
+	files.release(input.file)
+}
+
+// An in-place overwrite keeps each descriptor's position even if
+// truncation leaves it beyond the new end of the file.
+func (f *redirectFile) refreshInputs() {
+	for input := range f.inputs {
+		offset, _ := input.Seek(0, io.SeekCurrent)
+		input.Reset(f.data)
+		_, _ = input.Seek(offset, io.SeekStart)
+	}
+}
+
+func (files openFiles) replace(path string, data []byte) {
+	if file := files[path]; file != nil {
+		file.data, file.dirty = bytes.Clone(data), false
+		file.refreshInputs()
+	}
+}
+
+// transferFiles records which open files survive a move or an in-place
+// copy (source == target). A move displaces the previous target. Stage
+// these changes until the whole edit succeeds, just like the overlay.
+func (c *Call) transferFiles(source, target string) {
+	if c.fileTransfers == nil {
+		return
+	}
+	for name, file := range c.shell.files {
+		if moved, ok := c.fileTransfers[file]; ok {
+			name = moved
+		}
+		switch name {
+		case source:
+			if c.sameMount(source, target) {
+				c.fileTransfers[file] = target
+			} else {
+				// Moving across filesystems copies and unlinks the source.
+				c.fileTransfers[file] = ""
+			}
+		case target:
+			c.fileTransfers[file] = ""
+		}
+	}
+}
+
+func (c *Call) commitFileTransfers(before, after *vfs.State) {
+	files := c.shell.files
+	for name, file := range files {
+		target, transferred := c.fileTransfers[file]
+		if !transferred && before.Overlay[name] == after.Overlay[name] && before.Modified[name] == after.Modified[name] {
+			continue
+		}
+		if name == target {
+			files.replace(name, after.Blobs[after.Overlay[name].Ref])
+			continue
+		}
+		// Other atomic edits (including rm and sed -i) remove or replace
+		// the directory entry. Retain open bytes, detached from the name.
+		delete(files, name)
+		file.path = target
+	}
+	// Install new names only after removing all displaced destinations.
+	for file, target := range c.fileTransfers {
+		if target != "" {
+			files[target] = file
+		}
+	}
+}

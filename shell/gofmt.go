@@ -181,7 +181,7 @@ func (f *goFormatter) process(ctx context.Context, name string, src []byte, mode
 			return f.fileError("write", name, err)
 		}
 		if f.call.shell != nil {
-			f.call.shell.refreshInputs(f.call.FS.Abs(name), formatted)
+			f.call.shell.files.replace(f.call.FS.Abs(name), formatted)
 		}
 	}
 	if f.diff {

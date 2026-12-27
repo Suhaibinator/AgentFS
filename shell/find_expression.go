@@ -442,6 +442,9 @@ func findDelete(e *findEntry) (bool, error) {
 	if err := filesystem.Remove(e.ctx, e.target, e.node.Mode.IsDir()); err != nil {
 		return false, e.walker.diagnostic(e.ctx, err)
 	}
+	if r := e.walker.parser.call.shell; r != nil {
+		r.files.unlink(filesystem.Abs(e.target))
+	}
 	return true, nil
 }
 

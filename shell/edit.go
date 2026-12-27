@@ -33,15 +33,23 @@ func atomicEdit(c *Call, edit func() error) error {
 	staged.State = original.State.Clone()
 	c.FS = &staged
 	defer func() { c.FS = original }()
-	if c.shell != nil && len(c.shell.inputs) != 0 {
-		c.inputTransfers = make(map[*fileInput]string)
-		defer func() { c.inputTransfers = nil }()
+	if c.shell != nil && len(c.shell.files) != 0 {
+		c.fileTransfers = make(map[*redirectFile]string)
+		defer func() { c.fileTransfers = nil }()
+		// Once an operand has replaced a path, subsequent operands
+		// must read the staged contents, even if an old writer is open.
+		c.FS = staged.WithBufferedWrites(func(path string) ([]byte, bool) {
+			if original.State.Modified[path] != staged.State.Modified[path] || original.State.Overlay[path] != staged.State.Overlay[path] {
+				return nil, false
+			}
+			return c.shell.files.read(path)
+		})
 	}
 	if err := edit(); err != nil {
 		return err
 	}
-	if c.inputTransfers != nil {
-		c.commitInputTransfers(original.State, staged.State)
+	if c.fileTransfers != nil {
+		c.commitFileTransfers(original.State, staged.State)
 	}
 	*original.State = *staged.State
 	return nil
@@ -318,7 +326,7 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display strin
 		defer func() {
 			if err == nil {
 				c.FS.PreserveModTime(source, target)
-				c.transferInputs(source, target)
+				c.transferFiles(source, target)
 			}
 		}()
 	}
@@ -365,7 +373,7 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display strin
 			// the destination's mode, even with -f. Only an unsuccessful
 			// open causes -f to unlink and recreate the entry.
 			if !existing.Mode.IsRegular() || existing.Mode.Perm()&0200 != 0 {
-				c.transferInputs(target, target)
+				c.transferFiles(target, target)
 				return c.FS.WriteFile(ctx, target, data)
 			}
 			if !o.force {
