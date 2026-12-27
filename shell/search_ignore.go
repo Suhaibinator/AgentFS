@@ -82,6 +82,17 @@ func isIgnoreFile(entry scm.Entry) bool {
 	return entry.Mode.IsRegular() || entry.Mode.Type() == fs.ModeSymlink
 }
 
+// VFS ReadDir sorts entries by name. Only a few fixed names matter to rg.
+func lookupIgnoreEntry(entries []scm.Entry, name string) (scm.Entry, bool) {
+	i, found := slices.BinarySearchFunc(entries, name, func(entry scm.Entry, name string) int {
+		return strings.Compare(entry.Name, name)
+	})
+	if !found {
+		return scm.Entry{}, false
+	}
+	return entries[i], true
+}
+
 // Command-line ignore files have lower precedence than repository rules.
 // Their patterns are relative to the current working directory, including
 // when a file is stored elsewhere. --no-ignore-files disables only these.
@@ -126,20 +137,16 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 			rules[dir] = families{0: options.extraRules}
 			return nil
 		}
-		_, _, mounted := filesystem.MountFor(dir)
-		byName := make(map[string]scm.Entry, len(entries))
-		for _, entry := range entries {
-			byName[entry.Name] = entry
-			if entry.Name == ".git" && (entry.Mode.IsDir() || entry.Mode.IsRegular()) {
-				gitDirs[dir] = true
-			}
+		git, hasGit := lookupIgnoreEntry(entries, ".git")
+		if hasGit && (git.Mode.IsDir() || git.Mode.IsRegular()) {
+			gitDirs[dir] = true
 		}
 		var inherited families
 		if dir != "/" {
 			inherited = rules[path.Dir(dir)]
 		}
 		inherited[0] = options.extraRules
-		if git, ok := byName[".git"]; ok && git.Mode.IsDir() && !options.noVCS && !options.noExclude {
+		if hasGit && git.Mode.IsDir() && !options.noVCS && !options.noExclude {
 			data, err := readTextFile(ctx, filesystem, path.Join(resolved, ".git/info/exclude"))
 			if err == nil {
 				inherited[1], err = options.ignoreRules(dir, strings.TrimSuffix(display, "/")+"/.git/info/exclude", string(data), options.foldIgnore, parent)
@@ -152,11 +159,12 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 			if name == ".gitignore" && options.noVCS || name != ".gitignore" && options.noDot {
 				continue
 			}
-			entry, ok := byName[name]
+			entry, ok := lookupIgnoreEntry(entries, name)
 			if !ok || !isIgnoreFile(entry) {
 				continue
 			}
 			if name == ".gitignore" {
+				_, _, mounted := filesystem.MountFor(dir)
 				isRepo := mounted || options.noRequireGit
 				for parent := dir; !isRepo; parent = path.Dir(parent) {
 					isRepo = gitDirs[parent]
@@ -213,9 +221,16 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 			return nil, err
 		}
 		effective := rules[abs]
+		// Hidden and file type checks need only the basename.
+		needsPath := len(options.globs.rules) != 0 || slices.ContainsFunc(effective[:], func(family []ignoreRule) bool {
+			return len(family) != 0
+		})
 		kept := entries[:0]
 		for _, entry := range entries {
-			name := path.Join(abs, entry.Name)
+			name := entry.Name
+			if needsPath {
+				name = path.Join(abs, name)
+			}
 			if options.visible(filesystem.State.Cwd, name, entry.Mode.IsDir(), effective[:]) {
 				kept = append(kept, entry)
 			}

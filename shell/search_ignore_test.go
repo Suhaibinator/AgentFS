@@ -75,6 +75,24 @@ func TestRipgrepIgnoreFiles(t *testing.T) {
 	run("rg needle /priority", 1, "", "")
 	run("echo '!keep.log' > /priority/sub/.rgignore; rg needle /priority", 0, "/priority/sub/keep.log:needle\n", "")
 
+	// A worktree marker applies to descendant ignore files even when the
+	// marker's own directory has no rules. Near matches are ordinary files.
+	writeTestTree(t, workspace, map[string]string{
+		"/tree/.git":                "gitdir: elsewhere\n",
+		"/tree/sub/.gitignore":      "src/skip.go\n",
+		"/tree/sub/patterns":        "src/keep.go\n",
+		"/tree/sub/src/.hidden.go":  "needle\n",
+		"/tree/sub/src/.ignore.bak": "*\n",
+		"/tree/sub/src/.rgignore~":  "*\n",
+		"/tree/sub/src/keep.go":     "needle\n",
+		"/tree/sub/src/skip.go":     "needle\n",
+	})
+	run("cd /tree/sub; rg --files src", 0, "src/keep.go\n", "")
+	run("rg --files --no-ignore-parent src", 0, "src/keep.go\nsrc/skip.go\n", "")
+	run("rg --files --no-ignore-parent -t go src", 0, "src/.hidden.go\nsrc/keep.go\nsrc/skip.go\n", "")
+	run("rg --files --no-ignore-parent -g 'src/skip.go' src", 0, "src/skip.go\n", "")
+	run("rg --files --no-ignore --ignore-file patterns src", 0, "src/skip.go\n", "")
+
 	run("mkdir /ignored; cd /ignored; echo needle > file; echo '*' > .ignore; rg needle", 2, "", "No files were searched")
 	run("rg -q needle", 2, "", "No files were searched")
 	run("rg needle .", 1, "", "")
