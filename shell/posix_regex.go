@@ -1234,10 +1234,22 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			if !isChar || !validHigh {
 				continue
 			}
-			if foldFind {
-				if !highCollating {
-					high = unicode.ToLower(high)
+			if foldFind && !highCollating {
+				high = unicode.ToLower(high)
+			}
+			// glibc's C.UTF-8 fnmatch has wide collation weights only
+			// through U+00FF. After case conversion, a missing lower
+			// weight skips the range and a missing upper weight leaves
+			// just the lower endpoint. The byte fallback is independent.
+			if dialect.fnmatch && dialect.unicodeClasses {
+				if low > unicode.MaxLatin1 {
+					continue
 				}
+				if high > unicode.MaxLatin1 {
+					high = low
+				}
+			}
+			if foldFind {
 				writeFindFoldedRange(&class, low, high)
 				continue
 			}
