@@ -1220,7 +1220,9 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 		}
 		hasRange := i+1 < len(p) && p[i] == '-' && p[i+1] != ']'
 		if !isChar && !collating {
-			if !dialect.shellGlob && hasRange {
+			// Git clears the previous range endpoint after a named
+			// class, so the following '-' starts a new member.
+			if !dialect.shellGlob && !dialect.gitWildmatch && hasRange {
 				return "", 0, errInvalidRangeEnd
 			}
 			continue
