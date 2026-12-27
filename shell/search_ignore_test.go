@@ -196,3 +196,96 @@ func TestIgnoreFileByteOrderMark(t *testing.T) {
 		}
 	}
 }
+
+func TestRipgrepIgnoreFlagOrder(t *testing.T) {
+	workspace, err := vfs.Open(vfs.NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestTree(t, workspace, map[string]string{
+		"/.ignore":               "parent\n",
+		"/rules":                 "extra\n",
+		"/src/.ignore":           "dot\n",
+		"/src/.gitignore":        "vcs\n",
+		"/src/.git/info/exclude": "exclude\n",
+		"/plain/.gitignore":      "vcs\n",
+
+		"/src/.hidden": "hit\n", "/src/keep": "hit\n", "/src/parent": "hit\n",
+		"/src/dot": "hit\n", "/src/vcs": "hit\n", "/src/exclude": "hit\n", "/src/extra": "hit\n",
+		"/plain/vcs": "hit\n", "/plain/keep": "hit\n",
+	})
+	for _, tc := range []struct{ args, want string }{
+		{"--no-ignore-parent --ignore hit src", "src/keep\n"},
+		{"--ignore --no-ignore-parent hit src", "src/keep\nsrc/parent\n"},
+		{"--no-ignore-dot --no-ignore-vcs --no-ignore-exclude --ignore hit src", "src/keep\n"},
+		{"--no-ignore --ignore-dot hit src", "src/exclude\nsrc/keep\nsrc/parent\nsrc/vcs\n"},
+		{"--no-ignore --ignore-vcs hit src", "src/dot\nsrc/exclude\nsrc/keep\nsrc/parent\n"},
+		{"--no-ignore --ignore-vcs --ignore-exclude hit src", "src/dot\nsrc/keep\nsrc/parent\n"},
+		{"--no-ignore --ignore-dot --ignore-parent hit src", "src/exclude\nsrc/keep\nsrc/vcs\n"},
+		{"--no-ignore-files --ignore hit src", "src/extra\nsrc/keep\n"},
+		{"--no-require-git --ignore hit plain", "plain/keep\n"},
+		{"-u --ignore -u hit src", "src/.hidden\nsrc/keep\n"},
+		{"-uu --ignore --no-hidden -u hit src", "src/keep\n"},
+	} {
+		script := "rg -l --sort path --ignore-file rules " + tc.args
+		out, stderr, status := runShellScript(t, workspace, script)
+		if status != 0 || out != tc.want || stderr != "" {
+			t.Errorf("Run(%q): status %d, stdout %q, stderr %q, want %q", script, status, out, stderr, tc.want)
+		}
+	}
+}
+
+func TestRipgrepGitignoreDiagnosticsOutsideRepository(t *testing.T) {
+	workspace, err := vfs.Open(vfs.NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestTree(t, workspace, map[string]string{
+		"/parent/.gitignore": "F\n{broken\n", "/parent/dir/F": "hit\n",
+		"/local/.gitignore": "F\n{broken\n", "/local/F": "hit\n",
+		"/unreadable/dir/F": "hit\n",
+	})
+	ctx := context.Background()
+	if err := workspace.WriteFileMode(ctx, "/unreadable/.gitignore", []byte("{broken\n"), 0200); err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.WriteLink(ctx, "/unreadable/dir/.gitignore", []byte("missing"), fs.ModeSymlink|0777); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args, want string
+		status     int
+		warn       bool
+	}{
+		{"--no-ignore-parent --ignore parent/dir", "parent/dir/F\n", 2, true},
+		{"--no-ignore --ignore-vcs local", "local/F\n", 0, true},
+		{"--no-ignore-parent --ignore unreadable/dir", "unreadable/dir/F\n", 0, false},
+	} {
+		out, stderr, status := runShellScript(t, workspace, "rg --files "+tc.args)
+		if status != tc.status || out != tc.want || (stderr != "") != tc.warn {
+			t.Errorf("%s: status %d, stdout %q, stderr %q, want %d, %q, warning %t", tc.args, status, out, stderr, tc.status, tc.want, tc.warn)
+		}
+	}
+}
+
+func TestRipgrepUnrestrictedLimit(t *testing.T) {
+	workspace, err := vfs.Open(vfs.NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const short = "rg: error parsing flag -u: flag can only be repeated up to 3 times\n"
+	const long = "rg: error parsing flag --unrestricted: flag can only be repeated up to 3 times\n"
+	for _, tc := range []struct{ args, want string }{
+		{"-uuuuY", short},
+		{"-uuuYuu", "rg: unrecognized flag -Y\n"},
+		{"-uu --ignore --unrestricted --unrestricted", long},
+		{"--unrestricted -uu -u=s", short},
+		{"-uuu --unrestricted=s", long},
+		{"--help -uuuu", short},
+	} {
+		out, stderr, status := runShellScript(t, workspace, "rg "+tc.args)
+		if status != 2 || out != "" || stderr != tc.want {
+			t.Errorf("%s: status %d, stdout %q, stderr %q, want %q", tc.args, status, out, stderr, tc.want)
+		}
+	}
+}

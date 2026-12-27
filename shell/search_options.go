@@ -53,7 +53,6 @@ type textSearch struct {
 	sources                              []patternSource
 	paths                                []string
 	hidden                               bool
-	noIgnore                             bool
 	help                                 bool
 	countMatches                         bool
 	includeZero                          bool
@@ -106,6 +105,10 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 			break
 		}
 		if strings.HasPrefix(arg, "--") {
+			// The fourth occurrence fails before any attached value is checked.
+			if ripgrep && options.unrestricted == 3 && long == "--unrestricted" {
+				return options, tooManyUnrestricted(long)
+			}
 			if ripgrep && (arg == "--passthru" || arg == "--passthrough") {
 				options.passthru = true
 				options.before, options.after, contextLines = -1, -1, -1
@@ -146,6 +149,9 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 					return options, fmt.Errorf("unrecognized flag -%c", flag)
 				}
 				return options, fmt.Errorf("invalid option -- '%c'\n%s", flag, grepUsage)
+			}
+			if flag == 'u' && options.unrestricted == 3 {
+				return options, tooManyUnrestricted("-u")
 			}
 			options.setShort(flag, ripgrep)
 		}
@@ -238,6 +244,12 @@ func (o *textSearch) resetMode() {
 	delete(o.flags, 'c')
 	delete(o.flags, 'l')
 	delete(o.flags, 'L')
+}
+
+// --[no-]ignore sets each implicit ignore source in argument order.
+// Explicit --ignore-file rules and --require-git are independent.
+func (o *textSearch) setNoIgnore(disabled bool) {
+	o.noDot, o.noVCS, o.noExclude, o.noParent = disabled, disabled, disabled, disabled
 }
 
 func (o *textSearch) setLong(arg string, rg bool) bool {
@@ -347,7 +359,7 @@ func (o *textSearch) setLong(arg string, rg bool) bool {
 	case "--no-hidden":
 		o.hidden = false
 	case "--ignore", "--no-ignore":
-		o.noIgnore = arg == "--no-ignore"
+		o.setNoIgnore(arg == "--no-ignore")
 	case "--no-fixed-strings":
 		delete(o.flags, 'F')
 	case "--no-text":
@@ -408,12 +420,15 @@ func (o *textSearch) setShort(flag byte, ripgrep bool) {
 			o.hidden = true
 			return
 		case 'u':
+			// Each occurrence changes only its own setting. For example,
+			// -u --ignore -u includes hidden files and keeps ignore rules.
 			o.unrestricted++
-			o.noIgnore = true
-			if o.unrestricted >= 2 {
+			switch o.unrestricted {
+			case 1:
+				o.setNoIgnore(true)
+			case 2:
 				o.hidden = true
-			}
-			if o.unrestricted >= 3 {
+			case 3:
 				o.binary = true
 			}
 			return
@@ -496,6 +511,10 @@ var ripgrepValueFlags = map[string]byte{
 	"--type-add": 'a', "--type-clear": 'y',
 	"--path-separator": '/', "--field-match-separator": '=', "--field-context-separator": '-',
 	"--threads": 'j', "--sort": 'p', "--sortr": 'P', "--color": 'K', "--colors": 'k',
+}
+
+func tooManyUnrestricted(name string) error {
+	return fmt.Errorf("error parsing flag %s: flag can only be repeated up to 3 times", name)
 }
 
 func missingSearchValue(name string, rg bool) error {

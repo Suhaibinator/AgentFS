@@ -106,3 +106,71 @@ func TestLinuxCacheRipgrepGlobAlternatives(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheRipgrepIgnoreFlagOrder(t *testing.T) {
+	const setup = "mkdir -p dir/.git/info; echo exclude >dir/.git/info/exclude; "
+	for _, script := range []string{
+		"rg --files --sort path --no-ignore-parent --ignore dir",
+		"rg --files --sort path --ignore --no-ignore-parent dir",
+		"rg --files --sort path --no-ignore-exclude --ignore dir",
+		"rg --files --sort path --no-ignore --ignore-vcs dir",
+		"rg --files --sort path --no-ignore --ignore-exclude dir",
+		"rg --files --sort path --no-ignore --ignore-exclude --ignore-vcs dir",
+		"rg --files --sort path --no-ignore --ignore-dot --ignore-parent dir",
+		"rg --files --sort path -u --ignore -u dir",
+		"rg --files --sort path -uu --no-hidden -u dir",
+		"echo '{broken' >>.ignore; rg --files --sort path --no-ignore --ignore-dot dir",
+		"echo '{broken' >>.ignore; rg --files --sort path --no-ignore --ignore-dot --ignore-parent dir",
+		"echo '{broken' >.gitignore; rg --files --sort path --no-ignore --ignore-vcs dir",
+		"echo '{broken' >>dir/.gitignore; rg --files --sort path --no-ignore-vcs --ignore dir",
+		"echo '{broken' >>dir/.rgignore; rg --files --sort path --no-ignore-dot --ignore dir",
+		"echo '{broken' >>dir/.git/info/exclude; rg --files --sort path --no-ignore-vcs --ignore-exclude dir",
+		"echo '{broken' >>dir/.git/info/exclude; rg --files --sort path --no-ignore --ignore-vcs --ignore-exclude dir",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: setup + script, files: []extraFile{
+				{name: ".ignore", data: "a.txt\n"}, {name: "dir/.rgignore", data: "dot\n"},
+				{name: "dir/.gitignore", data: "vcs\n"}, {name: "dir/.hidden"},
+				{name: "dir/dot"}, {name: "dir/vcs"}, {name: "dir/exclude"}, {name: "dir/keep"},
+			}})
+		})
+	}
+}
+
+// Outside Git, rg reports malformed .gitignore patterns even when it
+// leaves the valid patterns inactive. Only an ancestor error sets status 2.
+func TestLinuxRipgrepIgnoreDiagnosticsOutsideRepository(t *testing.T) {
+	for _, tc := range []struct{ file, flags string }{
+		{".gitignore", "--no-ignore-parent --ignore"},
+		{"dir/.gitignore", "--no-ignore --ignore-vcs"},
+	} {
+		for _, flag := range []string{"", " --no-ignore-messages", " --no-messages", " --no-ignore-vcs", " --no-require-git"} {
+			script := "rg --files --sort path " + tc.flags + flag + " dir"
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, scratchOnly: true, script: script, files: []extraFile{
+					{name: tc.file, data: "F\n{broken\n"}, {name: "dir/F", data: "hit\n"},
+				}})
+			})
+		}
+	}
+}
+
+func TestLinuxCacheRipgrepUnrestrictedLimit(t *testing.T) {
+	for _, script := range []string{
+		"rg -uuuu alpha a.txt",
+		"rg --unrestricted -u --ignore -uu alpha a.txt",
+		"rg -uu --unrestricted --unrestricted alpha a.txt",
+		"rg -uuu --unrestricted=s",
+		"rg -uuu -u=s",
+		"rg -uuuuY",
+		"rg -uuuYuu",
+		"rg --help -uuuu",
+		"echo -u | rg -uuu -e -u",
+		"echo -u | rg -uuu -- -u",
+		"echo alpha >./-u; rg -uuu -- alpha -u",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}
