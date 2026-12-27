@@ -3,7 +3,6 @@ package shell
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -126,17 +125,11 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 		}
 		return nil
 	}
-	// An unquoted positional split can leave a null for the outer
-	// word. Explicit quotes in a multi-field operand keep the last
-	// field even when an adjacent expansion is empty.
-	quotedNull := false
-	if fields[len(fields)-1].value == "" {
-		if len(fields) == 1 {
-			quotedNull = mode == unquotedAtOperandFields || mode == nestedAtOperandFields
-		} else if mode == unquotedAtOperandFields {
-			quotedNull = !slices.ContainsFunc(p.operand, func(p piece) bool { return p.quoted })
-		}
-	}
+	// A final empty field from an unquoted positional split can
+	// combine with a following null only while it is still explicit.
+	last := fields[len(fields)-1]
+	quotedNull := last.value == "" && !last.implicit &&
+		(mode == unquotedAtOperandFields || mode == nestedAtOperandFields && len(fields) == 1)
 	return emit(expandedPart{
 		expanded: true, positional: positional, quoted: mode != operandFields, fields: fields,
 		quotedNull: quotedNull,

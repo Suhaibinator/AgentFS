@@ -295,6 +295,12 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 		// coincide with the last empty field of a previous split.
 		// Preserve its boundary for a suffix outside the braces.
 		emptyScalar := part.quoted && !part.startsArgument && len(part.fields) == 0 && part.text == ""
+		if unquotedAt && (part.quotedNull || len(part.fields) != 0) {
+			// Multiple quoted nulls in the same field leave a boundary
+			// for an outer suffix, but a single null survives the split.
+			implicit = emptyQuote && emptyScalar && present && !pendingWhitespace
+			emptyQuote = part.quotedNull
+		}
 		if nestedAt && trailingEmpty && emptyScalar && (part.quotedNull || part.positional && !sawQuotedNull) {
 			implicit = true
 			return nil
@@ -348,13 +354,18 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 					pattern.WriteByte(' ')
 				}
 				present, glob = !f.implicit, glob || f.glob
+				if mode == splitFields {
+					// In the outer word a following positional boundary
+					// consumes this empty field unless a quote preserves it.
+					implicit = f.implicit
+				}
 				value.WriteString(f.value)
 				pattern.WriteString(f.pattern)
 			}
 			return nil
 		}
 		if part.startsArgument {
-			if implicit && value.Len() == 0 {
+			if implicit && value.Len() == 0 && (nestedAt || !present) {
 				implicit, present = false, false
 			} else if part.quoted || ifs == "" {
 				flush(ifs != "" && !strings.ContainsRune(" \t\n", rune(ifs[0])))
@@ -392,12 +403,15 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 			}
 			part.charged = true
 		}
-		// A quoted operand splits on any selected nested $@. An
-		// unquoted one waits for a field boundary or a null. Keep the
-		// prefix until then so assignments and substitutions run once.
+		// Keep the prefix until a selected operand triggers splitting,
+		// so assignments and substitutions run just once.
 		hasPositionals := part.positional || quotedOperand && part.emptyQuotedAt
 		if scalar != nil {
-			trigger := part.quoted && len(part.fields) != 0 && (len(part.fields) > 1 || part.quotedNull)
+			// With a non-space first IFS character, a positional
+			// split can leave just one field. Finish the enclosing
+			// operand before attaching text outside its braces.
+			splitAt := part.positional && len(ifs) != 0 && ifs[0] != ' '
+			trigger := part.quoted && len(part.fields) != 0 && (len(part.fields) > 1 || part.quotedNull || splitAt)
 			if quotedOperand {
 				trigger = hasPositionals
 			}
@@ -435,6 +449,10 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 	// empty field, and an explicit empty quote always survives.
 	if positional && leadingEmpty && !(unquotedAt && len(fields) == 1) {
 		fields = fields[1:]
+	}
+	if unquotedAt && len(fields) == 1 {
+		// The last remaining field must carry the operand itself.
+		fields[0].implicit = false
 	}
 	return fields, emittedPositional, nil
 }

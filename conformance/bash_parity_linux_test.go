@@ -113,6 +113,16 @@ func TestLinuxCacheNestedQuotedArguments(t *testing.T) {
 		// A standalone quote can contain several pieces. Adjacent
 		// quotes inside the same default remain separate.
 		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=:; g ${u:-"$a"}$v${x:-$@:}; g ${u:-"$1"}$v${x:-$@:}; g ${u:-"$a""$a"}$v${x:-$@:}; }; f; f ''; f hi`,
+		// A second empty quote can leave a boundary for a suffix
+		// without adding a final argument of its own.
+		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=' '; g $v${x:-:""$@""}; g ${z:-$v${x:-:$@""}""}; g ${z:- ${x:-:$@""""}}; g ${x:-:$@""}; g ${x:-:$@""""}s; }; f`,
+		// A single nested field can still protect a leading delimiter
+		// from the whitespace before the outer default.
+		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=' '; g $v${z:-:${x:- :$@a}}; g $@${z:-:${x:- :$@}}; g $v${z:-$1${x:- :$@}}; g $v${z:-:${x:- :$@}}; }; f; f ' '; f :`,
+		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=' '; g $v${z:-:${x:-$@a}}; g p${z:-${x:-$@a}:}s; g p${z:- ${x:-"$@"a} }s; }; f; f a; x=set; f a`,
+		// An implicit end field can share the next positional boundary.
+		// An explicit quote between them keeps its own empty argument.
+		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=' '; g $v${z:-$*${x:-$@$2}""}$@; g $v${z:-:${x:-$@$u}""}$*; g $v${z:-:${x:-$@$u}""}"$@"; g $v${z:-:${x:-$@$u}""}""$@; }; f '' ''; f '' '' ''; f a ''`,
 		// Keep the nested boundary for a suffix outside the braces, but
 		// omit an implicit empty argument when nothing attaches to it.
 		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=' '; g ${z:-$v${x:-:$@}""}; g ${z:-$v${x:-:$@}""}s; g $v${x:-:$@}""; g ${z:-$v${x:-:$@}}; g ${z:- ${x:-:$@}$@}; }; f ''; f '' ''; f a ''`,
