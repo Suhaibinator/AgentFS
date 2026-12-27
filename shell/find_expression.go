@@ -410,6 +410,11 @@ func (e *findEntry) test(match bool, err error) (bool, error) {
 	if e.reported {
 		return false, nil
 	}
+	// A diagnostic can write to the entry or let a pipeline reader change
+	// it. Complete any pending stat before a later predicate sees the change.
+	if e.loaded != 0 {
+		e.stat(e.walker.parser.statFields)
+	}
 	e.reported = true
 	return false, e.walker.pathError(e.ctx, e.target, err)
 }

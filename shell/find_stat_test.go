@@ -15,11 +15,12 @@ type findCountingProvider struct {
 	scm.Provider
 	reads, lookups int
 	readErr        error
+	failOnce       bool
 }
 
 func (p *findCountingProvider) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
 	p.reads++
-	if p.readErr != nil {
+	if p.readErr != nil && (!p.failOnce || p.reads == 1) {
 		return nil, &fs.PathError{Op: "read", Path: name, Err: p.readErr}
 	}
 	return p.Provider.ReadFile(ctx, repo, commit, name)
@@ -101,6 +102,34 @@ func TestFindDeferredSizeError(t *testing.T) {
 	if status != 1 || out != "/project/a\n" || diag != "find: '/project/a': Permission denied\n" || provider.reads != 1 {
 		t.Errorf("repeated: status %d, stdout %q, stderr %q, reads %d", status, out, diag, provider.reads)
 	}
+}
+
+func TestFindStatBeforeDiagnostic(t *testing.T) {
+	const command = "LC_ALL=C find /project/a -size +0c -o -newer /ref"
+	t.Run("pipeline", func(t *testing.T) {
+		ws, provider := findStatFixture(t, map[string][]byte{"a": []byte("abc")})
+		provider.readErr = fs.ErrPermission
+		// Fill the pipe so writing the diagnostic lets the reader touch a.
+		// Only the diagnostic should reach wc, since a started older than ref.
+		script := fmt.Sprintf("set -o pipefail; { printf '%%*s' %d ''; %s 2>&1; } | { touch /project/a; wc -l; }", pipeCapacity, command)
+		status, out, diag := runScript(t, ws, script)
+		if status != 1 || out != "1\n" || diag != "" || provider.reads != 1 {
+			t.Errorf("status %d, stdout %q, stderr %q, reads %d", status, out, diag, provider.reads)
+		}
+	})
+	t.Run("redirect", func(t *testing.T) {
+		ws, provider := findStatFixture(t, map[string][]byte{"a": []byte("abc")})
+		// Fail the size check, then allow the redirect to append to a.
+		provider.readErr, provider.failOnce = fs.ErrPermission, true
+		status, out, diag := runScript(t, ws, command+" 2>>/project/a")
+		if status != 1 || out != "" || diag != "" {
+			t.Errorf("status %d, stdout %q, stderr %q", status, out, diag)
+		}
+		data, err := ws.ReadBlob(t.Context(), "/project/a")
+		if err != nil || string(data) != "abcfind: '/project/a': Permission denied\n" {
+			t.Errorf("redirected file %q, error %v", data, err)
+		}
+	})
 }
 
 func BenchmarkFindNewerSize(b *testing.B) {
