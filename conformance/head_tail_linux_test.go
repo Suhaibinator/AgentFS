@@ -109,3 +109,26 @@ func TestLinuxCacheLegacyLineCounts(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheWCSharedInput(t *testing.T) {
+	// With a page-aligned file wc can seek over part of its input. Check
+	// the direct byte count and the stream and line-counting paths too.
+	for _, script := range []string{
+		"{ head -n -1; wc -c; } <block",
+		"{ head -n -1; wc -c - -; } <block",
+		"{ head -n -1; cat | wc -c; } <block",
+		"{ read line; wc -c; } <first",
+		"{ read line; wc -mc; } <first",
+		"{ read line; LC_ALL=C.UTF-8 wc -mc; } <first",
+		"{ read line; wc -lc; } <first",
+		"{ read line; wc -c; } <odd",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "block", data: strings.Repeat("x", 16384)},
+				{name: "first", data: "a\n" + strings.Repeat("x", 8190)},
+				{name: "odd", data: "a\n" + strings.Repeat("x", 8191)},
+			}})
+		})
+	}
+}

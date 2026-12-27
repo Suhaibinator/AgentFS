@@ -460,8 +460,8 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 }
 
 const (
-	headSeekThreshold = 4 << 10 // One filesystem block on the Linux reference.
-	headReadSize      = 8 << 10
+	linuxFileBlock = 4 << 10 // Page and filesystem block size on the Linux reference.
+	headReadSize   = 8 << 10
 )
 
 func headCommand(ctx context.Context, c *Call) error {
@@ -475,7 +475,7 @@ func headCommand(ctx context.Context, c *Call) error {
 			var omitted int64
 			printed := false
 			input := r
-			if file, ok := r.(*fileInput); ok && file.Size() > headSeekThreshold {
+			if file, ok := r.(*fileInput); ok && file.Size() > linuxFileBlock {
 				// GNU head locates the suffix in the original file before
 				// copying the prefix, even if stdout appends to that file.
 				input = io.LimitReader(file, int64(file.Len()))
@@ -495,7 +495,7 @@ func headCommand(ctx context.Context, c *Call) error {
 			// there is no prefix to copy, the descriptor stays just after
 			// the first read block relative to the initial position.
 			if file := sharedInputSeeker(r); !printed && omitted > 0 && file != nil {
-				if end, err := file.Seek(0, io.SeekCurrent); err == nil && end > headSeekThreshold {
+				if end, err := file.Seek(0, io.SeekCurrent); err == nil && end > linuxFileBlock {
 					omitted = max(0, omitted-headReadSize)
 				}
 			}
@@ -615,6 +615,24 @@ func (counts *wordCounts) add(other wordCounts) {
 	counts.chars += other.chars
 }
 
+// Coreutils 9.7 double-checks the end of a page-aligned file by reading
+// its last partial chunk. It advances relative to the shared offset but
+// credits only the distance to the chunk boundary. After a prior command
+// read some bytes this can differ from counting the same input in a pipe.
+func wcSeekBytes(file *fileInput) int {
+	if file.Size()%linuxFileBlock != 0 || file.Len() == 0 {
+		return 0
+	}
+	start := file.Size() - int64(file.Len())
+	chunk := int64(linuxFileBlock + 1)
+	boundary := file.Size() / chunk * chunk
+	if start >= boundary {
+		return 0
+	}
+	_, _ = file.Seek(boundary, io.SeekCurrent)
+	return int(boundary - start)
+}
+
 func wcCommand(ctx context.Context, c *Call) error {
 	flags, paths, err := textFlags(c.Args, "lwcm")
 	if err != nil {
@@ -642,12 +660,19 @@ func wcCommand(ctx context.Context, c *Call) error {
 	}
 	countWords := strings.ContainsRune(flags, 'w')
 	countChars := strings.ContainsRune(flags, 'm')
+	bytesOnly := !countWords && !strings.ContainsRune(flags, 'l') && !(countChars && usesUTF8Locale(env))
 	err = readTextOperands(ctx, c, paths, "wc", func(in textOperand) error {
 		name := in.name
+		var skipped int
+		if file, ok := c.Stdin.(*fileInput); ok && name == "-" && bytesOnly {
+			skipped = wcSeekBytes(file)
+		}
 		counts, err := countText(ctx, in.reader, countWords, countChars, env)
 		if err != nil {
 			return err
 		}
+		counts.bytes += skipped
+		counts.chars += skipped
 		switch {
 		case name == "-":
 			if f, ok := c.Stdin.(*fileInput); ok {
