@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -318,38 +319,67 @@ func lineFileHeader(c *Call, name string, paths []string, index int) error {
 	return writeText(c.Stdout, fmt.Sprintf("==> %s <==\n", name))
 }
 
-// lineInputs reads head and tail operands. A directory operand can be opened
-// but not read, so both GNU and BSD print its header before the diagnostic and
-// continue with the next operand; a missing operand gets no header.
-func lineInputs(ctx context.Context, c *Call, paths []string, command string, header func(string) error, read func(string, io.Reader) error) error {
+type lineReadMode int
+
+const (
+	readLines     lineReadMode = iota
+	openOnly                   // head -n 0 prints headers without reading.
+	copyFromStart              // tail -n +0 and +1 fail immediately on a read error.
+)
+
+// A directory operand opens successfully but fails when read, so it gets a
+// header. An operand that fails to open gets no header.
+func lineInputs(ctx context.Context, c *Call, paths []string, command string, mode lineReadMode, read func(string, io.Reader) error) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
 	var status error
+	index := 0
 	for _, name := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		input := c.Stdin
+		var directory bool
 		if name != "-" {
-			if entry, err := c.FS.Stat(ctx, name); err == nil && entry.Mode.IsDir() {
-				if err := header(name); err != nil {
-					return err
+			data, err := readTextFile(ctx, c.FS, name)
+			directory = errors.Is(err, syscall.EISDIR)
+			if err != nil && !directory {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				if err := writeText(c.Stderr, fmt.Sprintf("%s: error reading '%s': Is a directory\n", command, name)); err != nil {
+				if err := reportTextOperand(c, command, fileDiagnostic(command, name, err)); err != nil {
 					return err
 				}
 				status = Exit(1)
 				continue
 			}
+			input = bytes.NewReader(data)
+		} else if input == nil {
+			input = strings.NewReader("")
 		}
-		err := readTextInputs(ctx, c, []string{name}, command, func(name string, r io.Reader) error {
-			if err := header(name); err != nil {
-				return err
-			}
-			return read(name, r)
-		})
-		if _, ok := errors.AsType[exitError](err); ok {
-			status = err
+		if err := lineFileHeader(c, name, paths, index); err != nil {
+			return err
+		}
+		index++
+		if mode == openOnly {
 			continue
 		}
-		if err != nil {
+		if directory {
+			if err := reportTextOperand(c, command, fmt.Errorf("error reading '%s': Is a directory", name)); err != nil {
+				return err
+			}
+			status = Exit(1)
+			if mode == copyFromStart {
+				return status
+			}
+			continue
+		}
+		if mode == copyFromStart {
+			if _, err := io.Copy(c.Stdout, textContextReader{ctx, input}); err != nil {
+				return err
+			}
+		} else if err := read(name, input); err != nil {
 			return err
 		}
 	}
@@ -361,17 +391,11 @@ func headCommand(ctx context.Context, c *Call) error {
 	if err != nil {
 		return err
 	}
-	done := errors.New("line limit reached")
-	index := 0
-	header := func(name string) error {
-		err := lineFileHeader(c, name, paths, index)
-		index++
-		return err
+	if count == 0 {
+		return lineInputs(ctx, c, paths, "head", openOnly, nil)
 	}
-	return lineInputs(ctx, c, paths, "head", header, func(name string, r io.Reader) error {
-		if count == 0 {
-			return nil
-		}
+	done := errors.New("line limit reached")
+	return lineInputs(ctx, c, paths, "head", readLines, func(name string, r io.Reader) error {
 		// A repeated "-" starts at the position left by the preceding
 		// operand. Discard its read-ahead buffer before seeking again.
 		settle := inputPosition(c.Stdin)
@@ -415,15 +439,16 @@ func tailCommand(ctx context.Context, c *Call) error {
 	if err != nil {
 		return err
 	}
-	index := 0
-	header := func(name string) error {
-		err := lineFileHeader(c, name, paths, index)
-		index++
-		return err
+	if count == 0 && !fromStart {
+		// GNU tail exits before opening any inputs or printing headers.
+		return nil
 	}
-	return lineInputs(ctx, c, paths, "tail", header, func(name string, r io.Reader) error {
+	if fromStart && count <= 1 {
+		return lineInputs(ctx, c, paths, "tail", copyFromStart, nil)
+	}
+	return lineInputs(ctx, c, paths, "tail", readLines, func(name string, r io.Reader) error {
 		if fromStart {
-			skip := max(0, count-1)
+			skip := count - 1
 			return textLines(ctx, r, func(line string) error {
 				if skip > 0 {
 					skip--
@@ -431,9 +456,6 @@ func tailCommand(ctx context.Context, c *Call) error {
 				}
 				return writeText(c.Stdout, line)
 			})
-		}
-		if count == 0 {
-			return nil
 		}
 		var lines []string
 		next := 0
