@@ -93,3 +93,17 @@ func TestLinuxCacheCopyReadOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheCopyReadDenied(t *testing.T) {
+	for _, script := range []string{
+		"cp blocked/file saved", "cp ./blocked/file b.txt", "cp -f blocked/file readonly",
+		"cp -rf blocked/. emptydir", "cp blocked/file /dev/null",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, denied: "blocked/file", files: []extraFile{
+				{name: "blocked/file", data: "unreadable\n"},
+				{name: "readonly", mode: 0444, data: "keep\n"},
+			}})
+		})
+	}
+}

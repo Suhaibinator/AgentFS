@@ -215,7 +215,7 @@ func transfer(ctx context.Context, c *Call, move bool) error {
 			if strings.HasPrefix(target+"/", strings.TrimSuffix(source, "/")+"/") {
 				return fmt.Errorf("cannot copy %q into %q", source, target)
 			}
-			if err := mode.copyEntry(ctx, c, source, display, entry); err != nil {
+			if err := mode.copyEntry(ctx, c, name, display, entry); err != nil {
 				return err
 			}
 			if move {
@@ -232,8 +232,14 @@ type copyOptions struct {
 	recursive, move, force bool
 }
 
-func (o copyOptions) copyEntry(ctx context.Context, c *Call, source, display string, entry scm.Entry) (err error) {
-	target := c.FS.Abs(display)
+func (c *Call) sameMount(source, target string) bool {
+	from, _, _ := c.FS.MountFor(source)
+	to, _, _ := c.FS.MountFor(target)
+	return from == to
+}
+
+func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display string, entry scm.Entry) (err error) {
+	source, target := c.FS.Abs(name), c.FS.Abs(display)
 	if o.move {
 		defer func() {
 			if err == nil {
@@ -266,7 +272,17 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, source, display str
 	}
 	switch {
 	case contents:
-		data, err := c.FS.ReadFile(ctx, source)
+		// Open the source before overwriting or unlinking even with -f.
+		// Only a same-filesystem rename needs no read permission.
+		var data []byte
+		if entry.Mode.IsRegular() && entry.Mode.Perm()&0400 == 0 && !(o.move && c.sameMount(source, target)) {
+			err = fs.ErrPermission
+		} else {
+			data, err = c.FS.ReadFile(ctx, source)
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("cannot open '%s' for reading: Permission denied", name)
+		}
 		if err != nil {
 			return err
 		}
@@ -316,8 +332,9 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, source, display str
 			return err
 		}
 		for _, child := range children {
+			childName := strings.TrimSuffix(name, "/") + "/" + child.Name
 			childTarget := strings.TrimSuffix(display, "/") + "/" + child.Name
-			if err := o.copyEntry(ctx, c, path.Join(source, child.Name), childTarget, child); err != nil {
+			if err := o.copyEntry(ctx, c, childName, childTarget, child); err != nil {
 				return err
 			}
 		}

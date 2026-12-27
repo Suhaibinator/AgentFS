@@ -36,9 +36,7 @@ func (c *Call) transferInputs(source, target string) {
 		}
 		switch name {
 		case source:
-			from, _, _ := c.FS.MountFor(source)
-			to, _, _ := c.FS.MountFor(target)
-			if from == to {
+			if c.sameMount(source, target) {
 				c.inputTransfers[input] = target
 			} else {
 				// Moving across filesystems copies and unlinks the source.

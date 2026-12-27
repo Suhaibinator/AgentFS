@@ -258,3 +258,31 @@ func TestCopyForceRollbackAndEmptyOperands(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyChecksReadPermissionBeforeForce(t *testing.T) {
+	ctx := t.Context()
+	ws, _, _ := gitFixture(t)
+	if err := ws.WriteFileMode(ctx, "src", []byte("private"), 0244); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.WriteFileMode(ctx, "dest", []byte("keep"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{"cp ./src new", "cp ./src dest", "cp -f ./src dest"} {
+		stamp := ws.State.ModificationClock
+		status, out, diag := runScript(t, ws, script)
+		if status != 1 || out != "" || diag != "cp: cannot open './src' for reading: Permission denied\n" || ws.State.ModificationClock != stamp {
+			t.Fatalf("%q: status %d, stdout %q, stderr %q, clock %d, want %d", script, status, out, diag, ws.State.ModificationClock, stamp)
+		}
+	}
+	if status, _, diag := runScript(t, ws, "mv src /scratch"); status != 1 || diag != "mv: cannot open 'src' for reading: Permission denied\n" {
+		t.Fatalf("move across mounts: status %d, stderr %q", status, diag)
+	}
+	// A rename within one filesystem doesn't open the source for reading.
+	if status, _, diag := runScript(t, ws, "mv src renamed"); status != 0 || diag != "" {
+		t.Fatalf("mv: status %d, stderr %q", status, diag)
+	}
+	if data, err := ws.ReadFile(ctx, "renamed"); err != nil || string(data) != "private" {
+		t.Fatalf("renamed: %q, %v", data, err)
+	}
+}
