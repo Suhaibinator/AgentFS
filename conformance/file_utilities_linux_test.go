@@ -138,6 +138,32 @@ func TestLinuxCacheTransferOperands(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheRecreatedWorkingDirectory(t *testing.T) {
+	const move = `base=$PWD; cd dir; mv ../dir ../emptydir; `
+	const recreate = `mkdir -p "$base/dir/sub"; echo replacement >"$base/dir/a.txt"; `
+	for _, command := range []string{
+		"cat a.txt; cd .; cat a.txt",
+		"pwd -P; cat a.txt; cd sub; cat ../a.txt",
+		"cd -L sub; cat ../a.txt",
+		"cd -P sub; cat ../a.txt",
+		"cd -P sub; cd ..; cat a.txt",
+		"CDPATH=. cd sub; cat ../a.txt",
+		"PWD=custom cd sub; cat ../a.txt",
+		"mkdir only; cd only",
+		"cd ..; ls -1",
+		"cd -P ..; ls -1",
+	} {
+		t.Run(command, func(t *testing.T) {
+			// If the old path exists, even Bash pwd -P can print it.
+			// Inspect relative files to check the actual directory and
+			// return to a known path for the oracle's final pwd.
+			script := move + recreate + command + `; echo "$PWD/$OLDPWD"; pwd -P; cd "$base"`
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+	runOracle(t, oracleCase{linuxMatrix: true, script: move + "pwd -P; " + recreate + "cd sub; cat ../a.txt; pwd -P"})
+}
+
 func TestLinuxCacheCopyModes(t *testing.T) {
 	for _, script := range []string{
 		"cp wide new", "cp -f wide new", "cp open-exe new",

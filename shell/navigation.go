@@ -26,7 +26,7 @@ func navigationCommands() map[string]Command {
 
 // A rename changes the path used for relative file access immediately.
 // Each shell retains its own cached pwd and its independently assignable
-// PWD variable until a successful cd. pwd -P refreshes only the cache.
+// PWD variable. pwd -P refreshes the cache if its old path disappeared.
 func (r *runner) rememberMovedCwd(env map[string]string, oldCwd string) {
 	if r == nil {
 		return
@@ -51,7 +51,15 @@ func directoryOptions(args []string) (bool, []string, error) {
 	return physical, args, nil
 }
 
-func pwd(_ context.Context, call *Call) error {
+// Bash's physical path calculation can still resolve the old spelling
+// when a rename is followed by recreation of the old path. Stat never
+// traverses a virtual symlink. Discard the cache for links as well.
+func usablePwdPath(ctx context.Context, call *Call, name string) bool {
+	entry, err := call.FS.Stat(ctx, name)
+	return err == nil && entry.Mode.Type() != fs.ModeSymlink
+}
+
+func pwd(ctx context.Context, call *Call) error {
 	physical, args, err := directoryOptions(call.Args)
 	if err != nil {
 		return err
@@ -63,10 +71,10 @@ func pwd(_ context.Context, call *Call) error {
 		return usageErrorf("unexpected argument %q", args[0])
 	}
 	dir := call.FS.State.Cwd
-	if r := call.shell; r != nil {
-		if physical {
+	if r := call.shell; r != nil && r.logicalCwd != "" {
+		if physical && !usablePwdPath(ctx, call, r.logicalCwd) {
 			r.logicalCwd = ""
-		} else if r.logicalCwd != "" {
+		} else {
 			dir = r.logicalCwd
 		}
 	}
@@ -137,13 +145,12 @@ func cd(ctx context.Context, call *Call) error {
 		env = make(map[string]string)
 		call.FS.State.Env = env
 	}
-	if call.shell != nil {
-		call.shell.logicalCwd = ""
-	}
 	env["OLDPWD"] = from
-	// An uninitialized local shadows the implicit PWD, so assign it
-	// directly. In the global scope the new working directory suffices.
-	if localPWD {
+	// A cached display path and an uninitialized local both need an
+	// explicit value. Otherwise PWD defaults to the new working directory.
+	if call.shell != nil && call.shell.logicalCwd != "" {
+		env["PWD"] = call.shell.logicalCwd
+	} else if localPWD {
 		env["PWD"] = call.FS.State.Cwd
 	} else {
 		delete(env, "PWD")
@@ -155,6 +162,34 @@ func cd(ctx context.Context, call *Call) error {
 	}
 	if found != "" {
 		return writeText(call.Stdout, found+"\n")
+	}
+	return nil
+}
+
+// Logical cd tries a relative name under the shell's cached directory
+// first. If that lookup fails, Bash falls back to the actual directory.
+// Physical cd always uses the actual directory for the change itself.
+func changeDirectory(ctx context.Context, call *Call, name string, physical bool) error {
+	r := call.shell
+	var display string
+	if r != nil && r.logicalCwd != "" && !path.IsAbs(name) {
+		logical := strings.TrimSuffix(r.logicalCwd, "/") + "/" + name
+		if physical {
+			if usablePwdPath(ctx, call, logical) {
+				display = path.Clean(logical)
+			}
+		} else if err := call.FS.Chdir(ctx, logical); err == nil {
+			r.logicalCwd = ""
+			return nil
+		} else if ctx.Err() != nil || isLimitError(err) {
+			return err
+		}
+	}
+	if err := call.FS.Chdir(ctx, name); err != nil {
+		return err
+	}
+	if r != nil {
+		r.logicalCwd = display
 	}
 	return nil
 }
@@ -205,7 +240,7 @@ func cdSearch(ctx context.Context, call *Call, search, target string, physical b
 				}
 				name = "."
 			}
-			if err := call.FS.Chdir(ctx, name); err == nil {
+			if err := changeDirectory(ctx, call, name, physical); err == nil {
 				if base == "" {
 					return "", nil
 				}
@@ -224,7 +259,7 @@ func cdSearch(ctx context.Context, call *Call, search, target string, physical b
 		}
 		target = "."
 	}
-	return "", call.FS.Chdir(ctx, target)
+	return "", changeDirectory(ctx, call, target, physical)
 }
 
 func ls(ctx context.Context, call *Call) error {
