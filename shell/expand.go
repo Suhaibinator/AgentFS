@@ -132,6 +132,7 @@ const (
 	operandFields
 	quotedOperandFields
 	quotedAtOperandFields
+	nestedAtOperandFields
 )
 
 func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, error) {
@@ -142,15 +143,20 @@ func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, er
 }
 
 func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([]field, error) {
-	fields, _, err := e.expandWordFields(ctx, w, mode)
+	fields, _, err := e.expandWordFields(ctx, w, mode, nil)
 	return fields, err
 }
 
 // Report positional parts emitted by the selected expansions, including
 // those nested inside a default operand. Skipped operands do not count.
-func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode) ([]field, bool, error) {
+func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode, scalar func(expandedPart) error) ([]field, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
+	}
+	if mode == nestedAtOperandFields {
+		mode = quotedAtOperandFields
+	} else {
+		scalar = nil
 	}
 	quotedOperand := mode == quotedOperandFields
 	operand := mode == operandFields || quotedOperand || mode == quotedAtOperandFields
@@ -322,9 +328,9 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 	// expansion or the end of the word, so skipped operands don't count.
 	waitForPositionals := mixed && strings.ContainsAny(ifs, " \t\n")
 	var prefix []expandedPart
-	flushPrefix := func() error {
+	flushPrefix := func(emit func(expandedPart) error) error {
 		for _, part := range prefix {
-			if err := appendPart(part); err != nil {
+			if err := emit(part); err != nil {
 				return err
 			}
 		}
@@ -333,11 +339,22 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 	}
 	emittedPositional := false
 	if err := e.expandParts(ctx, w, split, quotedOperand, operand || mode == declarationField, func(part expandedPart) error {
-		if len(part.fields) == 0 {
+		if len(part.fields) == 0 && !part.charged {
 			e.bytes += len(part.text) + 1
 			if e.bytes > maxExpansionBytes {
 				return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 			}
+			part.charged = true
+		}
+		// A nested operand split into multiple quoted fields triggers
+		// another split before the outer prefix and suffix attach.
+		// Keep parts until then so substitutions and assignments run once.
+		if scalar != nil {
+			if !part.quoted || len(part.fields) < 2 {
+				prefix = append(prefix, part)
+				return nil
+			}
+			scalar = nil
 		}
 		if part.positional {
 			emittedPositional, positional = true, true
@@ -346,14 +363,17 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 			prefix = append(prefix, part)
 			return nil
 		}
-		if err := flushPrefix(); err != nil {
+		if err := flushPrefix(appendPart); err != nil {
 			return err
 		}
 		return appendPart(part)
 	}); err != nil {
 		return nil, false, err
 	}
-	if err := flushPrefix(); err != nil {
+	if scalar != nil {
+		return nil, false, flushPrefix(scalar)
+	}
+	if err := flushPrefix(appendPart); err != nil {
 		return nil, false, err
 	}
 	flush(!split || trailingQuotedSeparator)
@@ -370,6 +390,7 @@ type expandedPart struct {
 	text                             string
 	quoted, expanded, startsArgument bool
 	positional                       bool
+	charged                          bool // forwarded by a nested operand without a split
 	fields                           []field
 }
 

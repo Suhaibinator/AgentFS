@@ -104,6 +104,21 @@ func TestLinuxCacheBashFields(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheNestedQuotedArguments(t *testing.T) {
+	for _, script := range []string{
+		// Losing the boundary before a nested default shifts the output path.
+		`echo keep >a; IFS=' :'; g() { printf '[%s]' "$@"; echo new >"$3"; }; f() { g x${x:- ${y:-:"$@"}} intended; }; f a`,
+		// Whitespace outside the braces participates in the final split.
+		`IFS=' :'; v=' '; f() { printf '<%s>' x$v${y:-:"$@"} x${x:-$v${y:-:"$@"}} x${x:-${y:-:"$@"}$v}z; }; f; f ''; f a; f a b`,
+		`IFS=' :'; f() { printf '<%s>' x${x:- ${y:-a"$@"} }z; }; f; f a; f a b; y=set; f a b`,
+		`IFS=' :'; f() { printf '<%s>' x${x:-$(echo once >>log; printf ' ')${y:+:"$@"}}z; }; f a; y=set; f a; x=set; f a; cat log`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheBashDirectories(t *testing.T) {
 	for _, script := range []string{
 		`CDPATH=dir cd sub; echo "$PWD/$OLDPWD"`,

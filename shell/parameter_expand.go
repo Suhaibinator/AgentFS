@@ -112,7 +112,7 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	if mode == scalarField {
 		return e.expandParts(ctx, p.operand, split, quoted, true, emit)
 	}
-	fields, emittedPositional, err := e.expandWordFields(ctx, p.operand, mode)
+	fields, emittedPositional, err := e.expandWordFields(ctx, p.operand, mode, emit)
 	if err != nil {
 		return err
 	}
@@ -152,8 +152,11 @@ const operandPunctuation = ":=~<>["
 // The latter split must finish before any prefix or suffix outside the
 // braces attaches to the first or last field.
 func (e *expansion) positionalOperandMode(w word, quoted bool) (mode fieldMode, positional bool) {
-	found, quotedAt := false, false
+	found, quotedAt, nested := false, false, false
 	for _, p := range w {
+		if !p.quoted && p.parameter != nil && len(p.parameter.operand) > 0 {
+			nested = true
+		}
 		if p.variable && p.value == "@" {
 			if p.quoted && !quoted {
 				quotedAt = true
@@ -174,13 +177,18 @@ func (e *expansion) positionalOperandMode(w word, quoted bool) (mode fieldMode, 
 		// even when "$@" itself emits no arguments.
 		return quotedAtOperandFields, positional
 	}
-	if ifs := e.ifs(); !quoted && (ifs == "" || strings.Contains(ifs, " ")) {
+	ifs := e.ifs()
+	if quoted || ifs != "" && !strings.Contains(ifs, " ") {
+		if !found {
+			found, _ = e.nestedPositionalOperand(w, quoted)
+		}
+	} else if found {
 		return scalarField, false
 	}
 	if !found {
-		found, _ = e.nestedPositionalOperand(w, quoted)
-	}
-	if !found {
+		if !quoted && nested && len(w) > 1 && ifs != "" {
+			return nestedAtOperandFields, false
+		}
 		return scalarField, false
 	}
 	if quoted {
