@@ -93,7 +93,7 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 		if !missing {
 			return emitValue(value)
 		}
-		return e.assignParameter(ctx, p, split, quoted, emit)
+		return e.assignParameter(ctx, p, emitValue)
 	case syntax.ErrorUnset, syntax.ErrorUnsetOrNull:
 		if !missing {
 			return emitValue(value)
@@ -119,34 +119,28 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	return e.expandParts(ctx, p.operand, split, quoted, true, emit)
 }
 
-func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, split, quoted bool, emit func(expandedPart) error) error {
-	// Capture the scalar value and keep each part's quoting in the result.
-	// Expanding twice could duplicate command substitution side effects.
+func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, emitValue func(string) error) error {
+	// Expand the operand once as a scalar assignment, including the distinct
+	// separators for $@ and $*. Only quotes around the whole expansion
+	// protect the assigned value from field splitting and globbing.
 	var value strings.Builder
-	if err := e.expandParts(ctx, p.operand, split, quoted, true, func(part expandedPart) error {
-		if part.startsArgument {
-			if part.quoted {
-				value.WriteByte(' ')
-			} else {
-				value.WriteString(e.ifsSeparator())
-			}
-		}
+	if err := e.expandParts(ctx, p.operand, false, false, true, func(part expandedPart) error {
 		if len(part.text) > maxExpansionBytes-value.Len() {
 			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 		}
 		value.WriteString(part.text)
-		return emit(part)
+		return nil
 	}); err != nil {
 		return err
 	}
 	name, result := p.name, value.String()
+	if err := emitValue(result); err != nil {
+		return err
+	}
 	if _, pending := e.assigned[name]; pending {
 		e.assigned[name] = result
 	} else {
 		e.fs.State.Env[name] = result
-	}
-	if len(p.operand) == 0 {
-		return emit(expandedPart{quoted: quoted, expanded: true})
 	}
 	return nil
 }
