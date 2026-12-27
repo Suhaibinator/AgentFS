@@ -411,10 +411,17 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			printed = true
 			terminated := offset <= len(text)
 			body, end := options.lineBody(string(line), terminated, false)
+			_, buffered := s.call.Stdout.(*bufferedUtilityOutput)
+			if buffered && s.ripgrep {
+				if err := options.writeRipgrepLine(header, i, start, body, end, terminated, output); err != nil {
+					return printed, true, err
+				}
+				continue
+			}
 			prefix := options.matchPrefix(header, i, -1, start)
-			// The prefix is a separate write. A prefixed line that just
+			// GNU grep writes the prefix separately. A prefixed line that just
 			// fills the first block stays buffered until the next write.
-			if _, ok := s.call.Stdout.(*bufferedUtilityOutput); ok && prefix != "" {
+			if buffered && prefix != "" {
 				if err := output(prefix); err != nil {
 					return printed, true, err
 				}

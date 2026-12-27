@@ -77,6 +77,29 @@ func TestLinuxCacheRipgrepBuffer(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheRipgrepMergedBlocks(t *testing.T) {
+	// The missing operand makes the pending bytes visible. A generated
+	// newline is a separate write, as are the fields before each match.
+	for _, args := range []string{
+		"a", "--no-filename b", "--no-filename c", "--no-filename d",
+		"-n numbered", "-nb sample", "-n --field-match-separator XX sample",
+	} {
+		t.Run(args, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: "rg --sort path -e x " + args + " missing 2>&1", files: []extraFile{
+				{name: "a", data: strings.Repeat("x", 8190)},
+				{name: "b", data: strings.Repeat("x", 8191)},
+				{name: "c", data: strings.Repeat("x", 8192)},
+				{name: "d", data: strings.Repeat("x", 8191) + "\n"},
+				{name: "numbered", data: strings.Repeat("ax\n", 2000)},
+				{name: "sample", data: strings.Repeat("ax\n", 2000)},
+			}})
+		})
+	}
+	// A later operand can read only the bytes written before that newline.
+	runOracle(t, oracleCase{linuxMatrix: true, script: "rg --sort path -m1 x a z >z",
+		files: []extraFile{{name: "a", data: strings.Repeat("x", 8190)}}})
+}
+
 func TestLinuxCacheGrepBinaryContext(t *testing.T) {
 	for _, args := range []string{
 		"-A1 foo binary a", "-B1 foo binary binary a", "-C0 foo a binary a",

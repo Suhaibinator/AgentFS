@@ -15,17 +15,51 @@ func (o *textSearch) matchPrefix(header string, line, column, offset int) string
 }
 
 func (o *textSearch) linePrefix(header string, line, column, offset int, separator string) string {
-	header = o.styleHeader(header, separator)
+	if !o.flags['n'] && !(o.column && column >= 0) && !o.flags['b'] {
+		return o.styleHeader(header, separator)
+	}
+	fields := o.prefixFields(header, line, column, offset, separator)
+	return strings.Join(fields[:], "")
+}
+
+// Ripgrep writes each field and separator separately. A block can end
+// between any two of them, even in the middle of the prefix.
+func (o *textSearch) prefixFields(header string, line, column, offset int, separator string) (fields [8]string) {
+	if header != "" {
+		fields[0], fields[1] = o.style(pathStyle, header[:len(header)-1]), separator
+		if strings.HasSuffix(header, "\x00") {
+			fields[1] = "\x00"
+		}
+	}
 	if o.flags['n'] {
-		header += o.style(lineStyle, strconv.Itoa(line+1)) + separator
+		fields[2], fields[3] = o.style(lineStyle, strconv.Itoa(line+1)), separator
 	}
 	if o.column && column >= 0 {
-		header += o.style(columnStyle, strconv.Itoa(column+1)) + separator
+		fields[4], fields[5] = o.style(columnStyle, strconv.Itoa(column+1)), separator
 	}
 	if o.flags['b'] {
-		header += o.style(columnStyle, strconv.Itoa(offset)) + separator
+		fields[6], fields[7] = o.style(columnStyle, strconv.Itoa(offset)), separator
 	}
-	return header
+	return fields
+}
+
+func (o *textSearch) writeRipgrepLine(header string, line, offset int, body, end string, terminated bool, output func(string) error) error {
+	for _, field := range o.prefixFields(header, line, -1, offset, o.matchSeparator) {
+		if field != "" {
+			if err := output(field); err != nil {
+				return err
+			}
+		}
+	}
+	// An existing terminator belongs to the original record. A generated
+	// one can cause the block containing the body to be written first.
+	if terminated {
+		return output(body + end)
+	}
+	if err := output(body); err != nil {
+		return err
+	}
+	return output(end)
 }
 
 func (o *textSearch) printMatches(ctx context.Context, pattern *lineRegexp, text, header string, line, offset int, ripgrep, terminated bool, output func(string) error) (bool, error) {
