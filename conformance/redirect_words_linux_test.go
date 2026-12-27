@@ -14,6 +14,9 @@ func TestLinuxCacheDirectoryInput(t *testing.T) {
 		"tail <dir", "tail -n 0 <dir", "tail -n +1 - b.txt <dir",
 		"wc <dir", "wc -c <dir", "wc -l - <dir", "wc - a.txt <dir",
 		"wc - dir <dir", "wc - - <dir",
+		"sort <dir", "uniq <dir", "sort a.txt <dir", "uniq a.txt <dir",
+		"tee <dir", "tee log <dir", "gofmt <dir",
+		"xargs echo fixed <dir", "xargs -r echo fixed <dir", "xargs -I% echo % <dir",
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script})

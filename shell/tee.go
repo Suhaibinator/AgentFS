@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -109,6 +110,9 @@ func teeCommand(ctx context.Context, c *Call) (result error) {
 		dst = io.MultiWriter(dst, &out)
 	}
 	_, err = io.CopyBuffer(dst, textContextReader{ctx, c.Stdin}, make([]byte, teeBlockSize))
+	if errors.Is(err, syscall.EISDIR) {
+		return errors.New("read error: Is a directory")
+	}
 	return err
 }
 
