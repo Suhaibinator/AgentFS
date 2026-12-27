@@ -59,6 +59,29 @@ func usablePwdPath(ctx context.Context, call *Call, name string) bool {
 	return err == nil && entry.Mode.Type() != fs.ModeSymlink
 }
 
+// Bash resolves the display path component by component. An old name
+// replaced by a regular file still exists for "." and "..", but a missing
+// component invalidates the cache even if ".." would remove it. Only the
+// display path uses these rules. The actual chdir checks the original name.
+func physicalCdDisplay(ctx context.Context, call *Call, dir, name string) string {
+	for part := range strings.SplitSeq(name, "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			if !usablePwdPath(ctx, call, dir) {
+				return ""
+			}
+			dir = path.Dir(dir)
+		default:
+			dir = path.Join(dir, part)
+		}
+	}
+	if usablePwdPath(ctx, call, dir) {
+		return dir
+	}
+	return ""
+}
+
 func pwd(ctx context.Context, call *Call) error {
 	physical, args, err := directoryOptions(call.Args)
 	if err != nil {
@@ -189,9 +212,7 @@ func changeDirectory(ctx context.Context, call *Call, name string, physical bool
 	if r != nil && r.logicalCwd != "" && !path.IsAbs(name) {
 		logical := strings.TrimSuffix(r.logicalCwd, "/") + "/" + name
 		if physical {
-			if usablePwdPath(ctx, call, logical) {
-				display = path.Clean(logical)
-			}
+			display = physicalCdDisplay(ctx, call, r.logicalCwd, name)
 		} else if err := call.FS.Chdir(ctx, logical); err == nil {
 			r.logicalCwd = ""
 			return nil

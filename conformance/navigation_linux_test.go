@@ -29,3 +29,23 @@ func TestLinuxCacheEmptyCdAfterMove(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCachePhysicalCdAfterMove(t *testing.T) {
+	const move = `base=$PWD; mkdir -p a/spot/sub a/child b/child; cd a/spot; mv ../spot ../../b; `
+	for _, command := range []string{
+		`touch ../../a/spot; cd -P .`,
+		`touch ../../a/spot; cd -P ..`,
+		`touch ../../a/spot; cd -P ./../child`,
+		`touch ../../a/spot; cd -P sub/..`,
+		`touch ../../a/spot; CDPATH=. cd -P ""`,
+		`cd -P ..`,
+		`mkdir ../../a/spot; cd -P sub/..`,
+	} {
+		t.Run(command, func(t *testing.T) {
+			// The actual directory and the directory named by PWD can
+			// differ. Compare the destinations of both writes.
+			script := move + command + ` && echo physical >here && echo logical >"$PWD/note"; echo "$?/$PWD/$OLDPWD"; pwd -P; cd "$base"`
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}
