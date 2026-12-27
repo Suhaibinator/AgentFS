@@ -360,12 +360,8 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			}
 		}
 		for _, file := range redirections {
-			file.writers--
-			r.files.release(file)
-			if file.writers == 0 && file.dirty && file.path != "" && (runErr == nil || isShellFlow(runErr)) {
-				if err := file.flush(ctx); err != nil {
-					code, runErr = report(diagnostics, "", err)
-				}
+			if err := r.files.closeOutput(ctx, file, runErr == nil || isShellFlow(runErr)); err != nil {
+				code, runErr = report(diagnostics, "", err)
 			}
 		}
 	}()
@@ -722,6 +718,7 @@ type redirectFile struct {
 	path    string
 	limit   int
 	data    []byte
+	shared  *limitedBuffer // non-nil while borrowing the common input of tee
 	dirty   bool
 	writers int
 	inputs  map[*fileInput]bool
@@ -737,29 +734,44 @@ func (w *redirectWriter) Write(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
-	file := w.file
-	ctx := file.budget.ioContext()
-	if err := commandExpiry(ctx); err != nil {
+	ctx := w.file.budget.ioContext()
+	if err := w.prepare(ctx); err != nil {
 		return 0, err
+	}
+	return w.write(ctx, data)
+}
+
+func (w *redirectWriter) prepare(ctx context.Context) error {
+	file := w.file
+	if err := commandExpiry(ctx); err != nil {
+		return err
 	}
 	if w.append {
 		if !file.dirty && file.path != "" {
 			previous, err := file.fs.ReadFile(ctx, file.path)
 			if expiry := commandExpiry(ctx); expiry != nil {
-				return 0, expiry
+				return expiry
 			}
 			if err != nil {
-				return 0, err
+				return err
 			}
 			file.data = previous
 		}
 		w.offset = len(file.data)
 	}
+	return nil
+}
+
+func (w *redirectWriter) write(ctx context.Context, data []byte) (int, error) {
+	file := w.file
 	if len(file.data) > file.limit || len(data) > file.limit-w.offset {
 		return 0, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, file.limit)
 	}
 	if err := file.markWrite(ctx); err != nil {
 		return 0, err
+	}
+	if file.shared != nil {
+		file.data, file.shared = bytes.Clone(file.data), nil
 	}
 	end := w.offset + len(data)
 	if end > len(file.data) {

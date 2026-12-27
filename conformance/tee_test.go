@@ -29,6 +29,8 @@ func TestTee(t *testing.T) {
 			`echo X | tee -a a.txt >>./a.txt; cat a.txt`,
 			`echo X | tee -a a.txt >a.txt; cat a.txt`,
 			`{ echo first; echo X | tee -a a.txt; echo last; } >>a.txt; cat a.txt`,
+			`seq 1 20000 | tee a.txt b.txt | { read -r line; mv a.txt saved; echo secret >a.txt; cat >/dev/null; }; head -n 1 a.txt; wc -l saved b.txt`,
+			`{ seq 1 20000 | tee -a a.txt | { read -r line; mv a.txt moved; echo new >a.txt; cat >/dev/null; }; wc -c; } <a.txt; wc -c moved a.txt`,
 		} {
 			t.Run(script, func(t *testing.T) {
 				runOracle(t, oracleCase{script: script, linuxMatrix: true, prime: true,

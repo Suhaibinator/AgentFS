@@ -57,7 +57,16 @@ func (f *redirectFile) flush(ctx context.Context) error {
 	if err := f.fs.FlushBufferedWrite(ctx, f.path, f.data); err != nil {
 		return err
 	}
-	f.dirty = false
+	f.dirty, f.shared = false, nil
+	return nil
+}
+
+func (files openFiles) closeOutput(ctx context.Context, file *redirectFile, flush bool) error {
+	file.writers--
+	files.release(file)
+	if flush && file.writers == 0 && file.dirty && file.path != "" {
+		return file.flush(ctx)
+	}
 	return nil
 }
 
@@ -103,7 +112,7 @@ func (f *redirectFile) refreshInputs() {
 
 func (files openFiles) replace(path string, data []byte) {
 	if file := files[path]; file != nil {
-		file.data, file.dirty = bytes.Clone(data), false
+		file.data, file.dirty, file.shared = bytes.Clone(data), false, nil
 		file.refreshInputs()
 	}
 }
