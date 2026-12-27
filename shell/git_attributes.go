@@ -28,54 +28,97 @@ func (m gitDiffMode) binary(data []byte) bool {
 
 type gitDiffRule struct {
 	pattern *regexp.Regexp
-	mode    gitDiffMode
-	hasDiff bool
-	binary  bool // the binary macro is set after any explicit diff field
+	fields  []gitAttribute
+}
+
+// Unspecified and named values both mask earlier assignments without
+// expanding a macro or forcing a particular diff mode.
+type gitAttribute struct {
+	name       string
+	set, unset bool
 }
 
 // Each invocation reads the attributes in its private worktree. Keep a
 // per-directory cache for just that invocation, including absent files.
 type gitDiffAttributes struct {
-	repo  gitRepo
-	rules map[string][]gitDiffRule
+	repo   gitRepo
+	rules  map[string][]gitDiffRule
+	macros map[string][]gitAttribute
 }
 
 func (r gitRepo) diffAttributes() *gitDiffAttributes {
-	return &gitDiffAttributes{repo: r, rules: make(map[string][]gitDiffRule)}
+	return &gitDiffAttributes{
+		repo:   r,
+		rules:  make(map[string][]gitDiffRule),
+		macros: map[string][]gitAttribute{"binary": {{name: "diff", unset: true}}},
+	}
+}
+
+func (a *gitDiffAttributes) load(ctx context.Context, dir string) error {
+	if _, ok := a.rules[dir]; ok {
+		return nil
+	}
+	data, err := a.repo.attributeFile(ctx, dir)
+	if err != nil {
+		return err
+	}
+	rules, err := a.parse(ctx, dir, data)
+	if err != nil {
+		return err
+	}
+	a.rules[dir] = rules
+	return nil
+}
+
+// A set macro expands in place. Marking it before expansion handles
+// cycles as well as later assignments that mask it. An explicit !diff
+// or a named driver selects the default mode and ends the search.
+func (a *gitDiffAttributes) resolve(fields []gitAttribute, seen map[string]bool) (gitDiffMode, bool) {
+	for pending := slices.Clone(fields); len(pending) > 0; {
+		field := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if field.name == "diff" {
+			switch {
+			case field.set:
+				return gitTextDiff, true
+			case field.unset:
+				return gitBinaryDiff, true
+			default:
+				return gitAutoDiff, true
+			}
+		}
+		if macro, ok := a.macros[field.name]; ok && !seen[field.name] {
+			seen[field.name] = true
+			if field.set {
+				pending = append(pending, macro...)
+			}
+		}
+	}
+	return gitAutoDiff, false
 }
 
 // The last applicable value of each attribute wins, starting with the
-// nearest directory. Only the winning binary setting can expand to -diff.
+// nearest directory.
 func (a *gitDiffAttributes) mode(ctx context.Context, name string) (gitDiffMode, error) {
-	binarySeen := false
+	// Only the root attributes file may define macros. A declaration can
+	// follow a rule using it, including a rule in a nested directory.
+	if err := a.load(ctx, "."); err != nil {
+		return gitAutoDiff, err
+	}
+	seen := make(map[string]bool)
 	for dir := path.Dir(name); ; dir = path.Dir(dir) {
-		rules, ok := a.rules[dir]
-		if !ok {
-			data, err := a.repo.attributeFile(ctx, dir)
-			if err != nil {
-				return gitAutoDiff, err
-			}
-			rules, err = gitDiffRules(ctx, data)
-			if err != nil {
-				return gitAutoDiff, err
-			}
-			a.rules[dir] = rules
+		if err := a.load(ctx, dir); err != nil {
+			return gitAutoDiff, err
 		}
-		if len(rules) > 0 {
+		if rules := a.rules[dir]; len(rules) > 0 {
 			relative := patternBytes(strings.TrimPrefix(name, dir+"/"))
 			for _, rule := range slices.Backward(rules) {
 				if !rule.pattern.MatchString(relative) {
 					continue
 				}
-				if !binarySeen && rule.binary {
-					return gitBinaryDiff, nil
+				if mode, found := a.resolve(rule.fields, seen); found {
+					return mode, nil
 				}
-				if rule.hasDiff {
-					return rule.mode, nil
-				}
-				// -binary, !binary or a named value masks a previous
-				// macro without masking an explicit diff assignment.
-				binarySeen = true
 			}
 		}
 		if dir == "." || dir == "/" {
@@ -118,13 +161,13 @@ func (r gitRepo) attributeFile(ctx context.Context, dir string) ([]byte, error) 
 	return r.call.FS.BaseFile(ctx, name)
 }
 
-func gitDiffRules(ctx context.Context, data []byte) ([]gitDiffRule, error) {
+func (a *gitDiffAttributes) parse(ctx context.Context, dir string, data []byte) ([]gitDiffRule, error) {
 	var rules []gitDiffRule
 	for line := range strings.SplitSeq(strings.TrimPrefix(string(data), utf8BOM), "\n") {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		line = strings.TrimLeft(line, " \t")
+		line = strings.TrimLeft(strings.TrimSuffix(line, "\r"), " \t")
 		if line == "" || line[0] == '#' || line[0] == '!' {
 			continue
 		}
@@ -139,38 +182,34 @@ func gitDiffRules(ctx context.Context, data []byte) ([]gitDiffRule, error) {
 				continue
 			}
 			line = line[len(quoted):]
-		} else if i := strings.IndexAny(line, " \t"); i >= 0 {
+		} else {
+			i := strings.IndexAny(line, " \t")
+			if i < 0 {
+				i = len(line)
+			}
 			pattern, line = line[:i], line[i:]
 		}
 		if pattern == "" || strings.HasSuffix(pattern, "/") {
 			continue
 		}
+		var fields []gitAttribute
+		for field := range strings.FieldsSeq(line) {
+			name, _, valued := strings.Cut(field, "=")
+			attr := gitAttribute{name: name, set: !valued}
+			if strings.HasPrefix(name, "-") || strings.HasPrefix(name, "!") {
+				attr = gitAttribute{name: name[1:], unset: name[0] == '-'}
+			}
+			fields = append(fields, attr)
+		}
 		// Git recognizes macro declarations after unquoting the token.
 		// A bare [attr] is still a one-character path pattern.
 		if name, macro := strings.CutPrefix(pattern, "[attr]"); macro && name != "" {
+			if dir == "." {
+				a.macros[name] = fields
+			}
 			continue
 		}
-		var rule gitDiffRule
-		hasBinary := false
-		for field := range strings.FieldsSeq(line) {
-			attr, _, valued := strings.Cut(field, "=")
-			switch {
-			case attr == "binary", attr == "-binary", attr == "!binary":
-				hasBinary = true
-				rule.binary = attr == "binary" && !valued
-				continue
-			case attr == "-diff":
-				rule.mode = gitBinaryDiff
-			case field == "diff":
-				rule.mode = gitTextDiff
-			case attr == "!diff", attr == "diff":
-				rule.mode = gitAutoDiff
-			default:
-				continue
-			}
-			rule.hasDiff, rule.binary = true, false
-		}
-		if !rule.hasDiff && !hasBinary {
+		if len(fields) == 0 {
 			continue
 		}
 		expr, err := gitIgnoreGlob(pattern)
@@ -181,8 +220,7 @@ func gitDiffRules(ctx context.Context, data []byte) ([]gitDiffRule, error) {
 			expr = "(?:.*/)?" + expr
 		}
 		if re, err := regexp.Compile("(?s)^" + expr + "$"); err == nil {
-			rule.pattern = re
-			rules = append(rules, rule)
+			rules = append(rules, gitDiffRule{pattern: re, fields: fields})
 		}
 	}
 	return rules, nil
