@@ -1056,13 +1056,16 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 		dialect.ignoreCase = false
 	}
 	invalid := false
-	member := func() (rune, bool, error) {
+	nested := 0
+	member := func(rangeEnd bool) (rune, bool, error) {
 		if i >= len(p) {
 			return 0, false, errUnmatchedBracket
 		}
 		if p[i] == '[' && i+1 < len(p) && strings.IndexByte(":=.", p[i+1]) >= 0 {
 			kind := p[i+1]
-			if dialect.gitWildmatch && kind != ':' {
+			// Only a collating symbol can serve as a glob range
+			// endpoint. Other forms start with a literal '[' here.
+			if dialect.gitWildmatch && kind != ':' || dialect.shellGlob && rangeEnd && kind != '.' {
 				i++
 				return '[', true, nil
 			}
@@ -1074,13 +1077,34 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 					i++
 					return '[', true, nil
 				}
+				if nested == 0 {
+					nested = i
+				}
 				i += width + 4
 				fmt.Fprintf(&class, `\x{%X}`, r)
 				return 0, false, nil
 			}
-			end := strings.Index(p[i+2:], string(kind)+"]")
-			if end < 0 {
-				return 0, false, errUnmatchedBracket
+			var end int
+			if dialect.shellGlob && kind == ':' {
+				// With no closing colon Bash resumes at the colon,
+				// while fnmatch treats the inner '[' literally.
+				close := strings.IndexAny(p[i+2:], "[]")
+				if close < 0 {
+					return 0, false, errUnmatchedBracket
+				}
+				if close == 0 || p[i+2+close] != ']' || p[i+1+close] != ':' {
+					i++
+					return '[', dialect.fnmatch, nil
+				}
+				end = close - 1
+			} else {
+				end = strings.Index(p[i+2:], string(kind)+"]")
+				if end < 0 {
+					return 0, false, errUnmatchedBracket
+				}
+			}
+			if dialect.shellGlob && nested == 0 {
+				nested = i
 			}
 			name := p[i+2 : i+2+end]
 			i += end + 4
@@ -1132,7 +1156,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 	}
 	for first := true; ; first = false {
 		if i >= len(p) {
-			return "", 0, errUnmatchedBracket
+			return "", nested, errUnmatchedBracket
 		}
 		if p[i] == ']' && !first {
 			if invalid {
@@ -1150,7 +1174,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			return foldPOSIXBracket(class.String(), dialect), i + 1, nil
 		}
 		collating := dialect.fnmatch && strings.HasPrefix(p[i:], "[.")
-		low, isChar, err := member()
+		low, isChar, err := member(false)
 		if err != nil {
 			return "", 0, err
 		}
@@ -1165,11 +1189,11 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 		}
 		if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
 			i++
-			if p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
+			if !dialect.shellGlob && p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
 				return "", 0, errors.New("invalid range end")
 			}
 			highCollating := foldFind && strings.HasPrefix(p[i:], "[.")
-			high, _, err := member()
+			high, _, err := member(true)
 			if err != nil {
 				return "", 0, err
 			}

@@ -56,7 +56,7 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 	dialect.shellBracketEscapes = true
 	var re strings.Builder
 	re.WriteString(`(?s)\A`)
-	bracketsPossible := true
+	nextBracket := 0
 	for i := 0; i < len(pattern); {
 		switch pattern[i] {
 		case '*':
@@ -71,7 +71,7 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 			i++
 			continue
 		case '[':
-			if bracketsPossible {
+			if i >= nextBracket {
 				class, next, err := posixBracketDialect(pattern, i, dialect)
 				if err == nil {
 					re.WriteString(class)
@@ -81,9 +81,13 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 				if err != errUnmatchedBracket {
 					return nil, err
 				}
-				// An unclosed [ is literal. Avoid rescanning the entire
-				// suffix for each [ while still honoring later wildcards.
-				bracketsPossible = false
+				// An unclosed [ is literal. A nested class can still
+				// form a bracket of its own, as in [[=a=]. Otherwise
+				// avoid rescanning the suffix for each subsequent [.
+				nextBracket = next
+				if nextBracket == 0 {
+					nextBracket = len(pattern)
+				}
 			}
 		case '\\':
 			i++

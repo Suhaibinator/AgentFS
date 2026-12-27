@@ -31,6 +31,8 @@ func TestLinuxCacheFindUtilities(t *testing.T) {
 			"find glyphs -name '[é].txt'", "find glyphs -name '[[:alpha:]].txt' | sort",
 			"find glyphs -name '[[:blank:]].txt' | sort", "find glyphs -name '[![:space:]].txt' | sort",
 			"find glyphs -name '[[:punct:]].txt' | sort", "find glyphs -name '[[:graph:]].txt' | sort",
+			"find glyphs -name '[[=a=].txt' | sort", "find glyphs -name '[[:alpha:].txt' | sort",
+			"find glyphs -name '[a-[:alpha:]].txt' | sort", "find glyphs -name '[!a-[:digit:]].txt' | sort",
 			"find glyphs -name '[z-aa].txt' | sort", "find glyphs -name '[!z-a].txt' | sort",
 			"find glyphs -name '[[=a=]].txt' | sort", "find glyphs -name '[[.é.]].txt' | sort",
 			"find glyphs -name '[[.a.]-[.z.]].txt' | sort", "find glyphs -name '[![:word:]].txt' | sort",
@@ -48,6 +50,7 @@ func TestLinuxCacheFindUtilities(t *testing.T) {
 						{name: "glyphs/A.txt"}, {name: "glyphs/!.txt"}, {name: "glyphs/٢.txt"},
 						{name: "glyphs/\u3000.txt"}, {name: "glyphs/\u00a0.txt"}, {name: "glyphs/ .txt"},
 						{name: "glyphs/İ.txt"}, {name: "glyphs/σ.txt"}, {name: "glyphs/ς.txt"},
+						{name: "glyphs/[a.txt"}, {name: "glyphs/a].txt"}, {name: "glyphs/[=.txt"},
 						{name: "glyphs/K.txt"}, {name: "glyphs/K.txt"}, {name: "glyphs/ſ.txt"},
 					}})
 			})
