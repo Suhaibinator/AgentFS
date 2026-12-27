@@ -45,9 +45,34 @@ func (s caseSubject) ReadRune() (rune, int, error) {
 	return s.input.ReadRune()
 }
 
-func compileShellPattern(pattern string, utf8Locale bool) *regexp.Regexp {
+// Most globs can use a plain boolean match. Bash commits to a match
+// between two stars even if the rest of the pattern fails. A nested
+// bracket can give that match two endings. For that case only, a
+// capture marks the path on which Bash stops without a full match.
+type shellPattern struct{ *regexp.Regexp }
+
+func (p *shellPattern) MatchString(s string) bool {
+	if p.NumSubexp() == 0 {
+		return p.Regexp.MatchString(s)
+	}
+	found := p.FindStringSubmatchIndex(s)
+	return found != nil && found[2] < 0
+}
+
+func (p *shellPattern) MatchReader(s caseSubject) bool {
+	if p.NumSubexp() == 0 {
+		return p.Regexp.MatchReader(s)
+	}
+	found := p.FindReaderSubmatchIndex(s)
+	return found != nil && found[2] < 0
+}
+
+func compileShellPattern(pattern string, utf8Locale bool) *shellPattern {
 	matcher, _ := compileGlobPattern(pattern, posixDialect{unicodeClasses: utf8Locale})
-	return matcher
+	if matcher == nil {
+		return nil
+	}
+	return &shellPattern{matcher}
 }
 
 // Both Bash and find match entire strings. C-locale callers map each byte
@@ -58,9 +83,17 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 	var re strings.Builder
 	re.WriteString(`(?s)\A`)
 	nextBracket := 0
+	choice := -1
+	stop := ""
+	var early string
 	for i := 0; i < len(pattern); {
 		switch pattern[i] {
 		case '*':
+			if !dialect.fnmatch && choice < 0 {
+				dialect.globChoice = &early
+			} else if choice >= 0 && stop == "" {
+				stop = re.String()[choice:]
+			}
 			re.WriteString(".*")
 			i++
 			for i < len(pattern) && pattern[i] == '*' {
@@ -75,6 +108,13 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 			if i >= nextBracket {
 				class, next, err := posixBracketDialect(pattern, i, dialect)
 				if err == nil {
+					if early != "" {
+						choice = re.Len()
+						if prefix, _, ok := strings.Cut(early, ".*"); ok {
+							stop = prefix
+						}
+						dialect.globChoice, early = nil, ""
+					}
 					re.WriteString(class)
 					i = next
 					continue
@@ -108,6 +148,13 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 		i += width
 	}
 	re.WriteString(`\z`)
+	if stop != "" {
+		// Try each position of the preceding star in order. Prefer the
+		// complete match, then stop if we already reached the next star.
+		// The regular expression stays linear in the size of the glob.
+		full := re.String()
+		return regexp.Compile("(?U)" + full[:choice] + "(?:" + full[choice:] + "|(" + stop + "))")
+	}
 	return regexp.Compile(re.String())
 }
 
@@ -177,7 +224,7 @@ func (m *bracketMatch) continueAfterEquivalence(p string, i int, class string, d
 		return false
 	}
 	if previous.offset != 0 {
-		m.first, _ = previous.pattern(p, class+"]", i+1)
+		m.first, _ = previous.pattern(p, class+"]", i+1, nil)
 	}
 	m.offset, m.resume = len(class), i+1
 	return true
@@ -209,7 +256,7 @@ func (m *bracketMatch) scanBracketSuffix(rest string, dialect posixDialect) bool
 	return true
 }
 
-func (m bracketMatch) pattern(p string, class string, next int) (string, int) {
+func (m bracketMatch) pattern(p string, class string, next int, choice *string) (string, int) {
 	if m.resume >= next {
 		// Member parsing stopped inside the skipped member. For [=]=]
 		// it can even stop at the literal ']'. Look for the outer ']'
@@ -233,6 +280,9 @@ func (m bracketMatch) pattern(p string, class string, next int) (string, int) {
 		early = m.first
 	}
 	if m.trailing != "" {
+		if choice != nil {
+			*choice = early + m.trailing
+		}
 		return "(?:" + early + m.trailing + "|" + late + ")", next
 	}
 	end := max(next, m.resume)

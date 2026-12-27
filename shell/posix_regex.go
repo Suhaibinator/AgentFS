@@ -606,6 +606,9 @@ type posixDialect struct {
 	// Ranges and named classes can simplify to the same program as a
 	// list of literals. GNU sed needs the distinction for empty matches.
 	noteLocaleBracket func()
+	// After a Bash wildcard, record the first branch of a nested
+	// bracket to recognize when a second wildcard is reached.
+	globChoice *string
 }
 
 var errRegexTrailingBackslash = errors.New("trailing backslash (\\) in regular expression")
@@ -1208,7 +1211,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			}
 			class.WriteByte(']')
 			if matched.offset != 0 {
-				expression, next := matched.pattern(p, class.String(), i+1)
+				expression, next := matched.pattern(p, class.String(), i+1, dialect.globChoice)
 				return expression, next, nil
 			}
 			return foldPOSIXBracket(class.String(), dialect), i + 1, nil

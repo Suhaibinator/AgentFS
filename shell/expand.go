@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -569,7 +568,7 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 			remaining = component[len(component)-len(tail)-1:]
 		}
 		literal, wildcard := literalPattern(part)
-		var matcher *regexp.Regexp
+		var matcher *shellPattern
 		if wildcard {
 			if byteMode {
 				part = patternBytes(part)
