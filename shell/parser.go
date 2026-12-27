@@ -33,7 +33,7 @@ type redirect struct {
 	fd       int
 	operator string
 	target   word
-	spelling string // original target for an ambiguous redirect diagnostic
+	spelling string // unexpanded target for an ambiguous redirect diagnostic
 	body     word
 }
 
@@ -790,8 +790,24 @@ func (p *astAdapter) redirection(item *syntax.Redirect, depth int) (redirect, er
 		return redirect{}, fmt.Errorf("redirection \">&\" at byte %d needs descriptor 1 or 2. Use > FILE 2>&1 to send both streams to a file", item.Pos().Offset()+1)
 	}
 	r.target = target
-	r.spelling = p.originalSlice(int(item.Word.Pos().Offset()), int(item.Word.End().Offset()))
+	r.spelling = p.redirectSpelling(item.Word)
 	return r, nil
+}
+
+// Bash reports the unexpanded word, removing line continuations and
+// formatting commands inside substitutions. Preserve quotes and escapes
+// even when they make no difference to the target after expansion.
+func (p *astAdapter) redirectSpelling(w *syntax.Word) string {
+	raw := p.originalSlice(int(w.Pos().Offset()), int(w.End().Offset()))
+	if !strings.Contains(raw, "$(") && !strings.Contains(raw, "\\\n") {
+		return raw
+	}
+	var text strings.Builder
+	printer := syntax.NewPrinter(syntax.SpaceRedirects(true), syntax.SingleLine(true))
+	if err := printer.Print(&text, w); err != nil {
+		return raw
+	}
+	return p.restoreCR(text.String())
 }
 
 func isHereDocument(operator string) bool { return operator == "<<" || operator == "<<-" }
