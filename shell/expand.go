@@ -341,6 +341,11 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 			if pendingWhitespace {
 				flush(false)
 			}
+			if part.quoted && len(part.fields) > 1 && len(fields) == 0 {
+				// Each operand is emitted once. Reuse its storage, reading
+				// each field before writing back to the same position.
+				fields = part.fields[:0]
+			}
 			for i, f := range part.fields {
 				if i%4096 == 0 {
 					if err := ctx.Err(); err != nil {
@@ -348,7 +353,16 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 					}
 				}
 				if i > 0 && part.quoted {
-					flush(true)
+					// Only the first and last fields can join surrounding
+					// text. Keep the completed fields between them intact.
+					if i == 1 {
+						flush(true)
+					}
+					if i+1 < len(part.fields) {
+						f.implicit = mode == splitFields && f.implicit
+						fields = append(fields, f)
+						continue
+					}
 				} else if i > 0 {
 					value.WriteByte(' ')
 					pattern.WriteByte(' ')
