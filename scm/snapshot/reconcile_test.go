@@ -327,6 +327,10 @@ func TestArchiveTreeLookups(t *testing.T) {
 			if err != nil || !found || child.Name != entry.Name || child.Mode != entry.Mode {
 				t.Fatalf("LookupEntry(%q) = %v, %v, %v", name, child, found, err)
 			}
+			got, found, err := scm.LookupTreeEntry(t.Context(), w.provider, "repo", w.pin, dir, entry.Name)
+			if err != nil || !found || got != entry {
+				t.Fatalf("LookupTreeEntry(%q) = %v, %v, %v", name, got, found, err)
+			}
 		}
 		if _, found, err := scm.LookupEntry(t.Context(), w.provider, "repo", w.pin, dir, "missing"); err != nil || found {
 			t.Fatalf("missing entry in %q: found %v, error %v", dir, found, err)
@@ -402,6 +406,9 @@ func TestLeftOutDirectories(t *testing.T) {
 			}
 			if tree, err := scm.ListTree(t.Context(), w.provider, "repo", w.pin, "docs/deep"); err != nil || len(tree) != 1 || tree[0].Name != "b.md" || w.base.reads != 3 {
 				t.Fatalf("left-out listing = %v, %v after %d provider reads", tree, err, w.base.reads)
+			}
+			if entry, ok, err := scm.LookupTreeEntry(t.Context(), w.provider, "repo", w.pin, "docs/deep", "b.md"); err != nil || !ok || entry.Name != "b.md" || w.base.reads != 4 {
+				t.Fatalf("left-out tree entry = %v, %v, %v after %d provider reads", entry, ok, err, w.base.reads)
 			}
 		})
 	}

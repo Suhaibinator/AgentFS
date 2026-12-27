@@ -126,9 +126,14 @@ func (c *objectCache) ListTree(ctx context.Context, repo, commit, name string) (
 }
 
 func (c *objectCache) LookupEntry(ctx context.Context, repo, commit, dir, name string) (Entry, bool, error) {
+	entry, found, err := c.LookupTreeEntry(ctx, repo, commit, dir, name)
+	return entry.Entry(), found, err
+}
+
+func (c *objectCache) LookupTreeEntry(ctx context.Context, repo, commit, dir, name string) (TreeEntry, bool, error) {
 	item, err := c.directory(ctx, repo, commit, dir)
 	if err != nil {
-		return Entry{}, false, err
+		return TreeEntry{}, false, err
 	}
 	i, ok := item.byName[name]
 	if item.byName == nil {
@@ -137,12 +142,12 @@ func (c *objectCache) LookupEntry(ctx context.Context, repo, commit, dir, name s
 		ok = i >= 0
 	}
 	if !ok {
-		return Entry{}, false, nil
+		return TreeEntry{}, false, nil
 	}
-	return item.entries[i].Entry(), true, nil
+	return item.entries[i], true, nil
 }
 
-// All three directory operations share one immutable, validated listing.
+// All directory operations share one immutable, validated listing.
 func (c *objectCache) directory(ctx context.Context, repo, commit, name string) (*cacheItem, error) {
 	if err := c.check(ctx, repo); err != nil {
 		return nil, err

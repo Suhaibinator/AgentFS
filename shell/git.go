@@ -187,7 +187,11 @@ func (r gitRepo) base(ctx context.Context, p string) (gitFile, error) {
 	if err != nil {
 		return gitFile{}, err
 	}
-	if entry.Mode.IsDir() {
+	return r.baseEntry(ctx, p, entry)
+}
+
+func (r gitRepo) baseEntry(ctx context.Context, p string, entry scm.Entry) (gitFile, error) {
+	if entry.Name == "" || entry.Mode.IsDir() {
 		return gitFile{}, nil
 	}
 	if entry.Mode.Type() == fs.ModeIrregular {
