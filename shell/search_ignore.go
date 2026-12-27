@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -359,10 +360,14 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 		glob = strings.TrimPrefix(glob, "/")
 		firstMeta = strings.IndexAny(glob, "\\*?[")
 	}
-	var out strings.Builder
+	var out bytes.Buffer
 	// Ripgrep supports brace alternatives. Keep them in one expression
-	// so adjacent groups never expand into a product of patterns.
-	depth, branch := 0, 0
+	// so adjacent groups never expand into a product of patterns. Track
+	// output offsets so even an empty nested group can be dropped.
+	const open = "(?:"
+	type group struct{ start, part int }
+	var groups []group
+	branch, prefixEnd := 0, -1
 	for i := 0; i < len(glob); i++ {
 		c := glob[i]
 		switch {
@@ -374,12 +379,22 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 			boundary := start == branch || start == firstMeta || glob[start-1] == '/'
 			recursive := boundary && (i == start+1 || dialect.gitWildmatch && i > start)
 			rest := glob[i+1:]
+			endBranch := len(groups) > 0 && rest != "" && (rest[0] == ',' || rest[0] == '}')
 			switch {
-			case recursive && (rest == "" || depth > 0 && (rest[0] == ',' || rest[0] == '}')):
+			// Inside braces a bare ** is an ordinary wildcard. An
+			// initial **/ absorbs further ** components in the prefix.
+			case recursive && endBranch && start == prefixEnd:
+				continue
+			case recursive && (rest == "" || endBranch && start != branch):
 				out.WriteString(".*")
 			case recursive && strings.HasPrefix(rest, "/"):
-				out.WriteString("(?:.*/)?")
+				if start != prefixEnd {
+					out.WriteString("(?:.*/)?")
+				}
 				i++
+				if len(groups) > 0 && (start == branch || start == prefixEnd) {
+					prefixEnd = i + 1
+				}
 			case recursive && dialect.gitWildmatch && strings.HasPrefix(rest, "\\/"):
 				out.WriteString(".*")
 			default:
@@ -401,17 +416,29 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 			}
 			i = end - 1
 		case c == '{' && !dialect.gitWildmatch:
-			depth++
+			out.WriteString(open)
+			groups = append(groups, group{out.Len(), out.Len()})
 			branch = i + 1
-			out.WriteString("(?:")
-		case c == ',' && depth > 0:
+		case c == ',' && len(groups) > 0:
+			g := &groups[len(groups)-1]
+			if out.Len() != g.part {
+				out.WriteByte('|')
+				g.part = out.Len()
+			}
 			branch = i + 1
-			out.WriteByte('|')
 		case c == '}' && !dialect.gitWildmatch:
-			if depth == 0 {
+			if len(groups) == 0 {
 				return "", errors.New("unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)")
 			}
-			depth--
+			g := groups[len(groups)-1]
+			groups = groups[:len(groups)-1]
+			if out.Len() == g.start {
+				out.Truncate(g.start - len(open))
+				continue
+			}
+			if out.Len() == g.part {
+				out.Truncate(g.part - 1) // trailing separator
+			}
 			out.WriteByte(')')
 		case c == '\\' && i+1 < len(glob):
 			i++
@@ -426,7 +453,7 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 			i += size - 1
 		}
 	}
-	if depth > 0 {
+	if len(groups) > 0 {
 		return "", errors.New("unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)")
 	}
 	return out.String(), nil

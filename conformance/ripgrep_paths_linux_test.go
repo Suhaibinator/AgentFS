@@ -48,3 +48,36 @@ func TestLinuxCacheRipgrepGlobClasses(t *testing.T) {
 		})
 	}
 }
+
+// Globset drops empty alternatives. A bare ** inside a brace group is
+// component-local, while **/ and a trailing /** still cross directories.
+func TestLinuxCacheRipgrepGlobAlternatives(t *testing.T) {
+	const setup = "mkdir -p scan/a/d/e; cd scan; touch a.txt ab.txt ac.txt a/b.txt a/d/b.txt a/d/e/b.txt; "
+	scripts := []string{
+		`rg --files --sort path -g 'a{,b}.txt'`,
+		`rg --files --sort path -g 'a{b,}.txt'`,
+		`rg --files --sort path -g 'a{,,b,,c,,}.txt'`,
+		`rg --files --sort path -g 'a{,}.txt'`,
+		`rg --files --sort path -g 'a{,b}{c,}.txt'`,
+		`rg --files --sort path --iglob 'A{B,,C}.TXT'`,
+		`touch 'a,.txt'; rg --files --sort path -g 'a{\,,b,}.txt'`,
+		`rg --files --sort path -g 'a/{**,x}.txt'`,
+		`rg --files --sort path -g 'a/{x,**}/b.txt'`,
+		`rg --files --sort path -g 'a/{**/b,x}.txt'`,
+		`rg --files --sort path -g 'a/{x,d/**}'`,
+		`rg --files --sort path -g 'a/{**/**,b}.txt'`,
+		`echo 'a{,b}.txt' >.ignore; rg --files --sort path`,
+		`echo 'a/{**,x}.txt' >.ignore; rg --files --sort path`,
+		`rg --files --sort path --type-add 'local:a{,b}.txt' -tlocal`,
+	}
+	// Ripgrep 15 accepts nested groups. Empty groups inside a larger
+	// alternative disappear before the enclosing group is evaluated.
+	if referenceRGMajor(t) >= 15 {
+		scripts = append(scripts, `rg --files --sort path -g 'a{{},b,{c,}}.txt'`)
+	}
+	for _, script := range scripts {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: setup + script})
+		})
+	}
+}

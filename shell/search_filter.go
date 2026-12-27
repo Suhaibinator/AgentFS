@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"fmt"
 	"path"
 	"regexp"
@@ -68,7 +69,7 @@ func ripgrepPathGlob(pattern string) (string, error) {
 // Globset has no nested POSIX classes or escapes inside a class. A ']'
 // is literal only as the first member, after any negation. Copy UTF-8
 // literals now so the completed expression can be encoded for byte matching.
-func ripgrepClass(out *strings.Builder, glob string, start int) (int, error) {
+func ripgrepClass(out *bytes.Buffer, glob string, start int) (int, error) {
 	i := start + 1
 	out.WriteByte('[')
 	if i < len(glob) && (glob[i] == '!' || glob[i] == '^') {
