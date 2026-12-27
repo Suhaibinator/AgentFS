@@ -329,3 +329,36 @@ func TestRipgrepIgnoreFlagOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestRipgrepGitignoreDiagnosticsOutsideRepository(t *testing.T) {
+	workspace, err := vfs.Open(vfs.NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestTree(t, workspace, map[string]string{
+		"/parent/.gitignore": "F\n{broken\n", "/parent/dir/F": "hit\n",
+		"/local/.gitignore": "F\n{broken\n", "/local/F": "hit\n",
+		"/unreadable/dir/F": "hit\n",
+	})
+	ctx := context.Background()
+	if err := workspace.WriteFileMode(ctx, "/unreadable/.gitignore", []byte("{broken\n"), 0200); err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.WriteLink(ctx, "/unreadable/dir/.gitignore", []byte("missing"), fs.ModeSymlink|0777); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args, want string
+		status     int
+		warn       bool
+	}{
+		{"--no-ignore-parent --ignore parent/dir", "parent/dir/F\n", 2, true},
+		{"--no-ignore --ignore-vcs local", "local/F\n", 0, true},
+		{"--no-ignore-parent --ignore unreadable/dir", "unreadable/dir/F\n", 0, false},
+	} {
+		out, stderr, status := runShellScript(t, workspace, "rg --files "+tc.args)
+		if status != tc.status || out != tc.want || (stderr != "") != tc.warn {
+			t.Errorf("%s: status %d, stdout %q, stderr %q, want %d, %q, warning %t", tc.args, status, out, stderr, tc.status, tc.want, tc.warn)
+		}
+	}
+}

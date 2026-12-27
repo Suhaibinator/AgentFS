@@ -187,3 +187,21 @@ func TestLinuxCacheRipgrepIgnoreFlagOrder(t *testing.T) {
 		})
 	}
 }
+
+// Outside Git, rg reports malformed .gitignore patterns even when it
+// leaves the valid patterns inactive. Only an ancestor error sets status 2.
+func TestLinuxRipgrepIgnoreDiagnosticsOutsideRepository(t *testing.T) {
+	for _, tc := range []struct{ file, flags string }{
+		{".gitignore", "--no-ignore-parent --ignore"},
+		{"dir/.gitignore", "--no-ignore --ignore-vcs"},
+	} {
+		for _, flag := range []string{"", " --no-ignore-messages", " --no-messages", " --no-ignore-vcs", " --no-require-git"} {
+			script := "rg --files --sort path " + tc.flags + flag + " dir"
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, scratchOnly: true, script: script, files: []extraFile{
+					{name: tc.file, data: "F\n{broken\n"}, {name: "dir/F", data: "hit\n"},
+				}})
+			})
+		}
+	}
+}

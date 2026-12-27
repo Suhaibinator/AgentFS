@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// Guard: outside a Git repository ripgrep does not read .gitignore files, and
+// Guard: outside a Git repository ripgrep does not apply .gitignore rules, and
 // a scratch workspace is not a repository. The mounted variant is a
 // repository, where rg does apply them, so these cases skip it.
 func TestAdversarialRipgrepGitignoreOutsideRepository(t *testing.T) {
