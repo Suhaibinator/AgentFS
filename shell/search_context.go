@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"strings"
 )
 
 // contextLines walks back only through the unprinted part of this input.
@@ -72,7 +73,18 @@ func (c *contextLines) before(ctx context.Context, i, offset, n int) error {
 		first--
 	}
 	if *c.printed && (c.last < 0 || first > c.last+1) && c.separator != "" {
-		if err := c.output(c.separator); err != nil {
+		separator := c.separator
+		if _, buffered := c.run.call.Stdout.(*bufferedUtilityOutput); buffered && c.run.ripgrep {
+			// The group marker and its terminator are separate writes.
+			end := c.run.options.outputEnd()
+			if marker, ok := strings.CutSuffix(separator, end); ok && marker != "" {
+				if err := c.output(marker); err != nil {
+					return err
+				}
+				separator = end
+			}
+		}
+		if err := c.output(separator); err != nil {
 			return err
 		}
 	}

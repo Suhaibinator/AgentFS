@@ -306,23 +306,50 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		// A shared stdin may already be partway through the file. Keep
 		// its initial offset before output changes the file size.
 		base := 0
-		if input, ok := stdin.(*fileInput); ok && shared != nil {
+		input, _ := stdin.(*fileInput)
+		if input != nil {
 			base = int(input.Size()) - len(text)
 		}
+		// A mapped file stays at its original size. With a match limit
+		// on redirected stdin, ripgrep can read its newly published
+		// output while collecting trailing context.
+		follow := s.ripgrep && input != nil && showContext && options.after > 0 &&
+			mode == binaryAsText && !bom && options.encoding.fallback == nil && reportJSON == nil
 		offset := 0
-		for i, line := range splitSearchLines(text, options.recordEnd) {
+		for i := 0; ; i++ {
 			if err := ctx.Err(); err != nil {
 				return printed, true, err
+			}
+			if follow && selected == options.maxCount && around.after > 0 && input.Len() > 0 &&
+				(offset >= len(text) || bytes.IndexByte(text[offset:], options.recordEnd[0]) < 0) {
+				if offset > len(text) {
+					// The previous read ended without a line terminator.
+					offset = len(text)
+					i--
+				}
+				text = input.file.data[base:]
+				around.data = text
+				_, _ = input.Seek(0, io.SeekEnd)
+			}
+			if offset >= len(text) {
+				break
 			}
 			if shared != nil && selected == options.maxCount {
 				break
 			}
-			start := offset
-			offset += len(line) + 1
 			limited := selected == options.maxCount
 			if limited && around.after == 0 {
+				// The first short stdin read goes through Rust's 8 KiB
+				// buffer. The next command can still read the remainder.
+				const stdinBuffer = 8192
+				if follow && len(data) > stdinBuffer && offset <= stdinBuffer {
+					_, _ = input.Seek(int64(base+stdinBuffer), io.SeekStart)
+				}
 				break
 			}
+			line, _, _ := bytes.Cut(text[offset:], []byte(options.recordEnd))
+			start := offset
+			offset += len(line) + 1
 			subject := options.subject(line, offset <= len(text))
 			selection := subject
 			if options.crlf && flags['U'] {

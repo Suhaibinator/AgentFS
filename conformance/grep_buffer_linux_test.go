@@ -60,6 +60,29 @@ func TestLinuxCacheGrepSharedContext(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheRipgrepSharedContext(t *testing.T) {
+	// Named inputs keep their original extent. Stdin can read newly
+	// appended blocks while looking for lines after the final match.
+	for _, script := range []string{
+		"rg --sort path -Iom1 -A1 '.*' a - <z >>z; wc -c <z",
+		"rg --sort path -Iom1 -A1 '.*' a z >>z; wc -c <z",
+		"{ rg --sort path -Iom1 -A2 '.*' a - >>z; wc -c; } <z",
+		"{ rg --sort path -Iom1 -A2 '.*' short - >>z; wc -c; } <z",
+		"printf x >z; rg --sort path -Inom1 -A2 '.*' short - <z >>z",
+		"printf 'x\\ny' >z; rg --sort path -Iom1 -A1 '.*' a - <z >>z",
+		"printf 'x\\ny\\n' >z; { rg --sort path -Im1 -A1 '.*' a - >>z; wc -c; } <z",
+		"printf 'first\\nx\\n' >z; { read first; rg --sort path -Iom1 -A1 '.*' a - >>z; wc -c; } <z",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "a", data: strings.Repeat(" ", 8190) + "x\n"},
+				{name: "short", data: strings.Repeat(" ", 8188) + "x\n"},
+				{name: "z", data: "x\n"},
+			}})
+		})
+	}
+}
+
 func TestLinuxCacheRipgrepBuffer(t *testing.T) {
 	for _, args := range []string{
 		"--no-filename short", "--no-filename exact", "--no-filename long",
