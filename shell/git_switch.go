@@ -454,28 +454,29 @@ func (r gitRepo) canKeepIgnored(ctx context.Context, next vfs.Mount, ignores *gi
 	if ignored, err := ignores.ignored(ctx, p); err != nil || !ignored {
 		return false, err
 	}
-	return r.switchPathFree(ctx, next, p)
+	parent, err := r.switchPathParent(ctx, next, p)
+	return parent != "", err
 }
 
-// Check each component of a path before keeping it in the same repository.
-// The first missing component makes the path safe. Never descend through a
-// file, symlink or gitlink, or cover an entry already in the target tree.
-func (r gitRepo) switchPathFree(ctx context.Context, next vfs.Mount, p string) (bool, error) {
+// switchPathParent returns the nearest existing directory above a path
+// that can be kept in the same repository. An empty result means the path
+// would cover a target entry or descend through a file, symlink or gitlink.
+func (r gitRepo) switchPathParent(ctx context.Context, next vfs.Mount, p string) (string, error) {
 	dir := ""
 	for part := range strings.SplitSeq(r.relative(p), "/") {
 		entry, found, err := scm.LookupEntry(ctx, r.provider, next.Repository, next.Commit, dir, part)
 		if err != nil {
-			return false, err
+			return "", err
 		}
 		if !found {
-			return true, nil
+			return path.Join(r.root, dir), nil
 		}
 		if !entry.Mode.IsDir() {
-			return false, nil
+			return "", nil
 		}
 		dir = path.Join(dir, part)
 	}
-	return false, nil
+	return "", nil
 }
 
 // Git leaves the working directory in place when a switch removes its last
@@ -511,12 +512,16 @@ func (r gitRepo) switchWorkingDirs(ctx context.Context, next vfs.Mount, allowPri
 			return nil, err
 		}
 		if allowPrivate && !gitWithin(dir, path.Dir(vfs.NullDevice)) {
-			free, err := r.switchPathFree(ctx, next, dir)
+			parent, err := r.switchPathParent(ctx, next, dir)
 			if err != nil {
 				return nil, err
 			}
-			if free {
-				keep = append(keep, dir)
+			if parent != "" {
+				// An implicit parent would disappear when its last
+				// child is removed or moved out of the directory.
+				for p := dir; p != parent; p = path.Dir(p) {
+					keep = append(keep, p)
+				}
 				continue
 			}
 		}

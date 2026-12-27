@@ -78,3 +78,46 @@ func TestLinuxGitSwitchKeepsWorkingDirectory(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxGitSwitchKeepsWorkingDirectoryParents(t *testing.T) {
+	for _, tc := range []struct{ command, parent, existing, edit string }{
+		{"switch", "new", "/repo", "rm -r sub"},
+		{"checkout", "group/new/middle", "/repo/group", "mv sub ../../saved"},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			g := newGitOracle(t)
+			local, virtual := g.head()
+			g.branchAt("other", local, virtual)
+			g.publish("add tracked file", map[string]string{tc.parent + "/sub/file": "tracked\n"})
+
+			// Removing the last child must leave its parent usable, even
+			// after saving the session with the now-empty directory as cwd.
+			script := "cd " + tc.parent + "/sub && git " + tc.command + " -q other && cd .. && " + tc.edit
+			cmd := oracleCommand(t, g.ctx, g.sandbox, "/bin/bash", "-c", script, "bash")
+			cmd.Dir, cmd.Env = g.repository, g.env
+			boundOracleProcess(cmd)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("native %q: %v, %s", script, err, out)
+			}
+			g.shell(script)
+			g.virtual = reopenState(t, g.virtual, map[string]scm.Provider{"memory": g.provider})
+			g.repository = filepath.Join(g.repository, tc.parent)
+			if got := g.virtual.State.Cwd; got != "/repo/"+tc.parent {
+				t.Fatalf("restored working directory = %q", got)
+			}
+			if entry, err := g.virtual.Stat(g.ctx, "."); err != nil || !entry.Mode.IsDir() {
+				t.Fatalf("restored directory = %v, %v", entry, err)
+			}
+			for dir := g.virtual.State.Cwd; dir != tc.existing; dir = filepath.Dir(dir) {
+				if _, ok := g.virtual.State.Overlay[dir]; !ok {
+					t.Fatalf("switch left directory %q implicit", dir)
+				}
+			}
+			if _, ok := g.virtual.State.Overlay[tc.existing]; ok {
+				t.Fatalf("switch covered existing directory %q", tc.existing)
+			}
+			g.write("note", "saved\n", 0644)
+			g.compare("relative write", gitExact, "status", "--short")
+		})
+	}
+}
