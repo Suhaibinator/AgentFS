@@ -266,6 +266,7 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		r.define(definition)
 		return 0, nil
 	}
+	call.ignoreErrexit = ignoreErrexit
 	expansion := r.expansion(call)
 	// Bash expands command words before evaluating prefix assignments.
 	// Argument expansions such as ${x:=value} can affect those assignments.
@@ -351,6 +352,9 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			}
 		}
 	}()
+	// In redirect targets, for lists and case words, substitutions honor
+	// their own set -e even if the enclosing command tests their status.
+	call.ignoreErrexit = false
 	for _, redirect := range command.redirects {
 		if openedInput != nil && (redirect.operator == "<" || isHereDocument(redirect.operator)) {
 			delete(r.inputs, openedInput)
@@ -433,11 +437,12 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 		}
 	}
 	call.status = expansion.status
-	if command.test != nil {
-		return runExtendedTest(ctx, call, &expansion, command.test)
-	}
 	if command.group != nil || command.conditional != nil || command.loop != nil || command.selection != nil {
 		return r.compound(ctx, command, call, &expansion, ignoreErrexit)
+	}
+	call.ignoreErrexit = ignoreErrexit
+	if command.test != nil {
+		return runExtendedTest(ctx, call, &expansion, command.test)
 	}
 	if len(assignments) > 0 {
 		// Assignments before a special builtin persist in the shell. Before
@@ -457,7 +462,6 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 	if len(call.Args) == 0 && expansion.didSubstitute {
 		return expansion.substitutionStatus, ctx.Err()
 	}
-	call.ignoreErrexit = ignoreErrexit
 	code, runErr = r.invoke(ctx, call, ignoreErrexit)
 	if runErr != nil {
 		return code, runErr

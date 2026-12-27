@@ -25,6 +25,20 @@ func TestLinuxCacheBashAssignments(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheBashConditionalSubstitution(t *testing.T) {
+	for _, script := range []string{
+		`if v=$(set -e; false; echo yes); then echo "$v"; else echo wrong; fi`,
+		`set -e; v=$(set -e; false; echo yes) || echo wrong; echo "$v"; false; echo unreachable`,
+		`f() { set -e; false; echo yes; }; v=$(f) && echo "$v"; v=$(f); echo "$?/$v"`,
+		`if [[ $(set -e; false; echo yes) == yes ]]; then echo yes; else echo wrong; fi`,
+		`if echo "$(set -e; false; echo hello)" >"$(echo out; set -e; false; echo wrong)"; then cat out; fi`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheBashFields(t *testing.T) {
 	for _, script := range []string{
 		`f() { IFS=:; a="$@"; b="$*"; c=$@; d=$*; echo "$a/$b/$c/$d"; }; f a b`,

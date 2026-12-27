@@ -194,7 +194,7 @@ func (r *runner) expansion(call *Call) expansion {
 			buffer := &limitedBuffer{limit: r.limit}
 			io := call.streams()
 			io.stdout = &checkedWriter{writer: buffer, budget: r.budget}
-			code, err := child.list(ctx, body, io, status, false)
+			code, err := child.list(ctx, body, io, status, call.ignoreErrexit)
 			code, err = subshellStatus(code, err)
 			return buffer.String(), code, errors.Join(err, io.stdout.err, writeFailure(io.stderr))
 		},
