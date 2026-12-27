@@ -103,8 +103,12 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			return fmt.Errorf("%s: Invalid or incomplete multibyte or wide character", name)
 		}
 	}
-	if len(s.literal) != 0 && !bytes.Contains(data, s.literal) {
-		return ctx.Err()
+	first := 0
+	if len(s.literal) != 0 {
+		first = bytes.Index(data, s.literal)
+		if first < 0 {
+			return ctx.Err()
+		}
 	}
 	var stats *searchStats
 	var reportJSON *jsonReport
@@ -316,8 +320,22 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		follow := s.ripgrep && input != nil && showContext && options.after > 0 &&
 			mode == binaryAsText && !bom && options.encoding.fallback == nil && reportJSON == nil &&
 			!(flags['U'] && options.recordEnd == "\n" && s.patterns[0].hasLineAnchor())
-		offset := 0
-		for i := 0; ; i++ {
+		// Start at the first possible match's record, keeping the full
+		// text for offsets and context. Binary inputs pass only a fragment.
+		offset, firstLine := 0, 0
+		if mode == binaryAsText && first > 0 {
+			// Bound the backward scan on very long records. If no delimiter
+			// is nearby, fall back to the ordinary forward scan.
+			const lookback = 4 << 10
+			from := max(0, first-lookback)
+			if end := bytes.LastIndexByte(text[from:first], options.recordEnd[0]); end >= 0 {
+				offset = from + end + 1
+				if flags['n'] || showContext {
+					firstLine = bytes.Count(text[:offset], []byte(options.recordEnd))
+				}
+			}
+		}
+		for i := firstLine; ; i++ {
 			if err := ctx.Err(); err != nil {
 				return printed, true, err
 			}
