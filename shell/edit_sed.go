@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"regexp"
 	"regexp/syntax"
 	"strconv"
 	"strings"
@@ -18,7 +19,9 @@ import (
 
 type sedPattern struct {
 	*lineRegexp
-	literal []byte
+	literal   []byte
+	startOnly bool
+	suffix    *regexp.Regexp
 }
 
 type sedAddress struct {
@@ -348,13 +351,31 @@ func sedRegexp(value string, dialect posixDialect) (*sedPattern, error) {
 		pattern.byteMode, pattern.rejectInvalid = true, false
 	}
 	pattern.Longest()
-	result := &sedPattern{lineRegexp: pattern}
+	result := &sedPattern{lineRegexp: pattern, suffix: pattern.re}
 	// Prog.Prefix stops at anchors, while Regexp.LiteralPrefix can
 	// report a complete prefix for ^x$. ASCII has identical offsets
 	// in the original input and both locale encodings.
 	if pattern.re.NumSubexp() == 0 {
 		if literal, complete := pattern.prog.Prefix(); complete && literal != "" && utf8.RuneCountInString(literal) == len(literal) {
 			result.literal = []byte(literal)
+		}
+	}
+	// A suffix has the same end as the pattern space, but a different
+	// beginning. For alternatives that inspect their left context, match
+	// one preceding character too. Its noncapturing dot leaves all user
+	// groups unchanged and keeps ^ from matching a newly sliced suffix.
+	result.startOnly = pattern.prog.StartCond()&syntax.EmptyBeginText != 0
+	if result.startOnly || pattern.hasAssertions || result.literal != nil {
+		return result, nil
+	}
+	for _, inst := range pattern.prog.Inst {
+		if inst.Op == syntax.InstEmptyWidth && syntax.EmptyOp(inst.Arg)&^(syntax.EmptyEndText|syntax.EmptyEndLine) != 0 {
+			// If the extra group exceeds a regexp limit, fall back to the VM.
+			result.suffix, err = regexp.Compile("(?s:.)(?:" + pattern.re.String() + ")")
+			if err == nil {
+				result.suffix.Longest()
+			}
+			break
 		}
 	}
 	return result, nil
@@ -640,12 +661,90 @@ func sedInputError(c *Call, err error, status int) error {
 	return Exit(status)
 }
 
+func (p *sedPattern) regexpMatches(ctx context.Context, line []byte, captures bool, yield func([]int) bool) {
+	if p.hasAssertions || p.suffix == nil || p.rejectInvalid && !utf8.Valid(line) {
+		p.submatchIndices(ctx, string(line), captures)(yield)
+		return
+	}
+	if p.byteMode {
+		for _, b := range line {
+			if b >= utf8.RuneSelf {
+				input, offsets := regexpByteInput(string(line), true)
+				find := (*regexp.Regexp).FindStringIndex
+				if captures {
+					find = (*regexp.Regexp).FindStringSubmatchIndex
+				}
+				scanSedMatches(ctx, p, input, find, offsets, yield)
+				return
+			}
+		}
+	}
+	find := (*regexp.Regexp).FindIndex
+	if captures {
+		find = (*regexp.Regexp).FindSubmatchIndex
+	}
+	scanSedMatches(ctx, p, line, find, nil, yield)
+}
+
+// Search the original bytes or the encoded C-locale string without copying
+// either. Both are valid UTF-8 here, so continuation bytes never start a match.
+func scanSedMatches[T string | []byte](ctx context.Context, p *sedPattern, line T,
+	find func(*regexp.Regexp, T) []int, offsets byteOffsets, yield func([]int) bool,
+) {
+	next := func(pos int) int {
+		pos++
+		for pos < len(line) && !utf8.RuneStart(line[pos]) {
+			pos++
+		}
+		return pos
+	}
+	for pos, previousEnd := 0, -1; pos <= len(line) && ctx.Err() == nil; {
+		re, offset := p.re, pos
+		if pos > 0 && p.suffix != p.re {
+			offset--
+			for !utf8.RuneStart(line[offset]) {
+				offset--
+			}
+			re = p.suffix
+		}
+		match := find(re, line[offset:])
+		if match == nil {
+			return
+		}
+		for i, index := range match {
+			if index >= 0 {
+				match[i] += offset
+			}
+		}
+		if offset != pos {
+			match[0] = next(match[0]) // skip the extra left-context rune
+		}
+		start, end := match[0], match[1]
+		if start != end || end != previousEnd {
+			if offsets != nil {
+				for i, index := range match {
+					if index >= 0 {
+						match[i] = offsets.original(index)
+					}
+				}
+			}
+			if !yield(match) || p.startOnly {
+				return
+			}
+		}
+		pos, previousEnd = end, end
+		if start == end {
+			pos = next(pos)
+		}
+	}
+}
+
 // Literal matches can reuse one pair of offsets, even for a line with
 // millions of occurrences. The caller consumes each match before advancing.
 func (p *sedPattern) matches(ctx context.Context, line []byte, captures bool) iter.Seq[[]int] {
 	return func(yield func([]int) bool) {
 		if p.literal == nil {
-			p.submatchIndices(ctx, string(line), captures)(yield)
+			p.regexpMatches(ctx, line, captures, yield)
 			return
 		}
 		var match [2]int
@@ -683,8 +782,8 @@ func (operation sedOperation) substitute(ctx context.Context, line []byte) ([]by
 		if count < first {
 			continue
 		}
-		if count == first {
-			output.Grow(len(line))
+		if count == first && plain && len(operation.replacement) >= match[1]-match[0] {
+			output.Grow(len(line) - (match[1] - match[0]) + len(operation.replacement))
 		}
 		output.Write(line[end:match[0]])
 		if plain {

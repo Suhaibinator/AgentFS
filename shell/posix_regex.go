@@ -269,10 +269,7 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 		if m.byteMode {
 			input, offsets = encodeByteInput(input, true, m.byteBias)
 		}
-		useVM := m.useVM(input)
-		// For the first match the regexp sees the entire input. Later
-		// searches must preserve the left context of anchors and borders.
-		needsContext := slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
+		useVM := m.useVM(input) || slices.ContainsFunc(m.prog.Inst, func(inst syntax.Inst) bool {
 			return inst.Op == syntax.InstEmptyWidth
 		})
 		for pos, previousEnd := 0, -1; pos <= len(input); {
@@ -280,7 +277,7 @@ func (m *lineRegexp) matchIndices(ctx context.Context, text string, captures, in
 				return
 			}
 			var match []int
-			if useVM || pos > 0 && needsContext {
+			if useVM {
 				match = m.exec(ctx, input, pos, true)
 			} else {
 				if captures {

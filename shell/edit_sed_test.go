@@ -25,6 +25,16 @@ func TestSedSubstitutionOccurrences(t *testing.T) {
 		{`/x/s//Y/2g`, "xxx", "xYY"},
 		{`s/^x$/Y/g`, "xx", "xx"},
 		{`s/^x/Y/g`, "xxx", "Yxx"},
+		{`s/^x/Y/2`, "xxx", "xxx"},
+		{`s/^x|x$/Y/g`, "xxxx", "YxxY"},
+		{`s/^|x/Y/g`, "axxb", "YaYYb"},
+		{`s/x|$/Y/g`, "xxa", "YYaY"},
+		{`s/x|$/Y/g`, "xxx", "YYY"},
+		{`s/^|$/Y/g`, "abc", "YabcY"},
+		{`s/^(é)|(x)/<\1-\2>/g`, "éx界x", "<é-><-x>界<-x>"},
+		{`s/^(x)|(x)$/<\1-\2>/g`, "xéx", "<x->é<-x>"},
+		{`s/.*//`, "abc", ""},
+		{`s/.*//g`, "abc", ""},
 		{`s/\bx/Y/g`, "xx x", "Yx Y"},
 		{`s/\<([a-z])([0-9])\>/\2\1/2g`, "a1 b2 c3", "a1 2b 3c"},
 		{`s/(x)(y)?/[\2\1]/2g`, "xxxy", "x[x][yx]"},
@@ -77,6 +87,7 @@ func BenchmarkSedSubstitution(b *testing.B) {
 	const size = 1 << 20
 	dense := strings.Repeat("x", size) + "\n"
 	sparse := "x" + strings.Repeat("a", size-2) + "x\n"
+	short := strings.Repeat("x", 1<<16) + "\n"
 	for _, tc := range []struct {
 		name, script, input string
 	}{
@@ -87,9 +98,14 @@ func BenchmarkSedSubstitution(b *testing.B) {
 		{"sparse", "s/x/Y/2", sparse},
 		{"missing", "s/z/Y/g", sparse},
 		{"first", "s/x/Y/", strings.Repeat("example text\n", 1000)},
+		{"anchored", "s/^x/Y/g", short},
+		{"anchored-alternatives", "s/^x|x$/Y/g", short},
+		{"dense-begin", "s/^|x/Y/g", short},
+		{"dense-end", "s/x|$/Y/g", short},
+		{"delete-line", "s/.*//", short},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			ops, err := parseSed(tc.script, posixDialect{sed: true, unicodeClasses: true})
+			ops, err := parseSed(tc.script, posixDialect{sed: true, extended: true, unicodeClasses: true})
 			if err != nil {
 				b.Fatal(err)
 			}
