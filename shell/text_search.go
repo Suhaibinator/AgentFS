@@ -148,6 +148,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if err := options.loadIgnoreFiles(ctx, c); err != nil {
 		return failure(err)
 	}
+	without := flags['L'] && !flags['q']
 	var rawPatterns []string
 	var patternStdin bool
 	if !options.files {
@@ -156,6 +157,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 			return failure(err)
 		}
 		if len(rawPatterns) == 0 && (ripgrep || !flags['v']) {
+			options.maxCount = 0
+		}
+		// Only GNU grep -L still needs to open inputs and list their
+		// names when no lines can be selected.
+		if options.maxCount == 0 && (ripgrep || !without) {
 			return Exit(1)
 		}
 	}
@@ -166,7 +172,6 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	if flags['0'] {
 		nameEnd = "\x00"
 	}
-	without := flags['L'] && !flags['q']
 	countMatches := ripgrep && flags['c'] && (options.countMatches || flags['o']) && !flags['v']
 	// Ripgrep includes the number of hidden matches in long-line previews
 	// when --stats is collecting match positions.
@@ -200,9 +205,6 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	if len(paths) == 0 {
 		paths = []string{"-"}
-	}
-	if options.maxCount == 0 {
-		return Exit(1)
 	}
 	run := searchRun{
 		call: c, options: &options, ripgrep: ripgrep,
