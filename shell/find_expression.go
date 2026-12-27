@@ -21,6 +21,7 @@ type findParser struct {
 	args                                       []string
 	minDepth, maxDepth                         int
 	explicitAction, depthFirst, prune, deletes bool
+	needsSize                                  bool
 	execs                                      []*findExec
 	newer                                      []*findNewer
 }
@@ -31,6 +32,12 @@ type findEntry struct {
 	node   scm.Entry
 	pruned bool
 	walker *findWalker
+
+	statted  bool
+	size     uint64
+	sizeErr  error
+	modified time.Time
+	timeErr  error
 }
 
 type findWalker struct {
@@ -221,6 +228,7 @@ func (p *findParser) unary(depth int) (findExpression, error) {
 		p.explicitAction, p.deletes = true, true
 		return findDelete, nil
 	case "-empty":
+		p.needsSize = true
 		return findEmpty, nil
 	case "-exec":
 		p.explicitAction = true
@@ -292,6 +300,7 @@ func (p *findParser) predicate(option, value string) (findExpression, error) {
 		}
 		return findTrue, nil
 	case "-size":
+		p.needsSize = true
 		return findSize(value)
 	case "-newer":
 		newer := &findNewer{reference: value}
@@ -353,17 +362,42 @@ func compileFindGlob(value string, fold, utf8 bool) (func(string) bool, error) {
 	}, nil
 }
 
+// GNU find reuses a single stat result for the entry, even after -exec
+// or -delete. Only fetch blob contents when a predicate needs the size.
+// Defer any errors until the corresponding predicate actually runs.
+func (e *findEntry) stat() {
+	if e.statted {
+		return
+	}
+	e.statted = true
+	p := e.walker.parser
+	if len(p.newer) > 0 {
+		e.modified, e.timeErr = p.call.FS.ModTime(e.ctx, e.target)
+	}
+	if !p.needsSize {
+		return
+	}
+	switch {
+	case e.node.Mode.IsDir():
+		// Directory allocation is filesystem-dependent. Represent each
+		// virtual directory by one 4 KiB metadata block, even when empty.
+		e.size = 4 << 10
+	case e.node.Mode.IsRegular(), e.node.Mode.Type() == fs.ModeSymlink:
+		data, err := p.call.FS.ReadBlob(e.ctx, e.target)
+		e.size, e.sizeErr = uint64(len(data)), err
+	}
+}
+
 func findEmpty(e *findEntry) (bool, error) {
-	filesystem := e.walker.parser.call.FS
 	if e.node.Mode.IsDir() {
-		children, err := filesystem.ReadDir(e.ctx, e.target)
+		children, err := e.walker.parser.call.FS.ReadDir(e.ctx, e.target)
 		return err == nil && len(children) == 0, err
 	}
 	if !e.node.Mode.IsRegular() {
 		return false, nil
 	}
-	data, err := filesystem.ReadFile(e.ctx, e.target)
-	return err == nil && len(data) == 0, err
+	e.stat()
+	return e.sizeErr == nil && e.size == 0, e.sizeErr
 }
 
 func findSize(value string) (findExpression, error) {
@@ -384,20 +418,11 @@ func findSize(value string) (findExpression, error) {
 		return nil, usageErrorf("invalid -size argument %q", input)
 	}
 	return func(e *findEntry) (bool, error) {
-		var bytes uint64
-		switch {
-		case e.node.Mode.IsDir():
-			// Directory allocation is filesystem-dependent. Represent each
-			// virtual directory by one 4 KiB metadata block, even when empty.
-			bytes = 4 << 10
-		case e.node.Mode.IsRegular(), e.node.Mode.Type() == fs.ModeSymlink:
-			data, err := e.walker.parser.call.FS.ReadBlob(e.ctx, e.target)
-			if err != nil {
-				return false, err
-			}
-			bytes = uint64(len(data))
+		e.stat()
+		if e.sizeErr != nil {
+			return false, e.sizeErr
 		}
-		size := (bytes + unit - 1) / unit
+		size := (e.size + unit - 1) / unit
 		switch comparison {
 		case '+':
 			return size > target, nil
@@ -415,8 +440,8 @@ type findNewer struct {
 }
 
 func (n *findNewer) matches(e *findEntry) (bool, error) {
-	modified, err := e.walker.parser.call.FS.ModTime(e.ctx, e.target)
-	return modified.After(n.referenceTime), err
+	e.stat()
+	return e.modified.After(n.referenceTime), e.timeErr
 }
 
 func findDelete(e *findEntry) (bool, error) {
@@ -455,12 +480,20 @@ func (w *findWalker) walk(ctx context.Context, target string, node scm.Entry, de
 	}
 	p := w.parser
 	e := &findEntry{ctx: ctx, target: target, node: node, walker: w}
+	// Starting points and directories already have stat data on entry.
+	// Other children can defer it until a predicate needs more than type.
+	if p.explicitAction && depth >= p.minDepth && (depth == 0 || node.Mode.IsDir()) {
+		e.stat()
+	}
 	visit := func() error {
 		if depth < p.minDepth {
 			return nil
 		}
 		match, err := w.expr(e)
 		if err != nil {
+			if _, ok := errors.AsType[*fs.PathError](err); ok {
+				return w.pathError(ctx, target, err)
+			}
 			return err
 		}
 		if match && !p.explicitAction {

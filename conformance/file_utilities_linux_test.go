@@ -18,6 +18,17 @@ func TestLinuxCacheFindUtilities(t *testing.T) {
 		"find ./ -maxdepth 0 -delete", "find dir/. -maxdepth 0 -delete",
 		"find dir/.. -maxdepth 0 -delete", "find dir -maxdepth 0 -delete",
 		"find dir -delete; find . -maxdepth 0 -delete",
+		// Starting paths have stat data before the expression runs.
+		"find z -print -exec echo x \\; -size +0c -delete >z; cat z",
+		"echo x >a; touch z; find z -exec cp a z \\; -size +0c -delete; cat z",
+		"echo x >a; touch z; find z -exec cp a z \\; -empty -print",
+		"touch z; find z -delete -size 0c -print",
+		"touch z; find z -exec rm z \\; -newer z -print; echo $?",
+		// A directory entry can defer the stat until its first size test.
+		"mkdir d; touch d/z; find d -type f -exec cp a.txt {} \\; -size +0c -print",
+		"mkdir d; touch d/z; find d -type f -empty -exec cp a.txt {} \\; -size 0c -print",
+		"mkdir d; touch d/z; find d -type f -size 0c -delete -empty -print",
+		"mkdir d; touch d/z; find d -type f -exec rm {} \\; -size 0c -print",
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
