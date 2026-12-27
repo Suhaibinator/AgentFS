@@ -682,17 +682,24 @@ type fileInput struct {
 	file *redirectFile
 }
 
-// inputPosition records where a utility starts reading standard input. A
-// utility that stops before the end of a redirected file reports the bytes it
-// processed, and the input is left just past them, as POSIX requires of
-// utilities reading seekable input. Other input has no position to restore.
-func inputPosition(stdin io.Reader) func(processed int64) {
-	file, ok := stdin.(*fileInput)
-	if !ok {
-		return func(int64) {}
+// Leave seekable input after the bytes a utility processed. Only redirected
+// files and already-open host inputs can seek. A short here-document uses
+// a strings.Reader for storage but behaves like a pipe.
+func restoreReadAhead(stdin io.Reader, unread int64) {
+	if unread == 0 {
+		return
 	}
-	start, _ := file.Seek(0, io.SeekCurrent)
-	return func(processed int64) { _, _ = file.Seek(start+processed, io.SeekStart) }
+	var file io.Seeker
+	switch input := stdin.(type) {
+	case *fileInput:
+		file = input
+	case *scriptInput:
+		file, _ = input.input.(io.Seeker)
+	}
+	if file != nil {
+		// A host pipe can implement Seek but reject it with ESPIPE.
+		_, _ = file.Seek(-unread, io.SeekCurrent)
+	}
 }
 
 type redirectFile struct {

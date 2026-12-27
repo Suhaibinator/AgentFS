@@ -329,7 +329,7 @@ const (
 
 // A directory operand opens successfully but fails when read, so it gets a
 // header. An operand that fails to open gets no header.
-func lineInputs(ctx context.Context, c *Call, paths []string, command string, mode lineReadMode, read func(string, io.Reader) error) error {
+func lineInputs(ctx context.Context, c *Call, paths []string, command string, mode lineReadMode, read func(io.Reader) error) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
@@ -379,7 +379,7 @@ func lineInputs(ctx context.Context, c *Call, paths []string, command string, mo
 			if _, err := io.Copy(c.Stdout, textContextReader{ctx, input}); err != nil {
 				return err
 			}
-		} else if err := read(name, input); err != nil {
+		} else if err := read(input); err != nil {
 			return err
 		}
 	}
@@ -395,11 +395,8 @@ func headCommand(ctx context.Context, c *Call) error {
 		return lineInputs(ctx, c, paths, "head", openOnly, nil)
 	}
 	done := errors.New("line limit reached")
-	return lineInputs(ctx, c, paths, "head", readLines, func(name string, r io.Reader) error {
-		// A repeated "-" starts at the position left by the preceding
-		// operand. Discard its read-ahead buffer before seeking again.
-		settle := inputPosition(c.Stdin)
-		remaining, processed := count, int64(0)
+	return lineInputs(ctx, c, paths, "head", readLines, func(r io.Reader) error {
+		remaining := count
 		// GNU head reads 8 KiB at a time. On a pipe those extra bytes
 		// stay consumed when the line limit is reached.
 		input := bufio.NewReaderSize(r, 8<<10)
@@ -407,7 +404,6 @@ func headCommand(ctx context.Context, c *Call) error {
 			if err := writeText(c.Stdout, line); err != nil {
 				return err
 			}
-			processed += int64(len(line))
 			remaining--
 			if remaining == 0 {
 				return done
@@ -415,9 +411,8 @@ func headCommand(ctx context.Context, c *Call) error {
 			return nil
 		})
 		if err == done {
-			if name == "-" {
-				settle(processed)
-			}
+			// A repeated "-" shares the position left by this operand.
+			restoreReadAhead(r, int64(input.Buffered()))
 			return nil
 		}
 		return err
@@ -449,7 +444,7 @@ func tailCommand(ctx context.Context, c *Call) error {
 	if fromStart && count <= 1 {
 		return lineInputs(ctx, c, paths, "tail", copyFromStart, nil)
 	}
-	return lineInputs(ctx, c, paths, "tail", readLines, func(name string, r io.Reader) error {
+	return lineInputs(ctx, c, paths, "tail", readLines, func(r io.Reader) error {
 		if fromStart {
 			skip := count - 1
 			return textLines(ctx, r, func(line string) error {

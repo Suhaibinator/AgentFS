@@ -40,3 +40,38 @@ func TestEngineStdinFeedsCommandsWithoutInput(t *testing.T) {
 		})
 	}
 }
+
+func TestHeadEngineStdinOffsets(t *testing.T) {
+	const header = "==> standard input <==\n"
+	for _, tc := range []struct {
+		name, script, want, calls string
+		stream                    bool
+	}{
+		{"seekable", "head -n1 - -; cat", header + "one\n\n" + header + "two\nthree\n", "[head][cat]", false},
+		{"stream", "head -n1 - -; cat", header + "one\n\n" + header, "[head][cat]", true},
+		{"no read", "head -n0 - -; tail -n0 - -; cat", header + "\n" + header + "one\ntwo\nthree\n", "[cat]", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A host can supply the same partially consumed input to several
+			// commands, just like an inherited file descriptor.
+			file := strings.NewReader("skip\none\ntwo\nthree\n")
+			if _, err := file.Seek(5, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			var input io.Reader = file
+			if tc.stream {
+				input = io.LimitReader(file, int64(file.Len()))
+			}
+			engine := New()
+			engine.Stdin = func(command string, stderr io.Writer) io.Reader {
+				fmt.Fprintf(stderr, "[%s]", command)
+				return input
+			}
+			var out, diagnostic bytes.Buffer
+			status, err := engine.Run(t.Context(), syntaxWorkspace(t), tc.script, &out, &diagnostic)
+			if err != nil || status != 0 || out.String() != tc.want || diagnostic.String() != tc.calls {
+				t.Fatalf("status %d, error %v, stdout %q, stderr %q", status, err, out.String(), diagnostic.String())
+			}
+		})
+	}
+}
