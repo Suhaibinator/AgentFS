@@ -46,10 +46,15 @@ func (s ignoreRules) extend(dir string, own []ignoreRule) {
 	s[dir] = append(rules, own...)
 }
 
-// excludes reports whether the rules in effect in the parent of the
-// absolute path name exclude it.
+// excludes applies Git's byte-oriented patterns. Keep the directory cache
+// keyed by unmodified paths and convert once for all matching rules.
 func (s ignoreRules) excludes(name string, isDir bool) bool {
-	return ignoredPath(s[path.Dir(name)], name, isDir)
+	rules := s[path.Dir(name)]
+	if len(rules) == 0 {
+		return false
+	}
+	ignored, _ := ignoreDecision(rules, patternBytes(name), isDir)
+	return ignored
 }
 
 // Ripgrep keeps valid rules when a file also contains malformed globs.
@@ -216,12 +221,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 	}
 }
 
-// ignoredPath applies gitignore precedence: the last matching rule wins.
-func ignoredPath(rules []ignoreRule, name string, isDir bool) bool {
-	ignored, _ := ignoreDecision(rules, name, isDir)
-	return ignored
-}
-
+// The last matching rule wins.
 // A matching inclusion is distinct from having no rule: it takes precedence
 // over any exclusion from a lower-priority type of ignore file.
 func ignoreDecision(rules []ignoreRule, name string, isDir bool) (ignored, matched bool) {
@@ -246,6 +246,8 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 	translate := gitIgnoreGlob
 	if warn != nil {
 		translate = overrideGlob
+	} else {
+		dir = patternBytes(dir)
 	}
 	number := 0
 	var rules []ignoreRule
@@ -298,7 +300,7 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 }
 
 func gitIgnoreGlob(glob string) (string, error) {
-	return ignoreGlob(glob, posixDialect{gitWildmatch: true})
+	return ignoreGlob(patternBytes(glob), posixDialect{gitWildmatch: true})
 }
 
 // ignoreGlob translates a gitignore-style glob into a Go regular expression that

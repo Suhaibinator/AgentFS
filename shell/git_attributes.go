@@ -57,10 +57,12 @@ func (a *gitDiffAttributes) mode(ctx context.Context, name string) (gitDiffMode,
 			}
 			a.rules[dir] = rules
 		}
-		relative := strings.TrimPrefix(name, dir+"/")
-		for _, rule := range slices.Backward(rules) {
-			if rule.pattern.MatchString(relative) {
-				return rule.mode, nil
+		if len(rules) > 0 {
+			relative := patternBytes(strings.TrimPrefix(name, dir+"/"))
+			for _, rule := range slices.Backward(rules) {
+				if rule.pattern.MatchString(relative) {
+					return rule.mode, nil
+				}
 			}
 		}
 		if dir == "." || dir == "/" {

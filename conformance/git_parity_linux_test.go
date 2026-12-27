@@ -109,9 +109,13 @@ func TestLinuxGitRevisionPrecedence(t *testing.T) {
 
 func TestLinuxCacheGitDiffAttributes(t *testing.T) {
 	const edits = "echo changed >>a.txt; git diff; git add a.txt; git diff --cached"
+	const nonASCII = "echo changed >>é.txt; git diff; git add é.txt; git diff --cached"
 	for _, script := range []string{
 		"echo 'a.txt -diff' >.gitattributes; " + edits,
 		"echo '[z-aa].txt -diff' >.gitattributes; " + edits,
+		"echo '?.txt -diff' >.gitattributes; " + nonASCII,
+		"echo '??.txt -diff' >.gitattributes; " + nonASCII,
+		"echo 'é.txt -diff' >.gitattributes; " + nonASCII,
 		"echo '*.txt binary' >.gitattributes; " + edits,
 		"echo '/a.txt diff -diff' >.gitattributes; " + edits,
 		"echo '*.txt -diff' >.gitattributes; echo 'a.txt !diff' >>.gitattributes; " + edits,
@@ -127,7 +131,7 @@ func TestLinuxCacheGitDiffAttributes(t *testing.T) {
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, linuxGit: true, prime: true, script: script,
-				files: []extraFile{{name: "sample", data: "binary\x00\n"}}})
+				files: []extraFile{{name: "sample", data: "binary\x00\n"}, {name: "é.txt", data: "text\n"}}})
 		})
 	}
 }

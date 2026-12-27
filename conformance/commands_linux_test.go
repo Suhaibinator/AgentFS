@@ -103,6 +103,9 @@ func TestLinuxCacheGitIgnore(t *testing.T) {
 		"printf '[z-a].txt\\n*.log\\n' >.gitignore; touch new.txt z.txt y.txt omit.log; git status --short; git add -A; git status --short",
 		"echo '[0-2z-ac].out' >.gitignore; touch 1.out z.out a.out c.out; git status --short; git add -A; git status --short",
 		"echo '[!z-a].out' >.gitignore; touch z.out a.out y.out; git status --short; git add -A; git status --short",
+		"printf '?.out\\n??.tmp\\né.log\\n' >.gitignore; touch é.out x.out é.tmp x.tmp é.log; git status --short; git add -A; git status --short",
+		"mkdir é; echo '[!x].out' >é/.gitignore; touch é/é.out é/y.out é/x.out; git add -A; git status --short",
+		"echo '[é].out' >.gitignore; touch é.out; git add -A; git status --short",
 		"echo 'out/**' >.gitignore; mkdir out; echo alpha >'out/one\ntwo'; git add -A; git status --short",
 	} {
 		t.Run(script, func(t *testing.T) {
