@@ -159,6 +159,35 @@ func runShellScript(t *testing.T, workspace *vfs.FS, script string) (string, str
 	return stdout.String(), stderr.String(), status
 }
 
+func TestSedLiteralAnchorCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, input string
+	}{
+		{"^|xx", "axx"}, // cancel just after ^
+		{"xx|^", "xxxx"},
+		{"$|xx", "xxa"}, // cancel just before $
+		{"xx|$", "xxxxa"},
+	} {
+		p, err := sedRegexp(tc.pattern, posixDialect{sed: true, extended: true, unicodeClasses: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(p.literal) != "xx" || p.anchor == 0 {
+			t.Fatalf("%q did not select the literal scanner", tc.pattern)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		count := 0
+		for range p.matches(ctx, []byte(tc.input), false) {
+			count++
+			cancel()
+		}
+		cancel()
+		if count != 1 {
+			t.Errorf("%q yielded %d matches after cancellation at the first match", tc.pattern, count)
+		}
+	}
+}
+
 func TestSedGNUExtensions(t *testing.T) {
 	ctx := context.Background()
 	workspace, err := vfs.Open(vfs.NewState(), nil)

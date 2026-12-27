@@ -20,6 +20,7 @@ import (
 type sedPattern struct {
 	*lineRegexp
 	literal   []byte
+	anchor    syntax.EmptyOp // optional bare anchor alternative to literal
 	startOnly bool
 	suffix    *regexp.Regexp
 }
@@ -352,14 +353,7 @@ func sedRegexp(value string, dialect posixDialect) (*sedPattern, error) {
 	}
 	pattern.Longest()
 	result := &sedPattern{lineRegexp: pattern, suffix: pattern.re}
-	// Prog.Prefix stops at anchors, while Regexp.LiteralPrefix can
-	// report a complete prefix for ^x$. ASCII has identical offsets
-	// in the original input and both locale encodings.
-	if pattern.re.NumSubexp() == 0 {
-		if literal, complete := pattern.prog.Prefix(); complete && literal != "" && utf8.RuneCountInString(literal) == len(literal) {
-			result.literal = []byte(literal)
-		}
-	}
+	result.literal, result.anchor = sedLiteral(pattern)
 	// A suffix has the same end as the pattern space, but a different
 	// beginning. For alternatives that inspect their left context, match
 	// one preceding character too. Its noncapturing dot leaves all user
@@ -379,6 +373,40 @@ func sedRegexp(value string, dialect posixDialect) (*sedPattern, error) {
 		}
 	}
 	return result, nil
+}
+
+// sedLiteral recognizes an ASCII literal, optionally paired with a bare
+// ^ or $ in byte mode. Prog.Prefix stops at anchors, unlike LiteralPrefix
+// which can report a complete prefix for ^x$.
+func sedLiteral(pattern *lineRegexp) ([]byte, syntax.EmptyOp) {
+	if pattern.prog == nil || pattern.re.NumSubexp() != 0 {
+		return nil, 0
+	}
+	prog := *pattern.prog // change only the local start instruction
+	var anchor syntax.EmptyOp
+	if alt := prog.Inst[prog.Start]; alt.Op == syntax.InstAlt {
+		if !pattern.byteMode {
+			return nil, 0
+		}
+		boundary, other := alt.Out, alt.Arg
+		if prog.Inst[boundary].Op != syntax.InstEmptyWidth {
+			boundary, other = other, boundary
+		}
+		inst := prog.Inst[boundary]
+		if inst.Op != syntax.InstEmptyWidth || prog.Inst[inst.Out].Op != syntax.InstMatch {
+			return nil, 0
+		}
+		anchor = syntax.EmptyOp(inst.Arg)
+		if anchor != syntax.EmptyBeginText && anchor != syntax.EmptyEndText {
+			return nil, 0
+		}
+		prog.Start = int(other)
+	}
+	literal, complete := prog.Prefix()
+	if !complete || literal == "" || utf8.RuneCountInString(literal) != len(literal) {
+		return nil, 0
+	}
+	return []byte(literal), anchor
 }
 
 // GNU sed can advance one byte after an empty match, even inside a UTF-8
@@ -759,13 +787,21 @@ func (p *sedPattern) matches(ctx context.Context, line []byte, captures bool) it
 			return
 		}
 		var match [2]int
-		for pos, count := 0, 0; pos < len(line); count++ {
-			if count%1024 == 0 && ctx.Err() != nil {
+		pos := 0
+		// At offset zero the nonempty literal wins over ^ in either order.
+		if p.anchor == syntax.EmptyBeginText && !bytes.HasPrefix(line, p.literal) {
+			if ctx.Err() != nil || !yield(match[:]) {
+				return
+			}
+			pos++
+		}
+		for count := 0; pos < len(line); count++ {
+			if (p.anchor != 0 || count%1024 == 0) && ctx.Err() != nil {
 				return
 			}
 			index := bytes.Index(line[pos:], p.literal)
 			if index < 0 {
-				return
+				break
 			}
 			match[0] = pos + index
 			pos = match[0] + len(p.literal)
@@ -773,6 +809,11 @@ func (p *sedPattern) matches(ctx context.Context, line []byte, captures bool) it
 			if !yield(match[:]) {
 				return
 			}
+		}
+		// A trailing literal suppresses the adjacent empty end match.
+		if p.anchor == syntax.EmptyEndText && (len(line) == 0 || pos < len(line)) && ctx.Err() == nil {
+			match[0], match[1] = len(line), len(line)
+			yield(match[:])
 		}
 	}
 }
