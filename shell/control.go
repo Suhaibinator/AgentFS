@@ -23,6 +23,8 @@ type stepBudget struct {
 	// budget is the one object every shell of a script shares.
 	running *stage
 	stages  int
+	// Subshells and pipeline stages take turns using this script's globs.
+	casePatterns map[casePatternKey]*shellPattern
 }
 
 func (b *stepBudget) ioContext() context.Context {
@@ -196,7 +198,7 @@ func isLimitError(err error) bool {
 func (r *runner) expansion(call *Call) expansion {
 	return expansion{
 		fs: r.fsys, status: call.status, nounset: r.nounset, positionals: r.positionals, localPWD: r.localPWD,
-		step: r.budget.take,
+		budget: r.budget,
 		substitute: func(ctx context.Context, body []pipeline, status int, assigned map[string]string) (string, int, error) {
 			if err := r.budget.take(ctx); err != nil {
 				return "", 1, err

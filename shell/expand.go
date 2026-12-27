@@ -37,7 +37,7 @@ type expansion struct {
 	assigned           map[string]string
 	positionals        []string
 	substitute         func(context.Context, []pipeline, int, map[string]string) (string, int, error)
-	step               func(context.Context) error
+	budget             *stepBudget
 	didSubstitute      bool
 	substitutionStatus int
 }
