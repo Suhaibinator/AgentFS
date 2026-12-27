@@ -34,6 +34,7 @@ type findEntry struct {
 	walker *findWalker
 
 	statted  bool
+	reported bool
 	size     uint64
 	sizeErr  error
 	modified time.Time
@@ -388,16 +389,32 @@ func (e *findEntry) stat() {
 	}
 }
 
+// A failed stat makes this test false and the command unsuccessful. The
+// remaining expression (in particular -o) can still run for this entry.
+func (e *findEntry) test(match bool, err error) (bool, error) {
+	if err == nil {
+		return match, nil
+	}
+	if _, ok := errors.AsType[*fs.PathError](err); !ok || isLimitError(err) || isContextInterruption(err) {
+		return false, err
+	}
+	if e.reported {
+		return false, nil
+	}
+	e.reported = true
+	return false, e.walker.pathError(e.ctx, e.target, err)
+}
+
 func findEmpty(e *findEntry) (bool, error) {
 	if e.node.Mode.IsDir() {
 		children, err := e.walker.parser.call.FS.ReadDir(e.ctx, e.target)
-		return err == nil && len(children) == 0, err
+		return e.test(len(children) == 0, err)
 	}
 	if !e.node.Mode.IsRegular() {
 		return false, nil
 	}
 	e.stat()
-	return e.sizeErr == nil && e.size == 0, e.sizeErr
+	return e.test(e.size == 0, e.sizeErr)
 }
 
 func findSize(value string) (findExpression, error) {
@@ -420,7 +437,7 @@ func findSize(value string) (findExpression, error) {
 	return func(e *findEntry) (bool, error) {
 		e.stat()
 		if e.sizeErr != nil {
-			return false, e.sizeErr
+			return e.test(false, e.sizeErr)
 		}
 		size := (e.size + unit - 1) / unit
 		switch comparison {
@@ -441,7 +458,7 @@ type findNewer struct {
 
 func (n *findNewer) matches(e *findEntry) (bool, error) {
 	e.stat()
-	return e.modified.After(n.referenceTime), e.timeErr
+	return e.test(e.modified.After(n.referenceTime), e.timeErr)
 }
 
 func findDelete(e *findEntry) (bool, error) {
@@ -491,9 +508,6 @@ func (w *findWalker) walk(ctx context.Context, target string, node scm.Entry, de
 		}
 		match, err := w.expr(e)
 		if err != nil {
-			if _, ok := errors.AsType[*fs.PathError](err); ok {
-				return w.pathError(ctx, target, err)
-			}
 			return err
 		}
 		if match && !p.explicitAction {

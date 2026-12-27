@@ -29,6 +29,10 @@ func TestLinuxCacheFindUtilities(t *testing.T) {
 		"mkdir d; touch d/z; find d -type f -empty -exec cp a.txt {} \\; -size 0c -print",
 		"mkdir d; touch d/z; find d -type f -size 0c -delete -empty -print",
 		"mkdir d; touch d/z; find d -type f -exec rm {} \\; -size 0c -print",
+		"mkdir d; touch d/z; find d -mindepth 1 -delete -size 0c -o -exec touch marker \\;",
+		"mkdir d; touch d/z; find d -mindepth 1 -delete -empty -o -print",
+		"mkdir d; touch d/z; find d -mindepth 1 -delete -newer d -o -print",
+		"mkdir d; touch d/z; find d -mindepth 1 -delete -size 0c -o -empty -o -print",
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
