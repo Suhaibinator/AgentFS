@@ -1057,12 +1057,16 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 	}
 	invalidAt := 0
 	nested := 0
+	var matched bracketMatch
 	member := func(rangeEnd bool) (rune, bool, error) {
 		if i >= len(p) {
 			return 0, false, errUnmatchedBracket
 		}
 		if p[i] == '[' && i+1 < len(p) && strings.IndexByte(":=.", p[i+1]) >= 0 {
 			kind := p[i+1]
+			if dialect.shellGlob && !negated {
+				matched.nested(p, i, class.Len(), rangeEnd, dialect.fnmatch)
+			}
 			// Only a collating symbol can serve as a glob range
 			// endpoint. Other forms start with a literal '[' here.
 			if dialect.gitWildmatch && kind != ':' || dialect.shellGlob && rangeEnd && kind != '.' {
@@ -1085,9 +1089,16 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				// After a failed equivalence test Bash reads the next
 				// character as another member, even a closing bracket.
 				// A negated expression must take this path to match.
-				if negated && !dialect.fnmatch && i < len(p) && p[i] == ']' {
-					class.WriteString(`\x{5D}`)
-					i++
+				if !dialect.fnmatch && i < len(p) && p[i] == ']' {
+					rest := p[i+1:]
+					end := strings.IndexAny(rest, "[]\\")
+					if negated || matched.offset == 0 && end >= 0 && rest[end] == ']' {
+						if !negated {
+							matched.offset, matched.resume = class.Len(), i+1
+						}
+						class.WriteString(`\x{5D}`)
+						i++
+					}
 				}
 				return 0, false, nil
 			}
@@ -1186,6 +1197,10 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				return `[^\s\S]`, i + 1, nil
 			}
 			class.WriteByte(']')
+			if matched.offset != 0 {
+				expression, next := matched.pattern(p, class.String(), i+1)
+				return expression, next, nil
+			}
 			return foldPOSIXBracket(class.String(), dialect), i + 1, nil
 		}
 		collating := dialect.shellGlob && strings.HasPrefix(p[i:], "[.")

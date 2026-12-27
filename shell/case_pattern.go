@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -108,6 +109,97 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 	}
 	re.WriteString(`\z`)
 	return regexp.Compile(re.String())
+}
+
+// A successful bracket match skips later members. Bash and fnmatch
+// can resume at a different ']' on this path than when reading members.
+// Keep both endings when a nested bracket makes that distinction visible.
+type bracketMatch struct {
+	offset int // expression length before the nested member
+	resume int // next pattern byte after a match, -1 for no match
+}
+
+func (m *bracketMatch) nested(p string, i, offset int, rangeEnd, fnmatch bool) {
+	if m.offset != 0 || offset <= 1 {
+		return
+	}
+	kind := p[i+1]
+	value, n := utf8.DecodeRuneInString(p[i+2:])
+	end := i + 2 + n
+	switch {
+	case kind == '=' && fnmatch:
+		// fnmatch validates even a skipped equivalence member.
+		if !strings.HasPrefix(p[end:], "=]") {
+			m.offset, m.resume = offset, -1
+		} else if rangeEnd {
+			m.offset, m.resume = offset, end+2
+		}
+	case !fnmatch && !rangeEnd && kind == '=' && strings.HasPrefix(p[end:], "=]") && (value == '[' || value == ']'):
+		// A literal bracket is a delimiter during the skip scan.
+		m.offset, m.resume = offset, end
+		if value == '[' {
+			m.resume += 2
+		}
+	case !fnmatch && kind == '.' && value == '[' && strings.HasPrefix(p[end:], ".]"):
+		// A nested collating opener needs an additional closing bracket.
+		rest := p[end+2:]
+		if k := strings.IndexAny(rest, "[]"); k < 0 || rest[k] == ']' {
+			m.offset, m.resume = offset, -1
+		}
+	case rangeEnd && kind == ':' || kind == '=' && (rangeEnd || !strings.HasPrefix(p[end:], "=]")):
+		// Normal parsing treats the opener literally. The skip scan
+		// steps past the paired delimiters and seeks the outer ']'.
+		close := strings.IndexAny(p[i+2:], "[]")
+		if close > 0 && p[i+close+1] == kind && p[i+close+2] == ']' {
+			m.offset, m.resume = offset, i+close+3
+		}
+	}
+}
+
+func (m bracketMatch) pattern(p string, class string, next int) (string, int) {
+	if m.resume == next {
+		// Member parsing stopped at the inner ']' but the skip scan
+		// treats the next ']' as the end of this bracket.
+		k := strings.IndexAny(p[next:], "[]")
+		if k < 0 || p[next+k] != ']' {
+			return class, next
+		}
+		m.resume = next + k + 1
+	}
+	early := class[:m.offset] + "]"
+	late := bracketDifference(class, early)
+	if m.resume < 0 {
+		return late, next
+	}
+	end := max(next, m.resume)
+	if strings.ContainsAny(p[min(next, m.resume):end], "[\\") {
+		return class, next
+	}
+	suffix := func(at int) string {
+		text := regexp.QuoteMeta(p[at:end])
+		text = strings.ReplaceAll(text, `\*`, ".*")
+		return strings.ReplaceAll(text, `\?`, ".")
+	}
+	return "(?:" + early + suffix(m.resume) + "|" + late + suffix(next) + ")", end
+}
+
+// A character that already matched cannot backtrack into a second
+// interpretation if its suffix fails. Subtract early from all by negating
+// the union of early and the complement of all.
+func bracketDifference(all, early string) string {
+	outside, err := syntax.Parse("[^"+all[1:], syntax.Perl)
+	if err != nil {
+		return `[^\s\S]`
+	}
+	switch outside.Op {
+	case syntax.OpCharClass:
+		ranges := bracketWithout(outside.Rune, false)
+		return "[^" + early[1:len(early)-1] + ranges[1:]
+	case syntax.OpLiteral:
+		return "[^" + early[1:len(early)-1] + regexp.QuoteMeta(string(outside.Rune)) + "]"
+	default:
+		return `[^\s\S]`
+	}
 }
 
 // Bash accepts word and ascii in addition to the POSIX class names.

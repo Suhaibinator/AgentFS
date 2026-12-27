@@ -185,6 +185,9 @@ func TestLinuxCacheBashPatterns(t *testing.T) {
 			`touch xé.txt x中.txt; printf '<%s>\n' x*?.txt x*??.txt x*???.txt x*????.txt`,
 			`case é in ?) echo one;; ??) echo two;; esac; [[ é == ? ]]; echo "$?"`,
 			`case é in [[=é=]]) echo matched;; *) echo missed;; esac; [[ é == [[.é.]] ]]`,
+			`for p in '[X[=[=]z]' '[X[=]=]z]' '[X[.[.]z]' '[X[=é=]z]'; do for x in X Xz] X=]z] z '[' ']' '=z]' é; do case "$x" in $p) printf '<%s:%s>' "$p" "$x";; esac; done; done`,
+			`for p in '[X[=a=]]a]' '[X[=a=]]b]' '[X[=ab=]*.]' '[X[=[=]*.]' '[Xb-[=[=]]'; do for x in X X. X] Xa] Xb] a aa] b xb] '[' ']' z.; do [[ $x == $p ]] && printf '<%s:%s>' "$p" "$x"; done; done`,
+			`touch 'Xz]' 'X' '=z]' 'z' 'é'; p='[X[=é=]z]'; printf '<%s>' $p`,
 			`touch xé.txt xA.txt x界.txt x1.txt x_.txt; printf '<%s>\n' x[[:alpha:]].txt x[![:ascii:]].txt x[[:word:]].txt`,
 			`for x in é É 界 _ 1; do case $x in [[:upper:]]) echo upper;; [[:lower:]]) echo lower;; [[:alnum:]]) echo alnum;; *) echo other;; esac; done`,
 			"for x in '\u3000' '\u00a0' '\u2028' '\u0085' '，' '🌈' é 3; do " +
