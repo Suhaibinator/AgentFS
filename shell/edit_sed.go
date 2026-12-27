@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -22,12 +23,12 @@ type sedAddress struct {
 	expression bool
 }
 
-func (address sedAddress) matches(line []byte, number int, last bool, previous **lineRegexp) (bool, error) {
+func (address sedAddress) matches(line []byte, number int, last func() (bool, error), previous **lineRegexp) (bool, error) {
 	switch {
 	case address.line > 0:
 		return address.line == number, nil
 	case address.last:
-		return last, nil
+		return last()
 	case address.expression:
 		pattern, err := resolveSedRegexp(address.pattern, previous)
 		if err != nil {
@@ -408,11 +409,11 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 	lineNumber := 0
 	missingNewline := false
 	var previous *lineRegexp
-	process := func(raw string, last bool) error {
+	process := func(raw string, last func() (bool, error)) error {
 		lineNumber++
 		line := []byte(strings.TrimSuffix(raw, "\n"))
 		ending := ""
-		if !last || strings.HasSuffix(raw, "\n") {
+		if strings.HasSuffix(raw, "\n") {
 			ending = "\n"
 		}
 		// GNU sed ends each output of an unterminated last line with a
@@ -442,7 +443,11 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 				case end.line > 0:
 					ranges[j] = lineNumber < end.line
 				case end.last:
-					ranges[j] = !last
+					done, err := last()
+					if err != nil {
+						return err
+					}
+					ranges[j] = !done
 				default:
 					ranges[j] = true
 					if inRange {
@@ -485,29 +490,10 @@ func runSed(ctx context.Context, c *Call, paths []string, operations []sedOperat
 		return nil
 	}
 
-	// Keep one input line pending so $ works across empty files and boundaries.
-	var pending string
-	err := sedInputs(ctx, c, paths, func(r io.Reader) error {
-		return textLines(ctx, r, func(line string) error {
-			if pending != "" {
-				if err := process(pending, false); err != nil {
-					return err
-				}
-			}
-			pending = line
-			return nil
-		})
-	})
-	if _, operandFailure := errors.AsType[exitError](err); err != nil && !operandFailure || pending == "" {
-		return err
-	}
-	if processErr := process(pending, true); processErr != nil {
-		return processErr
-	}
-	return err
+	return sedInputs(ctx, c, paths, process)
 }
 
-func sedInputs(ctx context.Context, c *Call, paths []string, read func(io.Reader) error) error {
+func sedInputs(ctx context.Context, c *Call, paths []string, process func(string, func() (bool, error)) error) error {
 	if len(paths) == 0 {
 		paths = []string{"-"}
 	}
@@ -515,37 +501,74 @@ func sedInputs(ctx context.Context, c *Call, paths []string, read func(io.Reader
 	if stdin == nil {
 		stdin = strings.NewReader("")
 	}
+	var input *bufio.Reader
+	var name string
 	var status error
-	for _, name := range paths {
-		if err := ctx.Err(); err != nil {
+	// Advance to the next available byte, crossing empty operands. GNU
+	// sed treats a directory as empty when evaluating $, but a normal
+	// attempt to read the same operand fails.
+	advance := func(lookahead bool) error {
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if input != nil {
+				_, err := input.Peek(1)
+				if err == nil {
+					return nil
+				}
+				input = nil
+				if errors.Is(err, syscall.EISDIR) {
+					if !lookahead {
+						return sedInputError(c, fmt.Errorf("read error on %s: Is a directory", name), 4)
+					}
+				} else if err != io.EOF {
+					return err
+				}
+			}
+			if len(paths) == 0 {
+				return nil
+			}
+			name, paths = paths[0], paths[1:]
+			if name == "-" {
+				name, input = "stdin", bufio.NewReader(stdin)
+				continue
+			}
+			data, err := c.FS.ReadFile(ctx, name)
+			switch {
+			case err == nil:
+				input = bufio.NewReader(bytes.NewReader(data))
+			case errors.Is(err, syscall.EISDIR):
+				input = bufio.NewReader(directoryInput{})
+			default:
+				if err := sedReadError(c, err); err != Exit(2) {
+					return err
+				}
+				status = Exit(2)
+			}
+		}
+	}
+	last := func() (bool, error) {
+		err := advance(true)
+		return input == nil, err
+	}
+	for {
+		if err := advance(false); err != nil {
 			return err
 		}
-		if name == "-" {
-			if err := read(stdin); err != nil {
-				if errors.Is(err, syscall.EISDIR) {
-					return sedInputError(c, errors.New("read error on stdin: Is a directory"), 4)
-				}
-				return err
-			}
-			continue
+		if input == nil {
+			return status
 		}
-
-		data, err := c.FS.ReadFile(ctx, name)
-		if err == nil {
-			if err := read(bytes.NewReader(data)); err != nil {
-				return err
-			}
-			continue
+		line, err := input.ReadString('\n')
+		if err == io.EOF {
+			input = nil
+		} else if err != nil {
+			return err
 		}
-		if errors.Is(err, syscall.EISDIR) {
-			return sedInputError(c, fmt.Errorf("read error on %s: Is a directory", name), 4)
+		if err := process(line, last); err != nil {
+			return err
 		}
-		if readErr := sedReadError(c, err); readErr != Exit(2) {
-			return readErr
-		}
-		status = Exit(2)
 	}
-	return status
 }
 
 func sedReadError(c *Call, err error) error {

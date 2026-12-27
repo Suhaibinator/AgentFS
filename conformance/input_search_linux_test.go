@@ -40,6 +40,14 @@ func TestLinuxCacheSedDirectoryInput(t *testing.T) {
 		"sed -n p b.txt - <dir",
 		"sed -n p - - <dir",
 		"sed -n p a.txt dir",
+		"sed -n '$p' - a.txt <dir",
+		"sed -n '$p' a.txt - b.txt <dir",
+		"sed -n '$p' a.txt empty - <dir",
+		"sed -n '1,$p' a.txt - b.txt <dir",
+		"sed -n '4,$p' a.txt - <dir",
+		"sed -n '3d;$p' a.txt - <dir",
+		"sed -n '$p' a.txt dir b.txt",
+		"sed -n '2p' b.txt a.txt",
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, script: script})
