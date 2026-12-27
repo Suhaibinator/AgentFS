@@ -52,16 +52,32 @@ func (c *Call) editPathError(action, name string, err error) error {
 	return fmt.Errorf("%s %s: %s", action, c.quotePath(name), reason)
 }
 
+// C.UTF-8 includes space separators, format characters and private-use
+// characters in [:print:]. An invalid byte decodes as a one-byte RuneError.
+func printablePathRune(r rune, size int, wide bool) bool {
+	if r < utf8.RuneSelf {
+		return r >= ' ' && r <= '~'
+	}
+	return wide && size > 1 && (unicode.IsGraphic(r) || unicode.In(r, unicode.Cf, unicode.Co))
+}
+
+func printablePath(name string, wide bool) bool {
+	for len(name) > 0 {
+		r, n := utf8.DecodeRuneInString(name)
+		if !printablePathRune(r, n, wide) {
+			return false
+		}
+		name = name[n:]
+	}
+	return true
+}
+
 // Some coreutils diagnostics omit quotes for a simple shell word.
 func (c *Call) quoteOperand(name string) string {
-	if name == "" || name == "{" || name == "}" || name[0] == '#' || name[0] == '~' || strings.ContainsAny(name, "!:^=|&;()<>*?['$`\"\\") {
-		return c.quotePath(name)
-	}
 	wide := c.FS != nil && usesUTF8Locale(c.FS.State.Env)
-	for _, r := range name {
-		if r <= ' ' || r > '~' && (!wide || !unicode.IsPrint(r) || r == utf8.RuneError) {
-			return c.quotePath(name)
-		}
+	if name == "" || name == "{" || name == "}" || name[0] == '#' || name[0] == '~' ||
+		strings.ContainsAny(name, " !:^=|&;()<>*?['$`\"\\") || !printablePath(name, wide) {
+		return c.quotePath(name)
 	}
 	return name
 }
@@ -70,11 +86,7 @@ func (c *Call) quoteOperand(name string) string {
 // outside the current character set use shell escapes in diagnostics.
 func (c *Call) quotePath(name string) string {
 	wide := c.FS != nil && usesUTF8Locale(c.FS.State.Env)
-	printable := func(r rune) bool {
-		return r >= ' ' && r <= '~' || wide && unicode.IsPrint(r)
-	}
-	if strings.Contains(name, "'") && !strings.ContainsAny(name, "!\"$`\\") &&
-		strings.IndexFunc(name, func(r rune) bool { return !printable(r) }) == -1 {
+	if strings.Contains(name, "'") && !strings.ContainsAny(name, "!\"$`\\") && printablePath(name, wide) {
 		return "\"" + name + "\""
 	}
 	var text strings.Builder
@@ -85,7 +97,7 @@ func (c *Call) quotePath(name string) string {
 		if r == '\'' {
 			text.WriteString("'\\''")
 			escaped = false
-		} else if printable(r) && (r != utf8.RuneError || n > 1) {
+		} else if printablePathRune(r, n, wide) {
 			if escaped {
 				text.WriteString("''")
 			}

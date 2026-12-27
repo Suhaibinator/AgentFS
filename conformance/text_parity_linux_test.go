@@ -21,6 +21,22 @@ func TestLinuxCacheTextOperandErrors(t *testing.T) {
 	runOracle(t, oracleCase{linuxMatrix: true, utf8: true, script: "cat é; wc é; head é"})
 }
 
+func TestLinuxCachePrintableOperands(t *testing.T) {
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			"cat '👩‍💻.txt' 'no\u00a0break' 'wide\u3000space' 'private\ue000' 'valid\ufffd'",
+			"head '👩‍💻.txt' \"isn'\u200dt\" 'no\u00a0break' 'line\u2028break'",
+			// The VFS rejects invalid UTF-8 paths. Compare the quoted
+			// operands separately from the OS-specific error reason.
+			`bad=$(printf '\377'); cat "bad${bad}byte" "isn'${bad}t" 2>&1 | cut -d: -f2`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, utf8: utf8, script: script})
+			})
+		}
+	}
+}
+
 func TestLinuxCacheLocaleClasses(t *testing.T) {
 	for _, script := range []string{
 		"grep -n '^[[:space:]]$' spaces",
