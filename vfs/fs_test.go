@@ -204,11 +204,11 @@ func TestBaseTreeStatUsesOnlyRemoteLeafIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := mountPath + "/dir/file"
-	if err := w.WriteFile(ctx, name, []byte("local")); err != nil {
+	if err := w.WriteFileMode(ctx, name, []byte("local"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	e, err := w.BaseTreeStat(ctx, name)
-	if err != nil || e.Name != "file" || e.OID != "remote" || !slices.Equal(p.dirs, []string{"dir"}) || len(source.files) != 0 {
+	if err != nil || e.Name != "file" || e.Mode != 0o644 || e.OID != "remote" || !slices.Equal(p.dirs, []string{"dir"}) || len(source.files) != 0 {
 		t.Fatalf("remote stat = %v, %v, tree lookups %q, file reads %q", e, err, p.dirs, source.files)
 	}
 	p.err = errors.New("provider details")
@@ -224,10 +224,46 @@ func TestBaseTreeStatUsesOnlyRemoteLeafIDs(t *testing.T) {
 	}
 	w.State.Pending[mountPath] = []vfs.LocalCommit{{ID: "local", Changes: w.State.Overlay}}
 	for _, path := range []string{name, mountPath, vfs.NullDevice} {
+		want, err := w.BaseStat(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
 		e, err := w.BaseTreeStat(ctx, path)
-		if err != nil || e.Name == "" || e.OID != "" {
+		if err != nil || e.Entry() != want || e.OID != "" {
 			t.Errorf("local stat %q = %v, %v", path, e, err)
 		}
+	}
+}
+
+func TestBaseTreeStatOmitsDirectoryIDs(t *testing.T) {
+	ctx := t.Context()
+	w, _, source := openWorkspace(t, map[string][]byte{"dir/a": []byte("a"), "dir/b": []byte("b")})
+	w, err := vfs.Open(w.State, map[string]scm.Provider{"test": &treeStatProvider{Provider: source}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const dir = mountPath + "/dir"
+	check := func() {
+		t.Helper()
+		e, err := w.BaseTreeStat(ctx, dir)
+		if err != nil || !e.Mode.IsDir() || e.Name != "dir" || e.OID != "" {
+			t.Fatalf("directory stat = %v, %v", e, err)
+		}
+	}
+	check()
+	// The directory still resolves remotely after a local child deletion.
+	w.State.Pending[mountPath] = []vfs.LocalCommit{{ID: "local", Changes: map[string]vfs.Node{
+		dir + "/a": {Kind: vfs.Delete},
+	}}}
+	if entries, err := w.BaseDir(ctx, dir); err != nil || len(entries) != 1 || entries[0].Name != "b" {
+		t.Fatalf("directory after deletion = %v, %v", entries, err)
+	}
+	check()
+	if _, err := w.BaseTreeStat(ctx, dir+"/a"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("deleted child: %v", err)
+	}
+	if e, err := w.BaseTreeStat(ctx, dir+"/b"); err != nil || e.OID != "remote" {
+		t.Errorf("unchanged child = %v, %v", e, err)
 	}
 }
 

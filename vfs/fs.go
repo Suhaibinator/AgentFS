@@ -301,13 +301,18 @@ func (f *FS) BaseStat(ctx context.Context, p string) (scm.Entry, error) {
 	return f.stat(ctx, p, false, nil)
 }
 
-// BaseTreeStat is BaseStat with the provider's Git object ID when known.
-// Local and synthesized entries have no provider object ID.
+// BaseTreeStat is BaseStat with the provider's Git object ID for remote
+// non-directory entries when known. Local and synthesized entries have no
+// provider ID. Directory IDs are omitted because unpublished changes can
+// modify a directory's contents without replacing the directory itself.
 func (f *FS) BaseTreeStat(ctx context.Context, p string) (scm.TreeEntry, error) {
 	var oid string
 	e, err := f.stat(ctx, p, false, &oid)
 	if err != nil {
 		return scm.TreeEntry{}, err
+	}
+	if e.Mode.IsDir() {
+		oid = ""
 	}
 	return scm.TreeEntry{Name: e.Name, Mode: e.Mode, OID: oid}, nil
 }
