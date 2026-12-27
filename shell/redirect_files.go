@@ -148,51 +148,77 @@ func (files openFiles) replace(path string, data []byte) {
 	}
 }
 
-// transferFiles records which open files survive a move, an unlink (empty
-// target), or an in-place write (source == target). A move displaces the
-// previous target. Stage these changes until the whole edit succeeds.
+// Stage changes until the whole edit succeeds. An open descriptor retains
+// the most recent in-place write even if a later patch step unlinks it.
+type fileTransfer struct {
+	target string // empty once detached from the directory entry
+	ref    string // last overwrite, independent of the final target name
+}
+
+func (c *Call) overwriteFile(ctx context.Context, name string, data []byte) error {
+	if err := c.FS.WriteFile(ctx, name, data); err != nil {
+		return err
+	}
+	if c.fileTransfers == nil {
+		return nil
+	}
+	path := c.FS.Abs(name)
+	file := c.shell.files[path]
+	if change, ok := c.fileTransfers[file]; file == nil || ok && change.target != path {
+		return nil
+	}
+	c.fileTransfers[file] = fileTransfer{target: path, ref: c.FS.State.Overlay[path].Ref}
+	return nil
+}
+
+// A move displaces any previous target. Moving across filesystems copies
+// and unlinks the source, leaving its descriptors detached.
 func (c *Call) transferFiles(source, target string) {
 	if c.fileTransfers == nil {
 		return
 	}
 	for name, file := range c.shell.files {
-		if moved, ok := c.fileTransfers[file]; ok {
-			name = moved
+		change, ok := c.fileTransfers[file]
+		if ok {
+			name = change.target
 		}
 		switch name {
 		case source:
-			if target == "" || c.sameMount(source, target) {
-				c.fileTransfers[file] = target
-			} else {
-				// Moving across filesystems copies and unlinks the source.
-				c.fileTransfers[file] = ""
+			change.target = target
+			if target != "" && !c.sameMount(source, target) {
+				change.target = ""
 			}
 		case target:
-			c.fileTransfers[file] = ""
+			change.target = ""
+		default:
+			continue
 		}
+		c.fileTransfers[file] = change
 	}
 }
 
 func (c *Call) commitFileTransfers(before, after *vfs.State) {
 	files := c.shell.files
 	for name, file := range files {
-		target, transferred := c.fileTransfers[file]
+		change, transferred := c.fileTransfers[file]
 		if !transferred && before.Overlay[name] == after.Overlay[name] && before.Modified[name] == after.Modified[name] {
 			continue
 		}
-		if name == target {
-			files.replace(name, after.Blobs[after.Overlay[name].Ref])
+		if change.ref != "" {
+			files.replace(name, after.Blobs[change.ref])
+		}
+		if name == change.target {
 			continue
 		}
 		// Other atomic edits (including rm and sed -i) remove or replace
 		// the directory entry. Retain open bytes, detached from the name.
 		delete(files, name)
-		file.path = target
+		file.path = change.target
 	}
 	// Install new names only after removing all displaced destinations.
-	for file, target := range c.fileTransfers {
-		if target != "" {
-			files[target] = file
+	for file, change := range c.fileTransfers {
+		if change.target != "" {
+			files[change.target] = file
 		}
 	}
 }

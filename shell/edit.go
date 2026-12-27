@@ -34,7 +34,7 @@ func atomicEdit(c *Call, edit func() error) error {
 	c.FS = &staged
 	defer func() { c.FS = original }()
 	if c.shell != nil && len(c.shell.files) != 0 {
-		c.fileTransfers = make(map[*redirectFile]string)
+		c.fileTransfers = make(map[*redirectFile]fileTransfer)
 		defer func() { c.fileTransfers = nil }()
 		// Once an operand has replaced a path, subsequent operands
 		// must read the staged contents, even if an old writer is open.
@@ -418,8 +418,7 @@ func (o copyOptions) copyEntry(ctx context.Context, c *Call, name, display, targ
 			// the destination's mode, even with -f. Only an unsuccessful
 			// open causes -f to unlink and recreate the entry.
 			if !existing.Mode.IsRegular() || existing.Mode.Perm()&0200 != 0 {
-				c.transferFiles(target, target)
-				return c.FS.WriteFile(ctx, target, data)
+				return c.overwriteFile(ctx, target, data)
 			}
 			if !o.force {
 				return c.editPathError("cannot create regular file", display, fs.ErrPermission)

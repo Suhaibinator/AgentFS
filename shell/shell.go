@@ -40,7 +40,7 @@ type Call struct {
 	compoundStatus       bool    // a body evaluated errexit for its own commands
 	ignoreErrexit        bool    // the command runs where errexit is ignored
 	temporaryAssignments map[string]savedVariable
-	fileTransfers        map[*redirectFile]string // staged by atomicEdit
+	fileTransfers        map[*redirectFile]fileTransfer // staged by atomicEdit
 }
 
 // Command implementations must honor context cancellation.

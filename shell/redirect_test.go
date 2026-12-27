@@ -54,6 +54,23 @@ func TestRedirectInputEditRollback(t *testing.T) {
 	}
 }
 
+func TestRedirectPatchRollback(t *testing.T) {
+	fsys := syntaxWorkspace(t)
+	const script = `echo one >f
+{ apply_patch '*** Begin Patch
+*** Update File: f
+@@
+-one
++two
+*** Delete File: f
+*** Delete File: missing
+*** End Patch' || cat; echo next >f; cat f; } <f`
+	status, out, stderr := runScript(t, fsys, script)
+	if status != 0 || out != "one\nnext\n" || stderr == "" {
+		t.Errorf("status %d, stdout %q, stderr %q", status, out, stderr)
+	}
+}
+
 func TestRedirectInputMoveToScratch(t *testing.T) {
 	fsys, _, _ := gitFixture(t)
 	status, out, stderr := runScript(t, fsys, "{ mv file.txt /scratch; echo new >/scratch; cat; } <file.txt")

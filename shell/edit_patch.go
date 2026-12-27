@@ -113,11 +113,7 @@ func applyPatchFile(ctx context.Context, c *Call, header string, lines []string)
 			return err
 		}
 		if move == "" {
-			// A plain update overwrites the open file. A deletion or move
-			// in this same patch may still detach it before commit.
-			target := c.FS.Abs(name)
-			c.transferFiles(target, target)
-			return c.FS.WriteFile(ctx, name, []byte(updated))
+			return c.overwriteFile(ctx, name, []byte(updated))
 		}
 		entry, err := c.FS.Stat(ctx, name)
 		if err != nil {
