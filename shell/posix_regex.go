@@ -600,6 +600,9 @@ type posixDialect struct {
 	fnmatch             bool
 	gitWildmatch        bool
 	warning             func(string)
+	// Ranges and named classes can simplify to the same program as a
+	// list of literals. GNU sed needs the distinction for empty matches.
+	noteLocaleBracket func()
 }
 
 var errRegexTrailingBackslash = errors.New("trailing backslash (\\) in regular expression")
@@ -1140,6 +1143,9 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				if !posixClassNames[name] {
 					return 0, false, fmt.Errorf("invalid character class name %q", name)
 				}
+				if dialect.noteLocaleBracket != nil {
+					dialect.noteLocaleBracket()
+				}
 				if translated, ok := unicodePOSIXClasses[name]; ok && dialect.unicodeClasses {
 					class.WriteString(translated)
 				} else {
@@ -1240,6 +1246,9 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				continue
 			}
 			if high >= low {
+				if dialect.noteLocaleBracket != nil {
+					dialect.noteLocaleBracket()
+				}
 				fmt.Fprintf(&class, `\x{%X}-\x{%X}`, low, high)
 				continue
 			}

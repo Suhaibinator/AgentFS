@@ -327,6 +327,8 @@ func sedRegexp(value string, dialect posixDialect) (*lineRegexp, error) {
 		// character, even when the rest of sed runs in a UTF-8 locale.
 		dialect.byteMode, dialect.unicodeClasses = true, false
 	}
+	localeBracket := false
+	dialect.noteLocaleBracket = func() { localeBracket = true }
 	translated, err := translatePOSIX(value, dialect)
 	if err != nil {
 		return nil, err
@@ -335,7 +337,7 @@ func sedRegexp(value string, dialect posixDialect) (*lineRegexp, error) {
 	// space. GNU sed's dot matches them along with other characters.
 	pattern, err := compilePOSIXLineRegexp("(?s)"+translated, dialect.unicodeClasses)
 	if err == nil {
-		if sedLiteralByteMatches(pattern) {
+		if sedLiteralByteMatches(pattern, localeBracket) {
 			pattern.byteMode, pattern.rejectInvalid = true, false
 		}
 		pattern.Longest()
@@ -344,18 +346,18 @@ func sedRegexp(value string, dialect posixDialect) (*lineRegexp, error) {
 }
 
 // GNU sed can advance one byte after an empty match, even inside a UTF-8
-// character. This applies to expressions such as a* made of ASCII literals.
-// Dots, character ranges and word boundaries still need rune positions.
-func sedLiteralByteMatches(pattern *lineRegexp) bool {
+// character. Literal lists such as [ab] allow this, but even a singleton
+// range like [a-a] needs rune positions, as do named classes and dots.
+func sedLiteralByteMatches(pattern *lineRegexp, localeBracket bool) bool {
 	if pattern.byteMode || pattern.hasAssertions || !pattern.re.MatchString("") {
 		return false
 	}
 	for _, inst := range pattern.prog.Inst {
 		switch inst.Op {
-		case syntax.InstRune, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+		case syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
 			return false
-		case syntax.InstRune1:
-			if inst.Rune[0] >= utf8.RuneSelf {
+		case syntax.InstRune, syntax.InstRune1:
+			if localeBracket || len(inst.Rune) > 0 && inst.Rune[len(inst.Rune)-1] >= utf8.RuneSelf {
 				return false
 			}
 		}
