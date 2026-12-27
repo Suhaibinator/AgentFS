@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -448,14 +449,24 @@ func gitSameHead(current, next vfs.Mount) bool {
 		current.Commit == next.Commit && current.Branch == next.Branch
 }
 
-// canKeepIgnored checks an untracked file against the current ignore rules
-// and the target tree.
-func (r gitRepo) canKeepIgnored(ctx context.Context, next vfs.Mount, ignores *gitIgnores, p string) (bool, error) {
-	if ignored, err := ignores.ignored(ctx, p); err != nil || !ignored {
-		return false, err
+// A directory implied by an ignored file or a working directory would
+// disappear when its last child was removed. Record each missing ancestor
+// explicitly, stopping before the first existing target directory.
+type gitSwitchDirs map[string]bool
+
+func (dirs gitSwitchDirs) add(dir, parent string) {
+	for ; dir != parent && !dirs[dir]; dir = path.Dir(dir) {
+		dirs[dir] = true
 	}
-	parent, err := r.switchPathParent(ctx, next, p)
-	return parent != "", err
+}
+
+// ignoredSwitchParent checks an untracked file against the current ignore
+// rules before consulting the target tree.
+func (r gitRepo) ignoredSwitchParent(ctx context.Context, next vfs.Mount, ignores *gitIgnores, p string) (string, error) {
+	if ignored, err := ignores.ignored(ctx, p); err != nil || !ignored {
+		return "", err
+	}
+	return r.switchPathParent(ctx, next, p)
 }
 
 // switchPathParent returns the nearest existing directory above a path
@@ -483,7 +494,7 @@ func (r gitRepo) switchPathParent(ctx context.Context, next vfs.Mount, p string)
 // tracked file. In an explicit same-repository switch we can keep it as a
 // private directory. Host checkouts require it to exist in the target tree.
 // Check the invoking shell and every suspended shell before changing state.
-func (r gitRepo) switchWorkingDirs(ctx context.Context, next vfs.Mount, allowPrivate bool) ([]string, error) {
+func (r gitRepo) switchWorkingDirs(ctx context.Context, next vfs.Mount, allowPrivate bool, private gitSwitchDirs) error {
 	dirs := []string{r.call.FS.State.Cwd}
 	if shell := r.call.shell; shell != nil {
 		for cwd := range shell.savedCwds {
@@ -495,10 +506,9 @@ func (r gitRepo) switchWorkingDirs(ctx context.Context, next vfs.Mount, allowPri
 	if next.Provider != r.mount.Provider {
 		provider = r.call.FS.Provider(next.Provider)
 		if provider == nil {
-			return nil, fmt.Errorf("Git provider %q unavailable", next.Provider)
+			return fmt.Errorf("Git provider %q unavailable", next.Provider)
 		}
 	}
-	var keep []string
 	for _, dir := range slices.Compact(dirs) {
 		// The virtual device directory is independent of a root mount.
 		if dir == r.root || !gitWithin(dir, r.root) || dir == path.Dir(vfs.NullDevice) {
@@ -509,28 +519,24 @@ func (r gitRepo) switchWorkingDirs(ctx context.Context, next vfs.Mount, allowPri
 			continue
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
-			return nil, err
+			return err
 		}
 		if allowPrivate && !gitWithin(dir, path.Dir(vfs.NullDevice)) {
 			parent, err := r.switchPathParent(ctx, next, dir)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if parent != "" {
-				// An implicit parent would disappear when its last
-				// child is removed or moved out of the directory.
-				for p := dir; p != parent; p = path.Dir(p) {
-					keep = append(keep, p)
-				}
+				private.add(dir, parent)
 				continue
 			}
 		}
 		if next.Branch != "" {
-			return nil, fmt.Errorf("branch %q does not contain the current directory %s", next.Branch, dir)
+			return fmt.Errorf("branch %q does not contain the current directory %s", next.Branch, dir)
 		}
-		return nil, fmt.Errorf("commit %s does not contain the current directory %s", gitAbbrev(next.Commit), dir)
+		return fmt.Errorf("commit %s does not contain the current directory %s", gitAbbrev(next.Commit), dir)
 	}
-	return keep, nil
+	return nil
 }
 
 // A checkout replaces changed entries. Descriptors for those entries keep
@@ -591,7 +597,29 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 		ignores = r.ignores()
 	}
 	keep := make(map[string]bool)
+	privateDirs := make(gitSwitchDirs)
 	for _, p := range gitPaths(r.candidates(r.root)) {
+		// A private directory may be empty or no longer be the cwd.
+		// It yields to an incoming tracked entry. A directory replacing
+		// a tracked file must still go through the dirty-file check.
+		if allowPrivate && state.Overlay[p].Kind == vfs.Dir {
+			entry, err := r.call.FS.BaseStat(ctx, p)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				parent, err := r.switchPathParent(ctx, next, p)
+				if err != nil {
+					return err
+				}
+				if parent != "" {
+					privateDirs.add(p, parent)
+				}
+				continue
+			case err != nil:
+				return err
+			case entry.Mode.IsDir():
+				continue
+			}
+		}
 		base, index, work, err := r.files(ctx, p)
 		if err != nil {
 			return err
@@ -599,16 +627,17 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 		if gitChange(base, index) == ' ' && gitChange(index, work) == ' ' {
 			continue
 		}
-		safe := false
+		parent := ""
 		if ignores != nil && !base.found && !index.found && work.found && state.Overlay[p].Kind == vfs.File {
-			safe, err = r.canKeepIgnored(ctx, next, ignores, p)
+			parent, err = r.ignoredSwitchParent(ctx, next, ignores, p)
 			if err != nil {
 				return err
 			}
 		}
-		if !safe {
+		if parent == "" {
 			return fmt.Errorf("checkout would overwrite local changes: %s", r.relative(p))
 		}
+		privateDirs.add(path.Dir(p), parent)
 		// Retain private parent directories and their modification times.
 		for name := p; !keep[name]; name = path.Dir(name) {
 			keep[name] = true
@@ -617,10 +646,10 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 			}
 		}
 	}
-	privateDirs, err := r.switchWorkingDirs(ctx, next, allowPrivate)
-	if err != nil {
+	if err := r.switchWorkingDirs(ctx, next, allowPrivate, privateDirs); err != nil {
 		return err
 	}
+	maps.Copy(keep, privateDirs)
 	replaced, err := r.replacedOpenFiles(ctx, next, keep)
 	if err != nil {
 		return err
@@ -647,8 +676,10 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 			delete(state.Modified, p)
 		}
 	}
-	for _, dir := range privateDirs {
-		state.Overlay[dir] = vfs.Node{Kind: vfs.Dir, Mode: fs.ModeDir | 0755}
+	for dir := range privateDirs {
+		if state.Overlay[dir].Kind != vfs.Dir {
+			state.Overlay[dir] = vfs.Node{Kind: vfs.Dir, Mode: fs.ModeDir | 0755}
+		}
 	}
 	return nil
 }

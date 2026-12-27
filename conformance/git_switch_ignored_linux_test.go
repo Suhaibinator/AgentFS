@@ -121,3 +121,64 @@ func TestLinuxGitSwitchKeepsWorkingDirectoryParents(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxGitSwitchKeepsIgnoredFileParents(t *testing.T) {
+	for _, tc := range []struct{ command, from, target string }{
+		{"switch", ".", "group/build/sub"},
+		{"checkout", "group/build", "sub"},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			g := newGitOracle(t)
+			g.publish("ignore private files", map[string]string{".gitignore": "*.local\n"})
+			local, virtual := g.head()
+			g.branchAt("other", local, virtual)
+			g.publish("add tracked child", map[string]string{"group/build/sub/file": "tracked\n"})
+			g.write("group/build/sub/private.local", "private\n", 0644)
+			g.repository = filepath.Join(g.repository, tc.from)
+			if err := g.virtual.Chdir(g.ctx, tc.from); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{tc.command, "-q", "other"}
+			g.compareSwitch(tc.command, args, args)
+			g.snapshot()
+
+			// The ignored file is the only child left after checkout.
+			// Its directory must survive even if entered after checkout.
+			g.repository = filepath.Join(g.repository, tc.target)
+			if err := g.virtual.Chdir(g.ctx, tc.target); err != nil {
+				t.Fatal(err)
+			}
+			g.remove("private.local")
+			g.snapshot()
+			g.write("note", "saved\n", 0644)
+			g.compare("relative write", gitExact, "status", "--short")
+			if _, ok := g.virtual.State.Overlay["/repo/group"]; ok {
+				t.Fatal("checkout covered an existing target directory")
+			}
+		})
+	}
+}
+
+func TestLinuxGitSwitchKeepsPrivateDirectories(t *testing.T) {
+	g := newGitOracle(t)
+	local, virtual := g.head()
+	g.branchAt("other", local, virtual)
+	g.branchAt("third", local, virtual)
+	g.publish("add tracked child", map[string]string{"new/sub/file": "tracked\n"})
+	g.mkdir("empty/sub")
+	root := g.repository
+	g.repository = filepath.Join(root, "new/sub")
+	g.shell("cd new/sub")
+	args := []string{"switch", "-q", "other"}
+	g.compareSwitch("leave empty cwd", args, args)
+	g.snapshot()
+	g.repository = root
+	g.shell("cd ../..")
+	args = []string{"checkout", "-q", "third"}
+	g.compareSwitch("leave private directories", args, args)
+	g.snapshot()
+	for _, dir := range []string{"empty/sub", "new/sub"} {
+		g.write(dir+"/note", "saved\n", 0644)
+	}
+	g.compare("relative writes", gitExact, "status", "--short")
+}

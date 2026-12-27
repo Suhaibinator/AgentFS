@@ -118,6 +118,37 @@ func TestGitSwitchWorkingDirectoryCollisions(t *testing.T) {
 	}
 }
 
+func TestGitSwitchPrivateDirectoryCollisions(t *testing.T) {
+	t.Run("incoming file", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		change := scm.Change{Path: "incoming", Data: []byte("tracked\n")}
+		if _, err := f.provider.Publish(f.ctx, "project", "other", f.base, []scm.Change{change}, "incoming"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.fs.Mkdir(f.ctx, "incoming/empty", true); err != nil {
+			t.Fatal(err)
+		}
+		f.ok("switch", "other")
+		if data, err := f.fs.ReadFile(f.ctx, "incoming"); err != nil || string(data) != "tracked\n" {
+			t.Fatalf("incoming file = %q, %v", data, err)
+		}
+	})
+	t.Run("replaced tracked file", func(t *testing.T) {
+		f := newSwitchFixture(t)
+		if err := f.fs.Remove(f.ctx, "file.txt", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.fs.Mkdir(f.ctx, "file.txt", false); err != nil {
+			t.Fatal(err)
+		}
+		before := f.fs.State.Clone()
+		_, _, err := f.git("checkout", "other")
+		if err == nil || !strings.Contains(err.Error(), "checkout would overwrite local changes: file.txt") || !reflect.DeepEqual(before, f.fs.State) {
+			t.Fatalf("directory replacing tracked file did not block checkout: %v", err)
+		}
+	})
+}
+
 func TestGitSwitchPreservesSuspendedWorkingDirectories(t *testing.T) {
 	for _, tc := range []struct{ script, want string }{
 		{"cd new; result=$(cd ..; git switch -q --detach v1.0); test -d . && cat ../file.txt", "base\n"},
