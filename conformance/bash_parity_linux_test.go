@@ -110,6 +110,9 @@ func TestLinuxCacheNestedQuotedArguments(t *testing.T) {
 	for _, script := range []string{
 		// Only an entirely empty quote can absorb a later empty scalar.
 		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=':'; g "a$u"$v${x:-$@:}; g "$u$v"$v${x:-$@:}; g ${u:-""}$v${x:-$@:}; v=' '; g "${u:-}"$v${x:-$@:}; }; f; f ''`,
+		// A standalone quote can contain several pieces. Adjacent
+		// quotes inside the same default remain separate.
+		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=:; g ${u:-"$a"}$v${x:-$@:}; g ${u:-"$1"}$v${x:-$@:}; g ${u:-"$a""$a"}$v${x:-$@:}; }; f; f ''; f hi`,
 		// Keep the nested boundary for a suffix outside the braces, but
 		// omit an implicit empty argument when nothing attaches to it.
 		`g() { printf '<%s>' "$#" "$@"; echo; }; f() { IFS=': '; v=' '; g ${z:-$v${x:-:$@}""}; g ${z:-$v${x:-:$@}""}s; g $v${x:-:$@}""; g ${z:-$v${x:-:$@}}; g ${z:- ${x:-:$@}$@}; }; f ''; f '' ''; f a ''`,

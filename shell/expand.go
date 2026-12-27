@@ -457,6 +457,12 @@ func (p piece) isExpansion() bool {
 // containing word is split. A selected parameter operand contributes its parts
 // directly so quotes inside ${NAME:-word} survive unquoted use of the expansion.
 func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, operand bool, emit func(expandedPart) error) error {
+	// A quote spanning the whole default or alternate operand belongs
+	// to that operand. An unquoted piece or a second opening quote
+	// makes this a compound word, even if all its variables are empty.
+	standaloneQuote := operand && len(w) != 0 && w[0].quoted && !slices.ContainsFunc(w[1:], func(p piece) bool {
+		return !p.quoted || !p.isExpansion() && p.value == ""
+	})
 	for index, p := range w {
 		partQuoted := quoted || p.quoted
 		if split && p.variable && (p.value == "@" || p.value == "*" && !partQuoted) {
@@ -481,10 +487,7 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 		if err != nil {
 			return err
 		}
-		// A standalone empty quote in an unquoted default belongs to
-		// that operand. Only a quote in a compound word can absorb a
-		// later quoted null during field splitting.
-		quoteMarker := (!operand || len(w) > 1) && !quoted && p.quoted && !p.isExpansion() && s == ""
+		quoteMarker := !standaloneQuote && !quoted && p.quoted && !p.isExpansion() && s == ""
 		at := p.variable && p.value == "@"
 		emptyQuotedAt := at && partQuoted && s == ""
 		if err := emit(expandedPart{
