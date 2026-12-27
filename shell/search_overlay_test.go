@@ -5,6 +5,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/Suhaibinator/AgentFS/scm"
 )
 
 func TestSearchSeesEditsAcrossPipelineHandoff(t *testing.T) {
@@ -73,4 +75,94 @@ func TestSearchSeesHostEdits(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSearchSeesFlushAfterOverlayReplacement(t *testing.T) {
+	for _, command := range []string{"rg", "grep -r"} {
+		for _, edit := range []string{"parent traversal", "atomic edit"} {
+			t.Run(command+"/"+edit, func(t *testing.T) {
+				ctx := t.Context()
+				ws := syntaxWorkspace(t)
+				if err := ws.Touch(ctx, "dir/a.txt", false); err != nil {
+					t.Fatal(err)
+				}
+				// Both parent traversal and an atomic shell edit can replace the
+				// overlay map without changing any path or modification time.
+				out := searchHostOutput{onWrite: func() {
+					if edit == "parent traversal" {
+						if err := ws.Mkdir(ctx, "dir/..", true); err != nil {
+							t.Fatal(err)
+						}
+					} else if status, _, diag := runScript(t, ws, "mkdir -p dir"); status != 0 {
+						t.Fatalf("mkdir: status %d, stderr %q", status, diag)
+					}
+					if err := ws.FlushBufferedWrite(ctx, "dir/a.txt", []byte("alpha\n")); err != nil {
+						t.Fatal(err)
+					}
+				}}
+				var diag bytes.Buffer
+				status, err := New().Run(ctx, ws, command+" alpha .", &out, &diag)
+				if err != nil || status != 0 || out.data.String() != "./a.txt:alpha\n./dir/a.txt:alpha\n" || diag.Len() != 0 {
+					t.Fatalf("status %d, error %v, stdout %q, stderr %q", status, err, out.data.String(), diag.String())
+				}
+			})
+		}
+	}
+}
+
+func TestSearchSeesBranchSwitchDuringOutput(t *testing.T) {
+	ctx := t.Context()
+	ws, provider, base := gitFixture(t)
+	if _, err := provider.Publish(ctx, "project", "other", base, []scm.Change{
+		{Path: "file.txt", Delete: true}, {Path: "dir/file.txt", Delete: true},
+		{Path: "other.txt", Data: []byte("other\n")},
+	}, "switch target"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.WriteFile(ctx, "file.txt", []byte("base\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.Chdir(ctx, "dir"); err != nil {
+		t.Fatal(err)
+	}
+	// The switch replaces a redundant file entry with the now-empty cwd,
+	// leaving both the overlay size and modification clock unchanged.
+	out := searchHostOutput{onWrite: func() {
+		if status, _, diag := runScript(t, ws, "git switch -q other"); status != 0 {
+			t.Fatalf("git switch: status %d, stderr %q", status, diag)
+		}
+	}}
+	var diag bytes.Buffer
+	status, err := New().Run(ctx, ws, "rg --files . ..", &out, &diag)
+	if err != nil || status != 0 || out.data.String() != "./file.txt\n../other.txt\n" || diag.Len() != 0 {
+		t.Fatalf("status %d, error %v, stdout %q, stderr %q", status, err, out.data.String(), diag.String())
+	}
+}
+
+func TestSearchSeesReplacementPendingCommit(t *testing.T) {
+	ctx := t.Context()
+	ws, _, _ := gitFixture(t)
+	stage := func(data string) {
+		t.Helper()
+		if err := ws.WriteFile(ctx, "file.txt", []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, ctx, ws, "add", "file.txt")
+	}
+	stage("first")
+	gitRun(t, ctx, ws, "commit", "-m", "first")
+	stage("second")
+	// Restore the working file to HEAD while retaining the staged change.
+	delete(ws.State.Overlay, ws.Abs("file.txt"))
+	indexed := ws.WithSearchIndex()
+	check := func(want string) {
+		t.Helper()
+		if data, err := indexed.ReadFile(ctx, "file.txt"); err != nil || string(data) != want {
+			t.Fatalf("read %q, %v, want %q", data, err, want)
+		}
+	}
+	check("first")
+	gitRun(t, ctx, ws, "push")
+	gitRun(t, ctx, ws, "commit", "-m", "second")
+	check("second")
 }

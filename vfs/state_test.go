@@ -151,3 +151,33 @@ func TestMinimalStateAndRootMount(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSearchIndexSurvivesBufferedOutput(t *testing.T) {
+	ctx := t.Context()
+	w, err := Open(NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteFile(ctx, "out", nil); err != nil {
+		t.Fatal(err)
+	}
+	version := w.State.directoryVersion
+	view := w.WithSearchIndex()
+	if _, err := view.ReadDir(ctx, "/"); err != nil {
+		t.Fatal(err)
+	}
+	// A redirected file already exists when the search starts. Writing
+	// each block may touch it, but the set of directory entries is stable.
+	if err := w.Touch(ctx, "out", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.FlushBufferedWrite(ctx, "out", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := view.ReadFile(ctx, "out"); err != nil || string(data) != "new" {
+		t.Fatalf("read %q, %v", data, err)
+	}
+	if w.State.directoryVersion != version {
+		t.Fatal("reading or updating file contents invalidated directory indexes")
+	}
+}
