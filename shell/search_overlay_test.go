@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -199,19 +200,27 @@ func TestSearchKeepsPendingChangesDuringPush(t *testing.T) {
 	gitRun(t, ctx, ws, "add", "-A")
 	gitRun(t, ctx, ws, "commit", "-m", "replace file")
 	view := ws.WithSearchIndex()
-	check := func() {
+	check := func(want ...string) {
 		t.Helper()
 		entries, err := view.ReadDir(ctx, ".")
-		if err != nil || len(entries) != 2 || entries[0].Name != "dir" || entries[1].Name != "new" {
-			t.Fatalf("listing = %v, %v, want dir and new", entries, err)
+		var got []string
+		for _, e := range entries {
+			got = append(got, e.Name)
+		}
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("listing = %v, %v, want %v", got, err, want)
 		}
 	}
-	check()
+	check("dir", "new")
 	provider.onRead = func() {
 		gitRun(t, ctx, ws, "push")
-		// Refresh the search index while the original listing is suspended.
-		check()
+		// Refresh the index and add the first overlay entry while the
+		// original listing is suspended.
+		check("dir", "new")
+		if err := ws.WriteFile(ctx, "after", []byte("after")); err != nil {
+			t.Fatal(err)
+		}
 	}
-	check()
-	check()
+	check("after", "dir", "new")
+	check("after", "dir", "new")
 }

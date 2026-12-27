@@ -419,9 +419,15 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 	}
 
 	start, useRemote := v.directoryLayers(a)
-	mountChanged := false
+	var emptyOverlay map[string]Node
+	stale := false
 	out := make(map[string]scm.Entry)
 	if useRemote {
+		// The view skips an empty overlay. Keep its map in case a
+		// provider callback adds the first entry during this listing.
+		if working && len(f.State.Overlay) == 0 {
+			emptyOverlay = f.State.Overlay
+		}
 		version := f.State.directoryVersion
 		remote, statErr := v.remoteStat(ctx, a)
 		switch {
@@ -438,24 +444,22 @@ func (f *FS) readDir(ctx context.Context, p string, working bool) ([]scm.Entry, 
 		case local.Kind == "":
 			return nil, pathErr("readdir", a, syscall.ENOTDIR)
 		}
-		// A provider callback can edit the workspace or push commits.
-		// Keep the original pending layers with the revision we just read
-		// if the mount moved, even if a nested read refreshed the index.
-		if working && version != f.State.directoryVersion {
-			mountChanged = f.State.Mounts[v.root] != v.mount
-			if !mountChanged {
-				v = f.view(a, true)
-			}
-		}
+		// Keep the original layer maps paired with the revision we read,
+		// even if a callback pushed the pending commits or replaced State.
+		// In-place edits to those maps must bypass stale directory indexes.
+		stale = version != f.State.directoryVersion
 	} else if local.Kind == "" {
 		return nil, pathErr("readdir", a, fs.ErrNotExist)
 	}
 	prefix := dirPrefix(a)
 	for _, l := range v.layers[start:] {
-		if mountChanged {
-			l.index = nil // the original maps may have changed in place
+		if stale {
+			l.index = nil
 		}
 		l.applyChildren(out, prefix)
+	}
+	if len(emptyOverlay) != 0 {
+		layer{nodes: emptyOverlay}.applyChildren(out, prefix)
 	}
 	for root := range f.State.Mounts {
 		if rest, match := strings.CutPrefix(root, prefix); match && rest != "" {
