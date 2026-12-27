@@ -124,7 +124,8 @@ type runner struct {
 	parsed      map[string]*functionDefinition
 	positionals []string
 	locals      map[string]savedVariable
-	localPWD    bool // a function has shadowed the implicit working directory
+	localPWD    bool   // a function has shadowed the implicit working directory
+	logicalCwd  string // cached by pwd after a directory move, empty when current
 	depth       int
 	loopDepth   int
 	sourceDepth int // files being run by . or source

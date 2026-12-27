@@ -24,27 +24,60 @@ func navigationCommands() map[string]Command {
 	}
 }
 
+// A rename changes the path used for relative file access immediately.
+// Each shell retains its own cached pwd and its independently assignable
+// PWD variable until a successful cd. pwd -P refreshes only the cache.
+func (r *runner) rememberMovedCwd(env map[string]string, oldCwd string) {
+	if r == nil {
+		return
+	}
+	if r.logicalCwd == "" {
+		r.logicalCwd = oldCwd
+	}
+	if _, explicit := env["PWD"]; !explicit && !r.localPWD {
+		env["PWD"] = oldCwd
+	}
+}
+
+func directoryOptions(args []string) (bool, []string, error) {
+	physical := false
+	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && args[0] != "--" {
+		if strings.Trim(args[0][1:], "LP") != "" {
+			return false, nil, usageErrorf("unsupported option %q", args[0])
+		}
+		physical = strings.HasSuffix(args[0], "P")
+		args = args[1:]
+	}
+	return physical, args, nil
+}
+
 func pwd(_ context.Context, call *Call) error {
-	_, args, err := editOptions(call.Args, "LP")
+	physical, args, err := directoryOptions(call.Args)
 	if err != nil {
 		return err
+	}
+	if len(args) > 0 && args[0] == "--" {
+		args = args[1:]
 	}
 	if len(args) > 0 {
 		return usageErrorf("unexpected argument %q", args[0])
 	}
-	_, err = fmt.Fprintln(call.Stdout, call.FS.State.Cwd)
+	dir := call.FS.State.Cwd
+	if r := call.shell; r != nil {
+		if physical {
+			r.logicalCwd = ""
+		} else if r.logicalCwd != "" {
+			dir = r.logicalCwd
+		}
+	}
+	_, err = fmt.Fprintln(call.Stdout, dir)
 	return err
 }
 
 func cd(ctx context.Context, call *Call) error {
-	args := call.Args
-	physical := false
-	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && args[0] != "--" {
-		if strings.Trim(args[0][1:], "LP") != "" {
-			return usageErrorf("unsupported option %q", args[0])
-		}
-		physical = strings.HasSuffix(args[0], "P")
-		args = args[1:]
+	physical, args, err := directoryOptions(call.Args)
+	if err != nil {
+		return err
 	}
 	previous := false
 	if len(args) != 0 && args[0] == "--" {
@@ -103,6 +136,9 @@ func cd(ctx context.Context, call *Call) error {
 	if env == nil {
 		env = make(map[string]string)
 		call.FS.State.Env = env
+	}
+	if call.shell != nil {
+		call.shell.logicalCwd = ""
 	}
 	env["OLDPWD"] = from
 	// An uninitialized local shadows the implicit PWD, so assign it
