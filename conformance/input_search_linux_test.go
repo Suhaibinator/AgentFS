@@ -54,3 +54,17 @@ func TestLinuxCacheSedDirectoryInput(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheSedFileInputs(t *testing.T) {
+	for _, script := range []string{
+		"sed -n p a.txt missing b.txt",
+		"sed -n p '' 'missing file' a.txt",
+		"sed -n p a.txt/child a.txt/child/../b.txt",
+		"sed -i s/a/b/ missing",
+		"sed -n p dir/link", "sed -n p dir/dangling",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, links: true, script: script})
+		})
+	}
+}

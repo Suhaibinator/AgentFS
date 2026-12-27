@@ -125,16 +125,16 @@ parse:
 		}
 		return atomicEdit(c, func() error {
 			for _, name := range paths {
-				entry, err := c.FS.Stat(ctx, name)
+				entry, err := c.statEditPath(ctx, name)
 				if err != nil {
-					return sedReadError(c, err)
+					return sedReadError(c, name, err)
 				}
 				if !entry.Mode.IsRegular() {
 					return sedInputError(c, fmt.Errorf("cannot edit %q: not a regular file", name), 4)
 				}
-				data, err := c.FS.ReadFile(ctx, name)
+				data, err := readTextFile(ctx, c.FS, name)
 				if err != nil {
-					return sedReadError(c, err)
+					return sedReadError(c, name, err)
 				}
 				var output bytes.Buffer
 				file := &Call{Stdin: bytes.NewReader(data), Stdout: &output}
@@ -534,14 +534,14 @@ func sedInputs(ctx context.Context, c *Call, paths []string, process func(string
 				name, input = "stdin", bufio.NewReader(stdin)
 				continue
 			}
-			data, err := c.FS.ReadFile(ctx, name)
+			data, err := readTextFile(ctx, c.FS, name)
 			switch {
 			case err == nil:
 				input = bufio.NewReader(bytes.NewReader(data))
 			case errors.Is(err, syscall.EISDIR):
 				input = bufio.NewReader(directoryInput{})
 			default:
-				if err := sedReadError(c, err); err != Exit(2) {
+				if err := sedReadError(c, name, err); err != Exit(2) {
 					return err
 				}
 				status = Exit(2)
@@ -571,11 +571,12 @@ func sedInputs(ctx context.Context, c *Call, paths []string, process func(string
 	}
 }
 
-func sedReadError(c *Call, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+func sedReadError(c *Call, name string, err error) error {
+	if isContextInterruption(err) || isLimitError(err) {
 		return err
 	}
-	return sedInputError(c, err, 2)
+	reason, _ := linuxError(err)
+	return sedInputError(c, fmt.Errorf("can't read %s: %s", name, reason), 2)
 }
 
 func sedInputError(c *Call, err error, status int) error {
