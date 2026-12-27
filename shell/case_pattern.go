@@ -2,7 +2,6 @@ package shell
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -19,11 +18,12 @@ func (e *expansion) caseMatch(ctx context.Context, w word, subject string) (bool
 	if !strings.ContainsAny(pattern, `\*?[`) {
 		return pattern == subject, nil
 	}
-	if !e.utf8Locale() {
+	utf8Locale := e.utf8Locale()
+	if !utf8Locale {
 		pattern = patternBytes(pattern)
 		subject = patternBytes(subject)
 	}
-	matcher := compileShellPattern(pattern)
+	matcher := compileShellPattern(pattern, utf8Locale)
 	if matcher == nil {
 		return false, ctx.Err()
 	}
@@ -43,8 +43,9 @@ func (s caseSubject) ReadRune() (rune, int, error) {
 	return s.input.ReadRune()
 }
 
-func compileShellPattern(pattern string) *regexp.Regexp {
-	pattern = shellPattern(pattern)
+func compileShellPattern(pattern string, utf8Locale bool) *regexp.Regexp {
+	// C-locale callers already map each byte to a rune with patternBytes.
+	dialect := posixDialect{shellGlob: true, shellBracketEscapes: true, unicodeClasses: utf8Locale}
 	var re strings.Builder
 	re.WriteString(`(?s)\A`)
 	bracketsPossible := true
@@ -63,11 +64,17 @@ func compileShellPattern(pattern string) *regexp.Regexp {
 			continue
 		case '[':
 			if bracketsPossible {
-				if end := caseClassEnd(pattern, i+1); end >= 0 {
-					appendCaseClass(&re, pattern[i:end+1])
-					i = end + 1
+				class, next, err := posixBracketDialect(pattern, i, dialect)
+				if err == nil {
+					re.WriteString(class)
+					i = next
 					continue
 				}
+				if err != errUnmatchedBracket {
+					return nil
+				}
+				// An unclosed [ is literal. Avoid rescanning the entire
+				// suffix for each [ while still honoring later wildcards.
 				bracketsPossible = false
 			}
 		case '\\':
@@ -85,26 +92,31 @@ func compileShellPattern(pattern string) *regexp.Regexp {
 	return matcher
 }
 
-func caseClassEnd(pattern string, start int) int {
-	for i := start; i < len(pattern); i++ {
-		switch pattern[i] {
-		case ']':
-			return i
-		case '\\':
-			i++
+// Bash accepts word and ascii in addition to the POSIX class names.
+// In C.UTF-8 non-breaking spaces are graphical punctuation, while ordinary
+// space separators are printable but not graphical.
+func shellGlobClass(name string, utf8Locale bool) string {
+	if utf8Locale {
+		const symbols = `\p{M}\p{P}\p{S}\p{Cf}\p{Co}\p{No}`
+		const nonBreaking = `\x{A0}\x{2007}\x{202F}`
+		switch name {
+		case "word":
+			return unicodePOSIXClasses["alnum"] + "_"
+		case "cntrl":
+			return `\p{Cc}\p{Zl}\p{Zp}`
+		case "print":
+			return `\p{L}\p{N}\p{Zs}` + symbols
+		case "graph":
+			return `\p{L}\p{N}` + symbols + nonBreaking
+		case "punct":
+			return symbols + nonBreaking
+		}
+		if members, ok := unicodePOSIXClasses[name]; ok {
+			return members
 		}
 	}
-	return -1
-}
-
-func appendCaseClass(re *strings.Builder, class string) {
-	for i := 0; i < len(class); i++ {
-		if class[i] == '\\' {
-			r, width := utf8.DecodeRuneInString(class[i+1:])
-			fmt.Fprintf(re, `\x{%X}`, r)
-			i += width
-			continue
-		}
-		re.WriteByte(class[i])
+	if posixClassNames[name] || name == "word" || name == "ascii" {
+		return "[:" + name + ":]"
 	}
+	return ""
 }

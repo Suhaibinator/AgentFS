@@ -129,6 +129,10 @@ func TestLinuxCacheBashPatterns(t *testing.T) {
 		`case x in [![.a.]]) echo matched;; *) echo missed;; esac`,
 		`[[ a == [[=a=]] ]] && [[ b == [[.b.]] ]]`,
 		`touch x!.txt x^.txt xy.txt; printf '<%s>\n' [[=a=]].txt x[[.y.]].txt x[[=!=]].txt x[[=^=]].txt`,
+		`touch xz.txt xa.txt x7.txt; printf '<%s>\n' x[z-a7].txt x[!z-a7].txt x[!z-a].txt`,
+		`for x in a h z -; do case $x in [[=a=]-[=z=]]) echo "equivalent $x";; esac; [[ $x == [[.a.]-[.z.]] ]] && echo "range $x"; done`,
+		`for x in a 'a]' '[]'; do case $x in [[=ab=]]) echo "$x";; esac; done`,
+		`for x in a _ 2 -; do [[ $x == [[:word:]] ]] && echo "$x"; [[ $x == [[:unknown:]a] ]] && echo "member $x"; done`,
 	} {
 		t.Run(script, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, prime: true, script: script})
@@ -140,6 +144,10 @@ func TestLinuxCacheBashPatterns(t *testing.T) {
 			`touch xé.txt x中.txt; printf '<%s>\n' x*?.txt x*??.txt x*???.txt x*????.txt`,
 			`case é in ?) echo one;; ??) echo two;; esac; [[ é == ? ]]; echo "$?"`,
 			`case é in [[=é=]]) echo matched;; *) echo missed;; esac; [[ é == [[.é.]] ]]`,
+			`touch xé.txt xA.txt x界.txt x1.txt x_.txt; printf '<%s>\n' x[[:alpha:]].txt x[![:ascii:]].txt x[[:word:]].txt`,
+			`for x in é É 界 _ 1; do case $x in [[:upper:]]) echo upper;; [[:lower:]]) echo lower;; [[:alnum:]]) echo alnum;; *) echo other;; esac; done`,
+			"for x in '\u3000' '\u00a0' '\u2028' '\u0085' '，' '🌈' é 3; do " +
+				`for p in '[[:blank:]]' '[[:space:]]' '[[:punct:]]' '[[:print:]]' '[[:graph:]]' '[[:cntrl:]]'; do [[ $x == $p ]] && printf '<%s:%s>' "$x" "$p"; done; done`,
 		} {
 			t.Run(script, func(t *testing.T) {
 				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: utf8, script: script})

@@ -596,6 +596,7 @@ type posixDialect struct {
 	ignoreCase          bool
 	gnuGrep             bool
 	shellBracketEscapes bool
+	shellGlob           bool
 	gitWildmatch        bool
 	warning             func(string)
 }
@@ -1041,16 +1042,30 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 	i := start + 1
 	var class strings.Builder
 	class.WriteByte('[')
-	if i < len(p) && p[i] == '^' {
+	negated := i < len(p) && (p[i] == '^' || dialect.shellGlob && p[i] == '!')
+	if negated {
 		class.WriteByte('^')
 		i++
 	}
+	header := class.Len()
 	member := func() (rune, bool, error) {
 		if i >= len(p) {
 			return 0, false, errUnmatchedBracket
 		}
 		if p[i] == '[' && i+1 < len(p) && strings.IndexByte(":=.", p[i+1]) >= 0 {
 			kind := p[i+1]
+			if dialect.shellGlob && kind == '=' {
+				// Bash recognizes exactly one character in [=x=]. Unlike
+				// a collating symbol, it does not start a range.
+				r, width := utf8.DecodeRuneInString(p[i+2:])
+				if width == 0 || !strings.HasPrefix(p[i+2+width:], "=]") {
+					i++
+					return '[', true, nil
+				}
+				i += width + 4
+				fmt.Fprintf(&class, `\x{%X}`, r)
+				return 0, false, nil
+			}
 			end := strings.Index(p[i+2:], string(kind)+"]")
 			if end < 0 {
 				return 0, false, errUnmatchedBracket
@@ -1058,6 +1073,10 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			name := p[i+2 : i+2+end]
 			i += end + 4
 			if kind == ':' {
+				if dialect.shellGlob {
+					class.WriteString(shellGlobClass(name, dialect.unicodeClasses))
+					return 0, false, nil
+				}
 				if !posixClassNames[name] {
 					return 0, false, fmt.Errorf("invalid character class name %q", name)
 				}
@@ -1072,6 +1091,9 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			}
 			r, width := utf8.DecodeRuneInString(name)
 			if width == 0 || width != len(name) {
+				if dialect.shellGlob {
+					return 0, false, nil
+				}
 				return 0, false, errors.New("invalid collation character")
 			}
 			return r, true, nil
@@ -1096,6 +1118,13 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			return "", 0, errUnmatchedBracket
 		}
 		if p[i] == ']' && !first {
+			if dialect.shellGlob && class.Len() == header {
+				// A class of only ignored members matches no characters.
+				if negated {
+					return `[\s\S]`, i + 1, nil
+				}
+				return `[^\s\S]`, i + 1, nil
+			}
 			class.WriteByte(']')
 			return foldPOSIXBracket(class.String(), dialect), i + 1, nil
 		}
@@ -1104,12 +1133,11 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			return "", 0, err
 		}
 		if !isChar {
-			if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
+			if !dialect.shellGlob && i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
 				return "", 0, errors.New("invalid range end")
 			}
 			continue
 		}
-		fmt.Fprintf(&class, `\x{%X}`, low)
 		if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
 			i++
 			if p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
@@ -1119,15 +1147,19 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			if err != nil {
 				return "", 0, err
 			}
-			if high < low {
-				// Git's wildmatch checks the first member before reading
-				// the range. A descending range adds no more members.
-				if dialect.gitWildmatch {
-					continue
-				}
+			if high >= low {
+				fmt.Fprintf(&class, `\x{%X}-\x{%X}`, low, high)
+				continue
+			}
+			// Bash ignores a descending range. Git checks the first
+			// member before reading the range and retains it literally.
+			if dialect.shellGlob {
+				continue
+			}
+			if !dialect.gitWildmatch {
 				return "", 0, reversedRange{low, high}
 			}
-			fmt.Fprintf(&class, `-\x{%X}`, high)
 		}
+		fmt.Fprintf(&class, `\x{%X}`, low)
 	}
 }

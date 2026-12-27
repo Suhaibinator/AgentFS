@@ -342,7 +342,7 @@ func (e *expansion) glob(ctx context.Context, pattern string) ([]string, error) 
 			}
 			// Match whole characters, including when a * is followed by
 			// another wildcard. Compile once for all directory entries.
-			matcher = compileShellPattern(part)
+			matcher = compileShellPattern(part, !byteMode)
 			if matcher == nil {
 				return nil, nil
 			}
@@ -456,96 +456,4 @@ func literalPattern(pattern string) (string, bool) {
 		literal.WriteByte(pattern[i])
 	}
 	return literal.String(), wildcard
-}
-
-func shellPattern(pattern string) string {
-	var result strings.Builder
-	inClass, first := false, false
-	bracketsPossible := true
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		switch {
-		case c == '\\' && i+1 < len(pattern):
-			result.WriteByte(c)
-			i++
-			result.WriteByte(pattern[i])
-			first = false
-		case c == '[' && !inClass:
-			// An unclosed [ is literal. Wildcards after it still match.
-			// Stop looking for a closing bracket after the first miss
-			// to avoid rescanning a long run of unmatched brackets.
-			start := i + 1
-			negated := start < len(pattern) && (pattern[start] == '!' || pattern[start] == '^')
-			if negated {
-				start++
-			}
-			if start < len(pattern) && pattern[start] == ']' {
-				start++ // A leading ] belongs to the class.
-			}
-			if !bracketsPossible || caseClassEnd(pattern, start) < 0 {
-				bracketsPossible = false
-				result.WriteString("\\[")
-				continue
-			}
-			result.WriteByte(c)
-			inClass, first = true, true
-			if negated {
-				i++
-				result.WriteByte('^')
-			}
-		default:
-			// In C and C.UTF-8 a single-character collating symbol
-			// or equivalence class represents just that character.
-			if inClass && c == '[' && i+4 < len(pattern) && (pattern[i+1] == '=' || pattern[i+1] == '.') {
-				r, width := utf8.DecodeRuneInString(pattern[i+2:])
-				end := i + 2 + width
-				if end+1 < len(pattern) && pattern[end] == pattern[i+1] && pattern[end+1] == ']' {
-					if strings.ContainsRune("\\]-^[", r) {
-						result.WriteByte('\\')
-					}
-					result.WriteString(pattern[i+2 : end])
-					i = end + 1
-					first = false
-					continue
-				}
-			}
-			if inClass && c == '[' && strings.HasPrefix(pattern[i:], "[:") {
-				// Character class names have at most six bytes. Limit the
-				// search so a malformed class cannot repeatedly scan a large
-				// expanded pattern.
-				if end := strings.Index(pattern[i+2:min(i+10, len(pattern))], ":]"); end >= 0 {
-					nameEnd := i + 2 + end
-					if ranges, ok := characterClasses[pattern[i+2:nameEnd]]; ok {
-						result.WriteString(ranges)
-						i = nameEnd + 1
-						first = false
-						continue
-					}
-				}
-			}
-			if inClass && (first && c == ']' || c == '-' && (first || i+1 < len(pattern) && pattern[i+1] == ']')) {
-				result.WriteByte('\\')
-			} else if c == ']' {
-				inClass = false
-			}
-			result.WriteByte(c)
-			first = false
-		}
-	}
-	return result.String()
-}
-
-var characterClasses = map[string]string{
-	"alnum":  "A-Za-z0-9",
-	"alpha":  "A-Za-z",
-	"blank":  " \t",
-	"cntrl":  "\x00-\x1f\x7f",
-	"digit":  "0-9",
-	"graph":  "!-~",
-	"lower":  "a-z",
-	"print":  " -~",
-	"punct":  "!-/:-@[-`{-~",
-	"space":  " \t\n\r\v\f",
-	"upper":  "A-Z",
-	"xdigit": "0-9A-Fa-f",
 }
