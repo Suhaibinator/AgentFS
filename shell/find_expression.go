@@ -397,7 +397,8 @@ func (n *findNewer) matches(e *findEntry) (bool, error) {
 }
 
 func findDelete(e *findEntry) (bool, error) {
-	filesystem := e.walker.parser.call.FS
+	call := e.walker.parser.call
+	filesystem := call.FS
 	if e.node.Mode.IsDir() {
 		// GNU find skips the literal starting "." before trying to remove
 		// the directory, even when -maxdepth left children behind.
@@ -416,10 +417,10 @@ func findDelete(e *findEntry) (bool, error) {
 			return false, e.walker.diagnostic(e.ctx, err)
 		}
 	}
-	if err := filesystem.Remove(e.ctx, e.target, e.node.Mode.IsDir()); err != nil {
+	if err := call.removePath(e.ctx, e.target, e.node.Mode.IsDir()); err != nil {
 		return false, e.walker.diagnostic(e.ctx, err)
 	}
-	if r := e.walker.parser.call.shell; r != nil {
+	if r := call.shell; r != nil {
 		r.files.unlink(filesystem.Abs(e.target))
 	}
 	return true, nil

@@ -136,14 +136,7 @@ func remove(ctx context.Context, c *Call) error {
 				}
 				continue
 			}
-			if entry.Mode.IsDir() && c.shell != nil {
-				for cwd := range c.shell.savedCwds {
-					if pathInDirectory(*cwd, c.FS.Abs(name)) {
-						return fmt.Errorf("cannot remove %q: directory contains the working directory", name)
-					}
-				}
-			}
-			if err := c.FS.Remove(ctx, name, recursive); err != nil {
+			if err := c.removePath(ctx, name, recursive); err != nil {
 				return err
 			}
 		}
@@ -153,6 +146,20 @@ func remove(ctx context.Context, c *Call) error {
 		return Exit(1)
 	}
 	return err
+}
+
+// FS.Remove protects the active working directory. A pipeline stage or
+// substitution must also leave the directories it will restore intact.
+func (c *Call) removePath(ctx context.Context, name string, recursive bool) error {
+	if recursive && c.shell != nil {
+		target := c.FS.Abs(name)
+		for cwd := range c.shell.savedCwds {
+			if pathInDirectory(*cwd, target) {
+				return fmt.Errorf("cannot remove %q: directory contains the working directory", name)
+			}
+		}
+	}
+	return c.FS.Remove(ctx, name, recursive)
 }
 
 func copyCommand(ctx context.Context, c *Call) error {

@@ -258,6 +258,23 @@ func TestWorkingDirectoryGuardsAndRollback(t *testing.T) {
 	}
 }
 
+func TestDeleteCannotRemoveSuspendedWorkingDirectory(t *testing.T) {
+	for _, script := range []string{
+		"result=$(cd ..; find d -delete)",
+		"result=$(cd ..; inner=$(find ./d -delete))",
+		"true | { cd ..; find d -delete; }",
+		"result=$(cd ..; rm -rf d)",
+	} {
+		t.Run(script, func(t *testing.T) {
+			ws := syntaxWorkspace(t)
+			status, out, diag := runScript(t, ws, "mkdir d; cd d; "+script+"; echo $?; pwd; test -d .")
+			if status != 0 || out != "1\n/w/d\n" || !strings.Contains(diag, "directory contains the working directory") || ws.State.Cwd != "/w/d" {
+				t.Fatalf("status %d, stdout %q, stderr %q, cwd %q", status, out, diag, ws.State.Cwd)
+			}
+		})
+	}
+}
+
 func TestMoveCannotDisplaceOpenDirectory(t *testing.T) {
 	for _, script := range []string{"mv ../../dir ..", "result=$(cd ../..; mv dir dest)"} {
 		ws, _, _ := gitFixture(t)
