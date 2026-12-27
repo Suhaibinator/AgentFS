@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"regexp"
 	"sort"
@@ -690,21 +691,42 @@ func (counts *wordCounts) add(other wordCounts) {
 	counts.chars += other.chars
 }
 
+// An inherited host file has the same count and padding rules as a
+// redirected file. Seekability alone does not make a stream a regular file.
+func wcRegularInput(stdin io.Reader) (io.Seeker, int64) {
+	switch input := stdin.(type) {
+	case *fileInput:
+		return input, input.Size()
+	case *scriptInput:
+		if file, ok := input.reader().(interface {
+			io.Seeker
+			Stat() (fs.FileInfo, error)
+		}); ok {
+			if info, err := file.Stat(); err == nil && info.Mode().IsRegular() {
+				return file, info.Size()
+			}
+		}
+	}
+	return nil, 0
+}
+
 // Coreutils 9.7 double-checks the end of a page-aligned file by reading
 // its last partial chunk. It advances relative to the shared offset but
 // credits only the distance to the chunk boundary. After a prior command
 // read some bytes this can differ from counting the same input in a pipe.
-func wcSeekBytes(file *fileInput) int {
-	if file.Size()%linuxFileBlock != 0 || file.Len() == 0 {
+func wcSeekBytes(file io.Seeker, size int64) int {
+	if size == 0 || size%linuxFileBlock != 0 {
 		return 0
 	}
-	start := file.Size() - int64(file.Len())
 	chunk := int64(linuxFileBlock + 1)
-	boundary := file.Size() / chunk * chunk
-	if start >= boundary {
+	boundary := size / chunk * chunk
+	start, err := file.Seek(0, io.SeekCurrent)
+	if err != nil || start >= boundary {
 		return 0
 	}
-	_, _ = file.Seek(boundary, io.SeekCurrent)
+	if _, err := file.Seek(boundary, io.SeekCurrent); err != nil {
+		return 0
+	}
 	return int(boundary - start)
 }
 
@@ -739,19 +761,13 @@ func wcCommand(ctx context.Context, c *Call) error {
 	err = readTextOperands(ctx, c, paths, "wc", func(in textOperand) error {
 		name := in.name
 		var skipped int
-		if file, ok := c.Stdin.(*fileInput); ok && name == "-" && bytesOnly {
-			skipped = wcSeekBytes(file)
-		}
-		counts, err := countText(ctx, in.reader, countWords, countChars, env)
-		if err != nil {
-			return err
-		}
-		counts.bytes += skipped
-		counts.chars += skipped
 		switch {
 		case name == "-":
-			if f, ok := c.Stdin.(*fileInput); ok {
-				regularSize += f.Size()
+			if file, size := wcRegularInput(c.Stdin); file != nil {
+				regularSize += size
+				if bytesOnly {
+					skipped = wcSeekBytes(file, size)
+				}
 			} else {
 				width = streamWidth
 			}
@@ -760,6 +776,12 @@ func wcCommand(ctx context.Context, c *Call) error {
 		default:
 			regularSize += int64(in.size)
 		}
+		counts, err := countText(ctx, in.reader, countWords, countChars, env)
+		if err != nil {
+			return err
+		}
+		counts.bytes += skipped
+		counts.chars += skipped
 		total.add(counts)
 		if len(paths) == 0 {
 			name = ""

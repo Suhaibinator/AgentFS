@@ -674,6 +674,10 @@ type scriptInput struct {
 }
 
 func (s *scriptInput) Read(p []byte) (int, error) {
+	return s.reader().Read(p)
+}
+
+func (s *scriptInput) reader() io.Reader {
 	if s.input == nil {
 		if s.command != "" && s.engine.Stdin != nil {
 			s.input = s.engine.Stdin(s.command, s.stderr)
@@ -682,7 +686,7 @@ func (s *scriptInput) Read(p []byte) (int, error) {
 			s.input = bytes.NewReader(nil)
 		}
 	}
-	return s.input.Read(p)
+	return s.input
 }
 
 // Linux can open a directory for reading. A command that never reads

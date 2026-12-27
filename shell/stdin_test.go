@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -54,6 +55,43 @@ func TestHeadOmittedHostInput(t *testing.T) {
 	status, err := engine.Run(t.Context(), syntaxWorkspace(t), "head -n -1; wc -c", &out, &diag)
 	if err != nil || status != 0 || out.String() != "808\n" || diag.Len() != 0 {
 		t.Fatalf("status %d, error %v, stdout %q, stderr %q", status, err, out.String(), diag.String())
+	}
+}
+
+func TestWCSharedHostFile(t *testing.T) {
+	// GNU coreutils 9.7 uses the same page-aligned file optimization
+	// whether the shell supplied the descriptor or inherited it.
+	for _, tc := range []struct {
+		size   int
+		script string
+		want   string
+		offset int64
+	}{
+		{16384, "head -n -1; wc -c; wc -c", "4099\n0\n", 20483},
+		{16383, "head -n -1; wc -c", "8191\n", 16383},
+		{4096, "wc", "   0    1 4096\n", 4096},
+		{8192, "wc -c - -", " 8192 -\n    0 -\n 8192 total\n", 8192},
+	} {
+		t.Run(fmt.Sprintf("%d/%s", tc.size, tc.script), func(t *testing.T) {
+			input, err := os.CreateTemp(t.TempDir(), "stdin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			if _, err := input.WriteAt(bytes.Repeat([]byte{'x'}, tc.size), 0); err != nil {
+				t.Fatal(err)
+			}
+			engine := New()
+			engine.Stdin = func(string, io.Writer) io.Reader { return input }
+			var out, diag bytes.Buffer
+			status, err := engine.Run(t.Context(), syntaxWorkspace(t), tc.script, &out, &diag)
+			if err != nil || status != 0 || out.String() != tc.want || diag.Len() != 0 {
+				t.Fatalf("status %d, error %v, stdout %q, stderr %q", status, err, out.String(), diag.String())
+			}
+			if offset, err := input.Seek(0, io.SeekCurrent); err != nil || offset != tc.offset {
+				t.Fatalf("offset %d, error %v, want %d", offset, err, tc.offset)
+			}
+		})
 	}
 }
 
