@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"regexp/syntax"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -118,11 +117,9 @@ parse:
 	}
 	if inPlace {
 		if len(paths) == 0 {
-			return usageErrorf("-i requires at least one file")
+			return sedInputError(c, errors.New("no input files"), 4)
 		}
-		if slices.Contains(paths, "-") {
-			return usageErrorf("-i requires a file path")
-		}
+		// For an in-place edit, even "-" is a literal file name.
 		return atomicEdit(c, func() error {
 			for _, name := range paths {
 				entry, err := c.statEditPath(ctx, name)
@@ -130,7 +127,7 @@ parse:
 					return sedReadError(c, name, err)
 				}
 				if !entry.Mode.IsRegular() {
-					return sedInputError(c, fmt.Errorf("cannot edit %q: not a regular file", name), 4)
+					return sedInputError(c, fmt.Errorf("couldn't edit %s: not a regular file", name), 4)
 				}
 				data, err := readTextFile(ctx, c.FS, name)
 				if err != nil {

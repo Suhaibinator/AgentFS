@@ -61,6 +61,11 @@ func TestLinuxCacheSedFileInputs(t *testing.T) {
 		"sed -n p '' 'missing file' a.txt",
 		"sed -n p a.txt/child a.txt/child/../b.txt",
 		"sed -i s/a/b/ missing",
+		"sed -i s/a/b/ <dir",
+		"sed -i s/a/b/ ./dir/",
+		"mkdir 'test dir'; sed -i s/a/b/ 'test dir'",
+		"sed -i s/a/b/ - <a.txt",
+		"echo alpha >./-; sed -i s/a/b/ - <a.txt; cat ./-",
 		"sed -n p dir/link", "sed -n p dir/dangling",
 	} {
 		t.Run(script, func(t *testing.T) {
