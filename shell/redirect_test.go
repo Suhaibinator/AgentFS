@@ -83,6 +83,35 @@ func TestRedirectOutputMoveToScratch(t *testing.T) {
 	}
 }
 
+func TestGitSwitchOpenFiles(t *testing.T) {
+	for _, tc := range []struct{ script, want string }{
+		{"{ git switch -q side; echo after; } >>file.txt; cat file.txt", "base\n"},
+		{"{ git switch -q side; echo new >file.txt; cat; } <file.txt", "second\n"},
+		{"{ git switch -q side; echo after; } >>new/x; test ! -e new/x", ""},
+		{"{ git switch -q side; echo after; } >>dir/file.txt; cat dir/file.txt", "old\nafter\n"},
+		{"{ git switch -q side; echo after >dir/file.txt; cat; } <dir/file.txt", "after\n"},
+	} {
+		t.Run(tc.script, func(t *testing.T) {
+			f := newSwitchFixture(t)
+			if err := f.provider.CreateBranch("project", "side", f.base); err != nil {
+				t.Fatal(err)
+			}
+			status, out, diag := runScript(t, f.fs, tc.script)
+			if status != 0 || out != tc.want || diag != "" || f.fs.State.Mounts["/project"].Branch != "side" {
+				t.Fatalf("status %d, stdout %q, stderr %q, branch %q", status, out, diag, f.fs.State.Mounts["/project"].Branch)
+			}
+		})
+	}
+}
+
+func TestGitSwitchProtectsPendingWrite(t *testing.T) {
+	f := newSwitchFixture(t)
+	status, out, diag := runScript(t, f.fs, "{ echo first; git switch -q --detach v1.0 || echo last; } >>file.txt; cat file.txt")
+	if status != 0 || out != "second\nfirst\nlast\n" || !strings.Contains(diag, "would overwrite local changes") || f.mount().Branch != "main" {
+		t.Fatalf("status %d, stdout %q, stderr %q, branch %q", status, out, diag, f.mount().Branch)
+	}
+}
+
 func TestRedirectOutputBufferLimit(t *testing.T) {
 	ws := syntaxWorkspace(t)
 	engine := New()

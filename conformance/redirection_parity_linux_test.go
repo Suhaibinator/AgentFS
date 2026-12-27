@@ -81,6 +81,21 @@ func TestLinuxCacheRedirectCatSameFile(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheGitOpenOutput(t *testing.T) {
+	for _, script := range []string{
+		"{ echo first; git status --short >&2; } >>a.txt",
+		"{ echo first; git diff >&2; } >>a.txt",
+		"{ echo first; git add a.txt; echo second; } >>a.txt; git diff --cached; git diff",
+		"{ echo first; git add -A; echo second; } >>a.txt; git status --short",
+		"{ echo first; git add -A; echo second; } >a.txt; git status --short",
+		"{ echo first; git add -A; echo second; } >new; git status --short",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, linuxGit: true, prime: true, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheRedirectInput(t *testing.T) {
 	for _, script := range []string{
 		"echo old >f; { echo new >f; cat; } <f",

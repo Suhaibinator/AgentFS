@@ -528,6 +528,40 @@ func (r gitRepo) switchWorkingDirs(ctx context.Context, next vfs.Mount, allowPri
 	return keep, nil
 }
 
+// A checkout replaces changed entries. Descriptors for those entries keep
+// their old bytes, while descriptors for unchanged paths remain attached.
+// Collect the changes before the switch so a failed checkout affects none.
+func (r gitRepo) replacedOpenFiles(ctx context.Context, next vfs.Mount, keep map[string]bool) ([]string, error) {
+	sameRepo := r.mount.Provider == next.Provider && r.mount.Repository == next.Repository
+	if r.call.shell == nil || sameRepo && r.mount.Commit == next.Commit {
+		return nil, nil
+	}
+	target := r
+	target.mount = next
+	var replaced []string
+	for p := range r.call.shell.files {
+		if keep[p] || !r.owns(p) {
+			continue
+		}
+		if !sameRepo {
+			replaced = append(replaced, p)
+			continue
+		}
+		old, err := r.base(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		file, err := target.localFile(ctx, nil, p)
+		if err != nil {
+			return nil, err
+		}
+		if gitChange(old, file) != ' ' {
+			replaced = append(replaced, p)
+		}
+	}
+	return replaced, nil
+}
+
 // switchMount moves the mount's HEAD to next if no working changes, staged
 // changes or unpublished commits would be lost. Only ignored untracked files
 // can be kept, within the same repository and after checking the target tree.
@@ -582,6 +616,10 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 	if err != nil {
 		return err
 	}
+	replaced, err := r.replacedOpenFiles(ctx, next, keep)
+	if err != nil {
+		return err
+	}
 	if ready != nil {
 		if err := ready(ctx); err != nil {
 			return err
@@ -591,6 +629,9 @@ func (r gitRepo) switchMount(ctx context.Context, next vfs.Mount, policy gitSwit
 		return err
 	}
 	state.Mounts[r.root] = next
+	for _, p := range replaced {
+		r.call.shell.files.unlink(p)
+	}
 	for p, node := range state.Overlay {
 		if r.owns(p) && (!keep[p] || node.Kind == vfs.Delete) {
 			delete(state.Overlay, p)

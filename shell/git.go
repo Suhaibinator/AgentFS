@@ -149,6 +149,15 @@ func (r gitRepo) candidates(scopes ...string) map[string]vfs.Node {
 			paths[p] = vfs.Node{}
 		}
 	}
+	// Appending to a tracked file need not have created an overlay
+	// entry yet. Git still sees the bytes written before this command.
+	if shell := r.call.shell; shell != nil {
+		for p, file := range shell.files {
+			if file.dirty && r.owns(p) {
+				paths[p] = vfs.Node{}
+			}
+		}
+	}
 	for p := range paths {
 		selected := false
 		for _, scope := range scopes {
