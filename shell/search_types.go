@@ -233,13 +233,13 @@ func compileTypeGlob(glob string) (*regexp.Regexp, error) {
 		prefix = "(?s)"
 		glob = glob[1:]
 	}
-	// ripgrep's globset matches bytes, including for '?' in UTF-8 names.
-	encoded, _ := regexpByteInput(glob, false)
-	expr, err := overrideGlob(encoded)
+	expr, err := ignoreGlob(glob, posixDialect{})
 	if err != nil {
 		return nil, err
 	}
-	return regexp.Compile(prefix + expr + "$")
+	// Validate range endpoints as characters before matching bytes.
+	encoded, _ := regexpByteInput(expr, false)
+	return regexp.Compile(prefix + encoded + "$")
 }
 
 func (o *textSearch) fileType(base string) (include, matched bool) {

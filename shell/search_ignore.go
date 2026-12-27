@@ -360,6 +360,9 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 		firstMeta = strings.IndexAny(glob, "\\*?[")
 	}
 	var out strings.Builder
+	// Ripgrep supports brace alternatives. Keep them in one expression
+	// so adjacent groups never expand into a product of patterns.
+	depth, branch := 0, 0
 	for i := 0; i < len(glob); i++ {
 		c := glob[i]
 		switch {
@@ -368,11 +371,11 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 			for i+1 < len(glob) && glob[i+1] == '*' {
 				i++
 			}
-			boundary := start == 0 || start == firstMeta || glob[start-1] == '/'
+			boundary := start == branch || start == firstMeta || glob[start-1] == '/'
 			recursive := boundary && (i == start+1 || dialect.gitWildmatch && i > start)
 			rest := glob[i+1:]
 			switch {
-			case recursive && rest == "":
+			case recursive && (rest == "" || depth > 0 && (rest[0] == ',' || rest[0] == '}')):
 				out.WriteString(".*")
 			case recursive && strings.HasPrefix(rest, "/"):
 				out.WriteString("(?:.*/)?")
@@ -392,24 +395,24 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 			out.WriteString(class)
 			i = end - 1
 		case c == '[':
-			end, ok := posixBracketEnd(glob, i)
-			if !ok {
-				out.WriteString(`\[`)
-				continue
-			}
-			body := glob[i+1 : end-1]
-			if strings.HasPrefix(body, "!") {
-				body = "^" + body[1:]
-			}
-			class, _, err := posixBracketDialect("["+body+"]", 0, dialect)
-			if r, ok := errors.AsType[reversedRange](err); ok {
-				return "", fmt.Errorf("invalid range; '%c' > '%c'", r.low, r.high)
-			}
+			end, err := ripgrepClass(&out, glob, i)
 			if err != nil {
 				return "", err
 			}
-			out.WriteString(class)
 			i = end - 1
+		case c == '{' && !dialect.gitWildmatch:
+			depth++
+			branch = i + 1
+			out.WriteString("(?:")
+		case c == ',' && depth > 0:
+			branch = i + 1
+			out.WriteByte('|')
+		case c == '}' && !dialect.gitWildmatch:
+			if depth == 0 {
+				return "", errors.New("unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)")
+			}
+			depth--
+			out.WriteByte(')')
 		case c == '\\' && i+1 < len(glob):
 			i++
 			_, size := utf8.DecodeRuneInString(glob[i:])
@@ -422,6 +425,9 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
 			i += size - 1
 		}
+	}
+	if depth > 0 {
+		return "", errors.New("unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)")
 	}
 	return out.String(), nil
 }

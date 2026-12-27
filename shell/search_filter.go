@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 type fileRule struct {
@@ -60,70 +61,49 @@ func (r *fileRules) add(glob string, fold bool) error {
 // Ripgrep validates range endpoints as characters, then matches the path
 // as bytes. Keep the original characters in reversed-range diagnostics.
 func ripgrepPathGlob(pattern string) (string, error) {
-	pattern = strings.TrimPrefix(pattern, "/")
-	encoded := patternBytes(pattern)
-	if len(encoded) != len(pattern) && strings.Contains(pattern, "[") {
-		if _, err := overrideGlob(pattern); err != nil {
-			return "", err
-		}
-	}
-	return overrideGlob(encoded)
+	expr, err := ignoreGlob(strings.TrimPrefix(pattern, "/"), posixDialect{})
+	return patternBytes(expr), err
 }
 
-// Translate brace alternatives in a single expression. Expanding a product
-// of alternating groups into separate patterns would cost exponential space.
-func overrideGlob(glob string) (string, error) {
-	var expr strings.Builder
-	start, depth := 0, 0
-	for i := 0; i < len(glob); i++ {
-		switch glob[i] {
-		case '\\':
-			i++
-			continue
-		case '[':
-			end, ok := posixBracketEnd(glob, i)
-			if !ok {
-				return "", fmt.Errorf("unclosed character class; missing ']'")
-			}
-			i = end - 1
-			continue
-		case '{', '}':
-		case ',':
-			if depth == 0 {
-				continue
-			}
-		default:
-			continue
-		}
-		part, err := ignoreGlob(glob[start:i], posixDialect{})
-		if err != nil {
-			return "", err
-		}
-		expr.WriteString(part)
-		switch glob[i] {
-		case '{':
-			depth++
-			expr.WriteString("(?:")
-		case '}':
-			if depth == 0 {
-				return "", fmt.Errorf("unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)")
-			}
-			depth--
-			expr.WriteByte(')')
-		case ',':
-			expr.WriteByte('|')
-		}
-		start = i + 1
+// Globset has no nested POSIX classes or escapes inside a class. A ']'
+// is literal only as the first member, after any negation. Copy UTF-8
+// literals now so the completed expression can be encoded for byte matching.
+func ripgrepClass(out *strings.Builder, glob string, start int) (int, error) {
+	i := start + 1
+	out.WriteByte('[')
+	if i < len(glob) && (glob[i] == '!' || glob[i] == '^') {
+		out.WriteByte('^')
+		i++
 	}
-	if depth > 0 {
-		return "", fmt.Errorf("unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)")
+	member := func(r rune) {
+		if strings.ContainsRune(`\^-[]`, r) {
+			out.WriteByte('\\')
+		}
+		out.WriteRune(r)
 	}
-	part, err := ignoreGlob(glob[start:], posixDialect{})
-	if err != nil {
-		return "", err
+	for first := true; i < len(glob); first = false {
+		if !first && glob[i] == ']' {
+			out.WriteByte(']')
+			return i + 1, nil
+		}
+		low, size := utf8.DecodeRuneInString(glob[i:])
+		i += size
+		high := low
+		// A chained range such as a-c-b replaces the high endpoint.
+		for i+1 < len(glob) && glob[i] == '-' && glob[i+1] != ']' {
+			high, size = utf8.DecodeRuneInString(glob[i+1:])
+			if low > high {
+				return 0, fmt.Errorf("invalid range; '%c' > '%c'", low, high)
+			}
+			i += 1 + size
+		}
+		member(low)
+		if high != low {
+			out.WriteByte('-')
+			member(high)
+		}
 	}
-	expr.WriteString(part)
-	return expr.String(), nil
+	return 0, fmt.Errorf("unclosed character class; missing ']'")
 }
 
 // Glob overrides take priority over ignore files. A type can whitelist a
