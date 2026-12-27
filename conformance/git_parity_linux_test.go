@@ -92,6 +92,7 @@ func TestLinuxCacheGitDiffAttributes(t *testing.T) {
 	const edits = "echo changed >>a.txt; git diff; git add a.txt; git diff --cached"
 	for _, script := range []string{
 		"echo 'a.txt -diff' >.gitattributes; " + edits,
+		"echo '[z-aa].txt -diff' >.gitattributes; " + edits,
 		"echo '*.txt binary' >.gitattributes; " + edits,
 		"echo '/a.txt diff -diff' >.gitattributes; " + edits,
 		"echo '*.txt -diff' >.gitattributes; echo 'a.txt !diff' >>.gitattributes; " + edits,

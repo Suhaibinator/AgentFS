@@ -243,7 +243,7 @@ func ignoreDecision(rules []ignoreRule, name string, isDir bool) (ignored, match
 // Git skips invalid rules silently. Ripgrep also accepts brace alternatives
 // and reports each malformed rule via warn.
 func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, error)) []ignoreRule {
-	translate := ignoreGlob
+	translate := gitIgnoreGlob
 	if warn != nil {
 		translate = overrideGlob
 	}
@@ -297,9 +297,13 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 	return rules
 }
 
-// ignoreGlob translates a gitignore glob into a Go regular expression that
+func gitIgnoreGlob(glob string) (string, error) {
+	return ignoreGlob(glob, posixDialect{gitWildmatch: true})
+}
+
+// ignoreGlob translates a gitignore-style glob into a Go regular expression that
 // matches a slash-separated relative path.
-func ignoreGlob(glob string) (string, error) {
+func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 	var out strings.Builder
 	for i := 0; i < len(glob); i++ {
 		c := glob[i]
@@ -324,7 +328,7 @@ func ignoreGlob(glob string) (string, error) {
 			if strings.HasPrefix(body, "!") {
 				body = "^" + body[1:]
 			}
-			class, _, err := posixBracket("["+body+"]", 0, false)
+			class, _, err := posixBracketDialect("["+body+"]", 0, dialect)
 			if r, ok := errors.AsType[reversedRange](err); ok {
 				return "", fmt.Errorf("invalid range; '%c' > '%c'", r.low, r.high)
 			}

@@ -79,7 +79,7 @@ func overrideGlob(glob string) (string, error) {
 		default:
 			continue
 		}
-		part, err := ignoreGlob(glob[start:i])
+		part, err := ignoreGlob(glob[start:i], posixDialect{})
 		if err != nil {
 			return "", err
 		}
@@ -102,7 +102,7 @@ func overrideGlob(glob string) (string, error) {
 	if depth > 0 {
 		return "", fmt.Errorf("unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)")
 	}
-	part, err := ignoreGlob(glob[start:])
+	part, err := ignoreGlob(glob[start:], posixDialect{})
 	if err != nil {
 		return "", err
 	}

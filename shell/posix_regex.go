@@ -596,6 +596,7 @@ type posixDialect struct {
 	ignoreCase          bool
 	gnuGrep             bool
 	shellBracketEscapes bool
+	gitWildmatch        bool
 	warning             func(string)
 }
 
@@ -1035,12 +1036,7 @@ type reversedRange struct{ low, high rune }
 
 func (reversedRange) Error() string { return "invalid range end" }
 
-// posixBracket translates a POSIX bracket expression. Backslash is an
-// ordinary member, except for GNU sed's character escapes.
-func posixBracket(p string, start int, sedEscapes bool) (string, int, error) {
-	return posixBracketDialect(p, start, posixDialect{sed: sedEscapes})
-}
-
+// posixBracketDialect translates a bracket expression for the caller's syntax.
 func posixBracketDialect(p string, start int, dialect posixDialect) (string, int, error) {
 	i := start + 1
 	var class strings.Builder
@@ -1124,6 +1120,11 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 				return "", 0, err
 			}
 			if high < low {
+				// Git's wildmatch checks the first member before reading
+				// the range. A descending range adds no more members.
+				if dialect.gitWildmatch {
+					continue
+				}
 				return "", 0, reversedRange{low, high}
 			}
 			fmt.Fprintf(&class, `-\x{%X}`, high)
