@@ -2,6 +2,7 @@ package shell
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io/fs"
 	"strings"
@@ -28,6 +29,38 @@ IFS=; show 'a b' '' c`,
 			`show() { for arg in $@ $*; do echo "<$arg>"; done; }
 IFS=' :'; show ' x  ' '   : y  ' a; show x ::y`,
 			"<x>\n<y>\n<a>\n<x>\n<y>\n<a>\n<x>\n<>\n<y>\n<x>\n<>\n<y>\n",
+		},
+		{
+			"nested defaults with empty fields and quoted globs",
+			`y=1; f() { printf '<%s>' "P${x:-${y:+${z:-$@}}}S"; echo; }
+IFS=:; f 'a b' '' 'x:y' '*.txt' '\' ''
+IFS=; f 'a b' '' 'x:y' '*.txt' '\' ''`,
+			"<Pa b><><x:y><*.txt><\\><S>\n<Pa b><><x:y><*.txt><\\><S>\n",
+		},
+		{
+			"adjacent nested groups join at their boundaries",
+			`f() { printf '<%s>' "P${x:-${y:-$@}/${z:-$@}}S"; }; f a '' '*.txt' c`,
+			"<Pa><><*.txt><c/a><><*.txt><cS>",
+		},
+		{
+			"nested operand punctuation",
+			`IFS=:; f() { printf '<%s>' "P${x:-${y:-a::$@:z}}S"; }; f é '' '☃' 'É'`,
+			"<Pa><><é><><☃><É><zS>",
+		},
+		{
+			"multibyte IFS inside a nested default",
+			`LC_ALL=C.UTF-8; IFS=é; f() { printf '<%s>' "P${x:-${y:-$@}}S"; }; f 'aéx' '' Q 'yé'`,
+			"<Pa\xc3><x><><Q><y\xc3S>",
+		},
+		{
+			"unquoted default joins fields with spaces",
+			`IFS=:; f() { printf '<%s>' P${x:-${y:-$@}}S; }; f 'a b' '' 'x:y' Q`,
+			"<Pa b  x:y QS>",
+		},
+		{
+			"quoted and unquoted globs inside one operand",
+			`v=' *.txt '; f() { printf '<%s>' P${x:-"$@" $v z}S; }; f a '' '*.txt' b`,
+			"<Pa><><*.txt><b><a.txt><zS>",
 		},
 		{
 			"case patterns with expansion and quoting",
@@ -120,5 +153,35 @@ func TestPositionalOperandExpansionLimit(t *testing.T) {
 	status, _, diagnostic = runScript(t, workspace, `f() { IFS=:; : ${x:-$v:$@}$v; }; f b`)
 	if status == 0 || !strings.Contains(diagnostic, "shell expansion exceeds") {
 		t.Fatalf("missing cumulative limit: status %d, stderr %q", status, diagnostic)
+	}
+	status, _, diagnostic = runScript(t, workspace, `f() { : "${x:-${y:-$@}}"; }; f a "$v" b`)
+	if status != 0 || diagnostic != "" {
+		t.Fatalf("nested operand counted twice: status %d, stderr %q", status, diagnostic)
+	}
+	status, _, diagnostic = runScript(t, workspace, `f() { : "${x:-${y:-$@}}$v"; }; f a "$v" b`)
+	if status == 0 || !strings.Contains(diagnostic, "shell expansion exceeds") {
+		t.Fatalf("missing cumulative limit for nested operand: status %d, stderr %q", status, diagnostic)
+	}
+}
+
+func TestPositionalOperandCancellation(t *testing.T) {
+	pipelines, err := parse(`: "${x:-$@$(true)}"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	e := expansion{
+		fs:          syntaxWorkspace(t),
+		positionals: make([]string, 8192),
+		substitute: func(context.Context, []pipeline, int, map[string]string) (string, int, error) {
+			// Cancel after the arguments have been split, just before
+			// their fields are merged into the outer word.
+			cancel()
+			return "", 0, nil
+		},
+	}
+	if _, err := e.fields(ctx, pipelines[0].commands[0].words[1], true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
 	}
 }
