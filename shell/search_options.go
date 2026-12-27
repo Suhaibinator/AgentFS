@@ -3,6 +3,7 @@ package shell
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -65,6 +66,11 @@ type textSearch struct {
 
 func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 	options := textSearch{recordEnd: "\n", flags: make(map[byte]bool), before: -1, after: -1, maxCount: -1, maxDepth: -1, groupSeparator: "--\n", matchSeparator: ":", contextSeparator: "-"}
+	if !ripgrep {
+		// GNU grep distinguishes the default limit from an explicit
+		// negative -m when checking whether an input is also stdout.
+		options.maxCount = math.MaxInt
+	}
 	contextLines := -1
 	var operands []string
 	for len(args) > 0 {

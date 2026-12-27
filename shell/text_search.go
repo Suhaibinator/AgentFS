@@ -218,6 +218,13 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	}
 	// A failed input sets status 2 but does not suppress later files.
 	// Only -q may return success once a match has been found.
+	inputFailure := func(diagnostic error) error {
+		searchFailure = Exit(2)
+		if flags['s'] {
+			return nil
+		}
+		return writeText(c.Stderr, fmt.Sprintf("%s: %s\n", command, diagnostic))
+	}
 	unreadable := func(name string, single bool, err error) error {
 		if run.outputErr != nil {
 			return run.outputErr
@@ -228,12 +235,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		searchFailure = Exit(2)
-		if flags['s'] {
-			return nil
-		}
-		diagnostic := searchDiagnostic(ripgrep, single, name, err)
-		return writeText(c.Stderr, fmt.Sprintf("%s: %s\n", command, diagnostic))
+		return inputFailure(searchDiagnostic(ripgrep, single, name, err))
 	}
 	directoryError := func(name string, prefix bool, err error) error {
 		if err := unreadable(name, false, err); err != nil || ripgrep {
@@ -244,12 +246,23 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		return run.search(ctx, name, nil, prefix, true, true, nil)
 	}
 	output := outputRedirect(c.Stdout)
+	// GNU grep checks input identity before consuming any bytes, except
+	// for summary modes and match limits of one or less.
+	rejectOutput := output != nil && !ripgrep && options.maxCount > 1 && !flags['q'] && !flags['c'] && !flags['l'] && !without
+	outputConflict := func(name string) error {
+		return inputFailure(fmt.Errorf("%s: input file is also the output", name))
+	}
 	readFile := func(name, displayName string, prefix, explicit bool) error {
-		// Ripgrep excludes its open stdout only during content walks.
 		// Compare resolved paths so a followed link or a renamed redirect
-		// still refers to the same file. Explicit operands remain readable.
-		if ripgrep && !options.files && !explicit && output != nil && c.FS.Abs(name) == output.file.path {
-			return nil
+		// still refers to the same file.
+		if output != nil && c.FS.Abs(name) == output.file.path {
+			if rejectOutput {
+				return outputConflict(displayName)
+			}
+			// Ripgrep excludes its open stdout only during content walks.
+			if ripgrep && !options.files && !explicit {
+				return nil
+			}
 		}
 		// VFS entries need not carry a size. Use the effective bytes before
 		// decoding, including for private edits and --files with a limit.
@@ -325,6 +338,9 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				}
 				if !ripgrep {
 					displayName = "(standard input)"
+					if input, ok := stdin.(*fileInput); rejectOutput && ok && input.file == output.file {
+						return outputConflict(displayName)
+					}
 				}
 				data, err := io.ReadAll(io.LimitReader(textContextReader{ctx, stdin}, defaultIntermediateBytes+1))
 				if errors.Is(err, syscall.EISDIR) {
