@@ -133,6 +133,7 @@ const (
 	quotedOperandFields
 	quotedAtOperandFields
 	nestedAtOperandFields
+	nestedQuotedOperandFields
 )
 
 func (e *expansion) fields(ctx context.Context, w word, split bool) ([]field, error) {
@@ -153,9 +154,12 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if mode == nestedAtOperandFields {
+	switch mode {
+	case nestedAtOperandFields:
 		mode = quotedAtOperandFields
-	} else {
+	case nestedQuotedOperandFields:
+		mode = quotedOperandFields
+	default:
 		scalar = nil
 	}
 	quotedOperand := mode == quotedOperandFields
@@ -197,7 +201,7 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 		s, quoted, expanded := part.text, part.quoted, part.expanded
 		// Empty scalar text in the operand doesn't add a field after a
 		// trailing delimiter. An empty positional argument still does.
-		if quotedOperand && s == "" && !part.positional {
+		if quotedOperand && s == "" && (!part.positional || part.emptyQuotedAt) {
 			return nil
 		}
 		if quoted || !split || !expanded {
@@ -346,17 +350,22 @@ func (e *expansion) expandWordFields(ctx context.Context, w word, mode fieldMode
 			}
 			part.charged = true
 		}
-		// A nested operand split into multiple quoted fields triggers
-		// another split before the outer prefix and suffix attach.
-		// Keep parts until then so substitutions and assignments run once.
+		// A quoted operand splits on any selected nested $@. An
+		// unquoted one waits for multiple quoted fields. Keep the
+		// prefix until then so assignments and substitutions run once.
+		hasPositionals := part.positional || quotedOperand && part.emptyQuotedAt
 		if scalar != nil {
-			if !part.quoted || len(part.fields) < 2 {
+			trigger := part.quoted && len(part.fields) > 1
+			if quotedOperand {
+				trigger = hasPositionals
+			}
+			if !trigger {
 				prefix = append(prefix, part)
 				return nil
 			}
 			scalar = nil
 		}
-		if part.positional {
+		if hasPositionals {
 			emittedPositional, positional = true, true
 		}
 		if waitForPositionals && !positional {
@@ -390,6 +399,7 @@ type expandedPart struct {
 	text                             string
 	quoted, expanded, startsArgument bool
 	positional                       bool
+	emptyQuotedAt                    bool // "$@" expanded to an empty scalar inside an assignment
 	charged                          bool // forwarded by a nested operand without a split
 	fields                           []field
 }
@@ -436,9 +446,11 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 		if quoted && operand && p.variable && p.value == "*" && s == "" && len(e.positionals) == 1 {
 			emptyStar = true
 		}
+		at := p.variable && p.value == "@"
+		emptyQuotedAt := at && partQuoted && s == ""
 		if err := emit(expandedPart{
 			text: s, quoted: partQuoted || p.tilde, expanded: p.isExpansion() || operand && !partQuoted,
-			positional: p.variable && p.value == "@" && (!partQuoted || len(e.positionals) != 0),
+			positional: at && (!partQuoted || len(e.positionals) != 0), emptyQuotedAt: emptyQuotedAt,
 		}); err != nil {
 			return err
 		}

@@ -118,7 +118,9 @@ func (e *expansion) expandParameter(ctx context.Context, p *parameterExpansion, 
 	}
 	positional = positional || emittedPositional || len(fields) > 1
 	if len(fields) == 0 {
-		if mode == quotedAtOperandFields && positional {
+		// A selected $@ can trigger splitting in the enclosing operand
+		// even when it has no arguments to contribute.
+		if (quoted || mode == quotedAtOperandFields) && positional {
 			return emit(expandedPart{expanded: true, positional: true})
 		}
 		return nil
@@ -154,7 +156,7 @@ const operandPunctuation = ":=~<>["
 func (e *expansion) positionalOperandMode(w word, quoted bool) (mode fieldMode, positional bool) {
 	found, quotedAt, nested := false, false, false
 	for _, p := range w {
-		if !p.quoted && p.parameter != nil && len(p.parameter.operand) > 0 {
+		if (quoted || !p.quoted) && p.parameter != nil && len(p.parameter.operand) > 0 {
 			nested = true
 		}
 		if p.variable && p.value == "@" {
@@ -177,33 +179,39 @@ func (e *expansion) positionalOperandMode(w word, quoted bool) (mode fieldMode, 
 		// even when "$@" itself emits no arguments.
 		return quotedAtOperandFields, positional
 	}
+	if quoted {
+		if found {
+			return quotedOperandFields, true
+		}
+		if nested {
+			return nestedQuotedOperandFields, false
+		}
+		return scalarField, false
+	}
 	ifs := e.ifs()
-	if quoted || ifs != "" && !strings.Contains(ifs, " ") {
+	if ifs != "" && !strings.Contains(ifs, " ") {
 		if !found {
-			found, _ = e.nestedPositionalOperand(w, quoted)
+			found, _ = e.nestedPositionalOperand(w)
 		}
 	} else if found {
 		return scalarField, false
 	}
 	if !found {
-		if !quoted && nested && len(w) > 1 && ifs != "" {
+		if nested && len(w) > 1 && ifs != "" {
 			return nestedAtOperandFields, false
 		}
 		return scalarField, false
 	}
-	if quoted {
-		return quotedOperandFields, true
-	}
 	return operandFields, true
 }
 
-// A selected nested operand can trigger splitting in the enclosing word.
+// An unquoted operand joins its fields when it contains an unquoted $@.
 // Look up variables without evaluating the operands. Stop at the first $@
 // or before an assignment or pattern could affect later variable lookups.
-func (e *expansion) nestedPositionalOperand(w word, quoted bool) (split, stop bool) {
+func (e *expansion) nestedPositionalOperand(w word) (split, stop bool) {
 	for _, part := range w {
 		if part.variable && part.value == "@" {
-			return quoted || !part.quoted, true
+			return !part.quoted, true
 		}
 		p := part.parameter
 		if p == nil || p.length || p.slice != nil {
@@ -215,9 +223,9 @@ func (e *expansion) nestedPositionalOperand(w word, quoted bool) (split, stop bo
 			if !p.selectsOperand(e.lookupParameter(p.name)) {
 				continue
 			}
-			split, stop := e.nestedPositionalOperand(p.operand, quoted)
+			split, stop := e.nestedPositionalOperand(p.operand)
 			if stop || p.op == syntax.AssignUnset || p.op == syntax.AssignUnsetOrNull {
-				return split && (quoted || !part.quoted), true
+				return split && !part.quoted, true
 			}
 		default:
 			return false, true
@@ -231,19 +239,20 @@ func (e *expansion) assignParameter(ctx context.Context, p *parameterExpansion, 
 	// separators for $@ and $*. Only quotes around the whole expansion
 	// protect the assigned value from field splitting and globbing.
 	var value strings.Builder
-	positional := false
+	positional, emptyQuotedAt := false, false
 	if err := e.expandParts(ctx, p.operand, false, false, false, func(part expandedPart) error {
 		if len(part.text) > maxExpansionBytes-value.Len() {
 			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 		}
 		value.WriteString(part.text)
 		positional = positional || part.positional
+		emptyQuotedAt = emptyQuotedAt || part.emptyQuotedAt
 		return nil
 	}); err != nil {
 		return err
 	}
 	name, result := p.name, value.String()
-	if err := emit(expandedPart{text: result, quoted: quoted, expanded: true, positional: positional}); err != nil {
+	if err := emit(expandedPart{text: result, quoted: quoted, expanded: true, positional: positional, emptyQuotedAt: emptyQuotedAt}); err != nil {
 		return err
 	}
 	// A ${name:=word} expansion assigns in the current shell even while
