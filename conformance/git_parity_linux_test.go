@@ -163,6 +163,13 @@ func TestLinuxCacheGitDiffAttributes(t *testing.T) {
 		`printf '[attr]a b\n[attr]b -diff a\n*.txt a diff\n' >.gitattributes; ` + edits,
 		`printf '[attr]a b\n[attr]b a\n*.txt a\n' >.gitattributes; ` + edits,
 		`printf '[attr]doc diff\nsample doc\n' >.gitattributes; echo changed >>sample; git diff`,
+		// Native Git may warn on multiple attribute file reads. Check the
+		// effect on the patch here and the diagnostic in the shell tests.
+		`printf '* binary\n*.txt -binary # plain\n' >.gitattributes; echo changed >>a.txt; git diff 2>/dev/null`,
+		`printf '[attr]doc -diff\n* doc # comment\n' >.gitattributes; echo changed >>a.txt; git diff 2>/dev/null`,
+		`printf '[attr]doc -diff bad*\n* doc\n' >.gitattributes; echo changed >>a.txt; git diff 2>/dev/null`,
+		`printf '[attr]doc -diff\n* doc\n' >dir/.gitattributes; echo changed >>dir/a.txt; git diff 2>/dev/null`,
+		`printf '[attr]doc -diff\n*.txt doc a.b-c_0=v:@#\n' >.gitattributes; ` + edits,
 		"echo '*.txt binary' >.gitattributes; echo 'a.txt -binary' >>.gitattributes; " + edits,
 		"echo '*.txt -diff' >.gitattributes; echo 'a.txt !binary' >>.gitattributes; " + edits,
 		"echo '*.txt binary' >.gitattributes; echo '*.txt !binary' >dir/.gitattributes; cd dir; " + edits,

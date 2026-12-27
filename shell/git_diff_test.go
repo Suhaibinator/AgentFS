@@ -12,6 +12,21 @@ import (
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
+func TestGitDiffInvalidAttribute(t *testing.T) {
+	ws, _, _ := gitFixture(t)
+	const attrs = "# comment\n[attr]doc -diff\n*.txt doc # comment\n*.txt -diff --bad\n[attr]doc$ -diff\n"
+	if err := ws.WriteFile(t.Context(), ".gitattributes", []byte(attrs)); err != nil {
+		t.Fatal(err)
+	}
+	status, out, diag := runScript(t, ws, "echo changed >>file.txt; git diff")
+	const want = "# is not a valid attribute name: .gitattributes:3\n" +
+		"-bad is not a valid attribute name: .gitattributes:4\n" +
+		"doc$ is not a valid attribute name: .gitattributes:5\n"
+	if status != 0 || !strings.Contains(out, "+changed\n") || diag != want {
+		t.Fatalf("status %d, stdout %q, stderr %q", status, out, diag)
+	}
+}
+
 func TestGitDiffLineLimit(t *testing.T) {
 	ws, _, _ := gitFixture(t)
 	ctx := t.Context()

@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path"
 	"regexp"
@@ -161,9 +162,20 @@ func (r gitRepo) attributeFile(ctx context.Context, dir string) ([]byte, error) 
 	return r.call.FS.BaseFile(ctx, name)
 }
 
+var gitAttributeName = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]*$`)
+
 func (a *gitDiffAttributes) parse(ctx context.Context, dir string, data []byte) ([]gitDiffRule, error) {
 	var rules []gitDiffRule
+	lineNumber := 0
+	warn := func(message string) error {
+		if a.repo.call.Stderr == nil {
+			return nil
+		}
+		return writeText(a.repo.call.Stderr, fmt.Sprintf("%s: %s:%d\n", message, path.Join(dir, ".gitattributes"), lineNumber))
+	}
+lines:
 	for line := range strings.SplitSeq(strings.TrimPrefix(string(data), utf8BOM), "\n") {
+		lineNumber++
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -171,6 +183,7 @@ func (a *gitDiffAttributes) parse(ctx context.Context, dir string, data []byte) 
 		if line == "" || line[0] == '#' || line[0] == '!' {
 			continue
 		}
+		raw := line
 		var pattern string
 		if line[0] == '"' {
 			quoted, err := strconv.QuotedPrefix(line)
@@ -192,6 +205,23 @@ func (a *gitDiffAttributes) parse(ctx context.Context, dir string, data []byte) 
 		if pattern == "" || strings.HasSuffix(pattern, "/") {
 			continue
 		}
+		// Git recognizes macro declarations after unquoting the token.
+		// A bare [attr] is still a one-character path pattern.
+		macro, declaration := strings.CutPrefix(pattern, "[attr]")
+		if declaration && macro != "" {
+			if dir != "." {
+				if err := warn(raw + " not allowed"); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if !gitAttributeName.MatchString(macro) {
+				if err := warn(macro + " is not a valid attribute name"); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
 		var fields []gitAttribute
 		for field := range strings.FieldsSeq(line) {
 			name, _, valued := strings.Cut(field, "=")
@@ -199,14 +229,18 @@ func (a *gitDiffAttributes) parse(ctx context.Context, dir string, data []byte) 
 			if strings.HasPrefix(name, "-") || strings.HasPrefix(name, "!") {
 				attr = gitAttribute{name: name[1:], unset: name[0] == '-'}
 			}
+			// One invalid field (including a trailing #) invalidates the
+			// whole line. Keep the previous rule or macro definition.
+			if !gitAttributeName.MatchString(attr.name) {
+				if err := warn(attr.name + " is not a valid attribute name"); err != nil {
+					return nil, err
+				}
+				continue lines
+			}
 			fields = append(fields, attr)
 		}
-		// Git recognizes macro declarations after unquoting the token.
-		// A bare [attr] is still a one-character path pattern.
-		if name, macro := strings.CutPrefix(pattern, "[attr]"); macro && name != "" {
-			if dir == "." {
-				a.macros[name] = fields
-			}
+		if declaration && macro != "" {
+			a.macros[macro] = fields
 			continue
 		}
 		if len(fields) == 0 {
