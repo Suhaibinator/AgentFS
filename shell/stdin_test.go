@@ -41,7 +41,7 @@ func TestEngineStdinFeedsCommandsWithoutInput(t *testing.T) {
 	}
 }
 
-func TestHeadEngineStdinOffsets(t *testing.T) {
+func TestEngineStdinOffsets(t *testing.T) {
 	const header = "==> standard input <==\n"
 	for _, tc := range []struct {
 		name, script, want, calls string
@@ -51,6 +51,8 @@ func TestHeadEngineStdinOffsets(t *testing.T) {
 		{"stream", "head -n1 - -; cat", header + "one\n\n" + header, "[head][cat]", true},
 		{"seekable omitted lines", "head -n -2; echo end; cat", "one\nend\ntwo\nthree\n", "[head][cat]", false},
 		{"stream omitted lines", "head -n -2; echo end; cat", "one\nend\n", "[head][cat]", true},
+		{"seekable grep", "grep -m1 one; cat", "one\ntwo\nthree\n", "[grep][cat]", false},
+		{"stream grep", "grep -m1 one; cat", "one\n", "[grep][cat]", true},
 		{"no read", "head -n0 - -; tail -n0 - -; cat", header + "\n" + header + "one\ntwo\nthree\n", "[cat]", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

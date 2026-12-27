@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"iter"
 	"strconv"
 	"time"
@@ -78,7 +79,7 @@ func (s *searchRun) selects(line []byte) bool {
 
 // search reads one input. It returns stopTextSearch when -q has found a
 // match, which ends the whole search.
-func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool) (result error) {
+func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix, explicit, streamed bool, stdin io.Reader) (result error) {
 	options, flags := s.options, s.options.flags
 	mode := s.inputMode(explicit)
 	s.searched = true
@@ -170,6 +171,14 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		}
 	}
 	count, selected := 0, 0
+	// GNU grep -m leaves seekable stdin just after the final selected
+	// record, even if it prints more records as trailing context. An
+	// unterminated last record has no delimiter to include in the offset.
+	resumeAfterMatch := func(offset int) {
+		if !s.ripgrep && stdin != nil && selected == options.maxCount {
+			restoreReadAhead(stdin, int64(max(0, len(data)-offset)))
+		}
+	}
 	found := func() (bool, error) {
 		// GNU grep -L reports the ordinary match status. Ripgrep
 		// --files-without-match succeeds when a name was emitted.
@@ -249,6 +258,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 		if flags['I'] {
 			return finish()
 		}
+		offset := 0
 		for _, line := range splitSearchLines(data, "\n\x00") {
 			if selected == options.maxCount {
 				break
@@ -256,12 +266,14 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			offset += len(line) + 1
 			if !s.selects(line) {
 				continue
 			}
 			if stop, err := found(); stop || err != nil {
 				return err
 			}
+			resumeAfterMatch(offset)
 			if !flags['c'] {
 				return writeText(s.call.Stderr, fmt.Sprintf("grep: %s: binary file matches\n", name))
 			}
@@ -314,6 +326,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 				if stop, err := found(); stop || err != nil {
 					return printed, true, err
 				}
+				resumeAfterMatch(offset)
 				if showContext {
 					if err := around.before(ctx, i, start, options.before); err != nil {
 						return printed, true, err

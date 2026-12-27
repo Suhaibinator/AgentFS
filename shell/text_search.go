@@ -259,7 +259,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if options.mmap != nil {
 			streamed = !*options.mmap
 		}
-		return run.search(ctx, displayName, data, prefix, explicit, streamed)
+		return run.search(ctx, displayName, data, prefix, explicit, streamed, nil)
 	}
 	var prepareSearch func(context.Context, string) error
 	prepareDir := func(name string) error {
@@ -311,7 +311,7 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 				if len(data) > defaultIntermediateBytes {
 					return fmt.Errorf("standard input exceeds %d bytes. Save it to a file and search the file", defaultIntermediateBytes)
 				}
-				return run.search(ctx, displayName, data, len(paths) > 1, true, true)
+				return run.search(ctx, displayName, data, len(paths) > 1, true, true, stdin)
 			}
 			if len(options.paths) == 0 {
 				displayName = strings.TrimPrefix(displayName, "./")
