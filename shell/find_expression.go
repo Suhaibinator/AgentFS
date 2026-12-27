@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -302,51 +301,32 @@ func findType(value string) (fs.FileMode, error) {
 }
 
 func compileFindGlob(value string, fold, utf8 bool) (func(string) bool, error) {
-	// fnmatch compares lowercased characters, including both ends of a
-	// range. Named classes and collating symbols need the original input.
-	lower := fold && !strings.Contains(value, "[:") && !strings.Contains(value, "[=") && !strings.Contains(value, "[.")
-	compile := func(value string, utf8 bool) (*regexp.Regexp, error) {
-		if lower {
-			value = strings.ToLower(value)
-		}
-		return compileGlobPattern(value, posixDialect{fnmatch: true, unicodeClasses: utf8, ignoreCase: fold && !lower})
-	}
 	if !utf8 {
 		value = patternBytes(value)
 	}
-	primary, err := compile(value, utf8)
+	primary, err := compileGlobPattern(value, posixDialect{fnmatch: true, unicodeClasses: utf8, ignoreCase: fold})
 	if err != nil {
 		return nil, err
 	}
+	if !utf8 {
+		return func(name string) bool { return primary.MatchString(patternBytes(name)) }, nil
+	}
 	// GNU find also tries a byte match after a wide-character mismatch.
 	// For example, in C.UTF-8 both '?' and '??' match a two-byte letter.
-	var fallback *regexp.Regexp
-	if utf8 && strings.ContainsAny(value, "?[") {
+	if !strings.ContainsAny(value, "?[") {
+		return primary.MatchString, nil
+	}
+	fallback, err := compileGlobPattern(patternBytes(value), posixDialect{fnmatch: true, ignoreCase: fold})
+	if err != nil {
 		// A valid character range can be invalid when split into bytes.
-		fallback, _ = compile(patternBytes(value), false)
+		return primary.MatchString, nil
 	}
 	return func(name string) bool {
-		input := name
-		if !utf8 {
-			input = patternBytes(name)
-		}
-		if lower {
-			input = strings.ToLower(input)
-		}
-		if primary.MatchString(input) {
+		if primary.MatchString(name) {
 			return true
 		}
-		if fallback == nil {
-			return false
-		}
-		input = patternBytes(name)
-		if input == name {
-			return false
-		}
-		if lower {
-			input = strings.ToLower(input)
-		}
-		return fallback.MatchString(input)
+		input := patternBytes(name)
+		return input != name && fallback.MatchString(input)
 	}, nil
 }
 

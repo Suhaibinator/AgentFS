@@ -37,6 +37,9 @@ func TestLinuxCacheFindUtilities(t *testing.T) {
 			"find glyphs -iname '[[:upper:]].TXT' | sort", "find glyphs -ipath 'GLYPHS/[[:lower:]].txt' | sort",
 			"find glyphs -iname '[A-a].TXT' | sort", "find glyphs -iname '[a-z].txt' | sort",
 			"find glyphs -iname 'Σ.txt' | sort", "find glyphs -iname '[[=a=]].TXT' | sort",
+			"find glyphs -iname '[[.a.]-[.z.]].TXT' | sort", "find glyphs -iname '[k[:lower:]].TXT' | sort",
+			"find glyphs -iname '[[.A.]-[.Z.]].txt' | sort", "find glyphs -iname '[A-[.z.]].txt' | sort",
+			"find glyphs -iname '[![:space:]a-z].TXT' | sort", "find glyphs -iname '[a-z[:digit:]].txt' | sort",
 		} {
 			t.Run(locale+"/"+script, func(t *testing.T) {
 				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: locale != "C",
@@ -45,6 +48,7 @@ func TestLinuxCacheFindUtilities(t *testing.T) {
 						{name: "glyphs/A.txt"}, {name: "glyphs/!.txt"}, {name: "glyphs/٢.txt"},
 						{name: "glyphs/\u3000.txt"}, {name: "glyphs/\u00a0.txt"}, {name: "glyphs/ .txt"},
 						{name: "glyphs/İ.txt"}, {name: "glyphs/σ.txt"}, {name: "glyphs/ς.txt"},
+						{name: "glyphs/K.txt"}, {name: "glyphs/K.txt"}, {name: "glyphs/ſ.txt"},
 					}})
 			})
 		}

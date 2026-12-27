@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -91,7 +92,14 @@ func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, e
 			}
 		}
 		r, width := utf8.DecodeRuneInString(pattern[i:])
-		re.WriteString(posixRunePattern(r, dialect))
+		if dialect.fnmatch && dialect.ignoreCase {
+			r = unicode.ToLower(r)
+			re.WriteByte('[')
+			writeFindFoldedRange(&re, r, r)
+			re.WriteByte(']')
+		} else {
+			re.WriteString(regexp.QuoteMeta(pattern[i : i+width]))
+		}
 		i += width
 	}
 	re.WriteString(`\z`)

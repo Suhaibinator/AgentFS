@@ -1049,6 +1049,12 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 		i++
 	}
 	header := class.Len()
+	// fnmatch folds individual characters and range endpoints. Named
+	// classes, collating symbols and equivalence classes remain exact.
+	foldFind := dialect.fnmatch && dialect.ignoreCase
+	if foldFind {
+		dialect.ignoreCase = false
+	}
 	invalid := false
 	member := func() (rune, bool, error) {
 		if i >= len(p) {
@@ -1069,9 +1075,6 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 					return '[', true, nil
 				}
 				i += width + 4
-				if dialect.fnmatch {
-					dialect.ignoreCase = false
-				}
 				fmt.Fprintf(&class, `\x{%X}`, r)
 				return 0, false, nil
 			}
@@ -1083,16 +1086,9 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			i += end + 4
 			if kind == ':' {
 				if dialect.shellGlob {
-					if dialect.fnmatch {
-						// fnmatch tests named classes on the original character,
-						// even with FNM_CASEFOLD, and has no Bash extensions.
-						if !posixClassNames[name] {
-							invalid = true
-							return 0, false, nil
-						}
-						if name == "upper" || name == "lower" {
-							dialect.ignoreCase = false
-						}
+					if dialect.fnmatch && !posixClassNames[name] {
+						invalid = true
+						return 0, false, nil
 					}
 					class.WriteString(shellGlobClass(name, dialect.unicodeClasses))
 					return 0, false, nil
@@ -1164,14 +1160,25 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			}
 			continue
 		}
+		if foldFind && !collating {
+			low = unicode.ToLower(low)
+		}
 		if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
 			i++
 			if p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
 				return "", 0, errors.New("invalid range end")
 			}
+			highCollating := foldFind && strings.HasPrefix(p[i:], "[.")
 			high, _, err := member()
 			if err != nil {
 				return "", 0, err
+			}
+			if foldFind {
+				if !highCollating {
+					high = unicode.ToLower(high)
+				}
+				writeFindFoldedRange(&class, low, high)
+				continue
 			}
 			if high >= low {
 				fmt.Fprintf(&class, `\x{%X}-\x{%X}`, low, high)
@@ -1185,8 +1192,9 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			if !dialect.gitWildmatch {
 				return "", 0, reversedRange{low, high}
 			}
-		} else if collating {
-			dialect.ignoreCase = false
+		} else if foldFind && !collating {
+			writeFindFoldedRange(&class, low, low)
+			continue
 		}
 		fmt.Fprintf(&class, `\x{%X}`, low)
 	}
