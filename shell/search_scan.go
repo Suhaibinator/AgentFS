@@ -64,11 +64,15 @@ type searchRun struct {
 }
 
 func (s *searchRun) writeResult(value string) error {
-	// GNU grep writes whole records with fwrite. With -o it writes
-	// the terminator separately, so a final full block stays pending.
-	if out, ok := s.call.Stdout.(*bufferedFileOutput); ok && !s.ripgrep && !s.options.flags['o'] && len(value) >= out.Size() {
+	out, buffered := s.call.Stdout.(*bufferedFileOutput)
+	switch {
+	case buffered && s.ripgrep:
+		s.outputErr = out.writeRipgrep(value)
+	case buffered && len(value) >= out.Size() && !s.options.flags['o']:
+		// GNU grep writes whole records with fwrite. With -o it writes
+		// the terminator separately, so a final full block stays pending.
 		s.outputErr = writeGNUBlock(out, []byte(value), !s.wroteOutput)
-	} else {
+	default:
 		s.outputErr = writeText(s.call.Stdout, value)
 	}
 	s.wroteOutput = s.wroteOutput || len(value) > 0
@@ -401,7 +405,7 @@ func (s *searchRun) search(ctx context.Context, name string, data []byte, prefix
 			prefix := options.matchPrefix(header, i, -1, start)
 			// The prefix is a separate write. A prefixed line that just
 			// fills the first block stays buffered until the next write.
-			if _, ok := s.call.Stdout.(*bufferedFileOutput); ok && !s.ripgrep && prefix != "" {
+			if _, ok := s.call.Stdout.(*bufferedFileOutput); ok && prefix != "" {
 				if err := output(prefix); err != nil {
 					return printed, true, err
 				}

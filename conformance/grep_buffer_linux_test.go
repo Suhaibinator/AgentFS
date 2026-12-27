@@ -31,6 +31,23 @@ func TestLinuxCacheGrepBuffer(t *testing.T) {
 	}
 }
 
+func TestLinuxCacheRipgrepBuffer(t *testing.T) {
+	for _, args := range []string{
+		"--no-filename short", "--no-filename exact", "--no-filename long",
+		"short", "exact", "long", "-n short", "-n long",
+		"--no-filename first short", "--no-filename first exact",
+	} {
+		t.Run(args, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: "rg --sort path -m1 -e . " + args + " z >z", files: []extraFile{
+				{name: "short", data: strings.Repeat("s", 8190) + "\n"},
+				{name: "exact", data: strings.Repeat("e", 8191) + "\n"},
+				{name: "long", data: strings.Repeat("l", 8999) + "\n"},
+				{name: "first", data: "1\n"},
+			}})
+		})
+	}
+}
+
 func TestLinuxCacheGrepBinaryContext(t *testing.T) {
 	for _, args := range []string{
 		"-A1 foo binary a", "-B1 foo binary binary a", "-C0 foo a binary a",

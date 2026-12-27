@@ -19,7 +19,53 @@ type openFiles map[string]*redirectFile
 // Pipes and host streams keep their usual streaming behavior.
 type bufferedFileOutput struct {
 	*bufio.Writer
-	dst io.Writer
+	dst   io.Writer
+	lines *ripgrepLines
+}
+
+// Ripgrep's block writer wraps Rust's line-buffered stdout. A filename
+// prefix flushed on its own is still private until the line arrives.
+type ripgrepLines struct{ *bufio.Writer }
+
+func (w *ripgrepLines) Write(p []byte) (int, error) {
+	end := bytes.LastIndexByte(p, '\n') + 1
+	if end == 0 {
+		return w.Writer.Write(p)
+	}
+	if n, err := w.Writer.Write(p[:end]); err != nil {
+		return n, err
+	}
+	if err := w.Flush(); err != nil {
+		return end, err
+	}
+	n, err := w.Writer.Write(p[end:])
+	return end + n, err
+}
+
+// Rust's BufWriter flushes the pending bytes before a write that
+// won't fit. Writes at least as large as its buffer bypass it entirely.
+func (out *bufferedFileOutput) writeRipgrep(value string) error {
+	if out.lines == nil {
+		out.lines = &ripgrepLines{bufio.NewWriterSize(out.dst, 1024)}
+		out.Writer.Reset(out.lines)
+	}
+	if len(value) > out.Available() {
+		if err := out.Writer.Flush(); err != nil {
+			return err
+		}
+	}
+	if len(value) >= out.Size() {
+		_, err := out.lines.Write([]byte(value))
+		return err
+	}
+	return writeText(out.Writer, value)
+}
+
+func (out *bufferedFileOutput) Flush() error {
+	if err := out.Writer.Flush(); err != nil || out.lines == nil {
+		return err
+	}
+	return out.lines.Flush()
 }
 
 func bufferFileOutput(command Command, size int) Command {
@@ -28,7 +74,7 @@ func bufferFileOutput(command Command, size int) Command {
 		if outputRedirect(dst) == nil {
 			return command(ctx, call)
 		}
-		out := &bufferedFileOutput{bufio.NewWriterSize(dst, size), dst}
+		out := &bufferedFileOutput{Writer: bufio.NewWriterSize(dst, size), dst: dst}
 		call.Stdout = out
 		err := command(ctx, call)
 		call.Stdout = dst
