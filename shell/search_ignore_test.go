@@ -444,3 +444,25 @@ func TestRipgrepGitignoreDiagnosticsOutsideRepository(t *testing.T) {
 		}
 	}
 }
+
+func TestRipgrepUnrestrictedLimit(t *testing.T) {
+	workspace, err := vfs.Open(vfs.NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const short = "rg: error parsing flag -u: flag can only be repeated up to 3 times\n"
+	const long = "rg: error parsing flag --unrestricted: flag can only be repeated up to 3 times\n"
+	for _, tc := range []struct{ args, want string }{
+		{"-uuuuY", short},
+		{"-uuuYuu", "rg: unrecognized flag -Y\n"},
+		{"-uu --ignore --unrestricted --unrestricted", long},
+		{"--unrestricted -uu -u=s", short},
+		{"-uuu --unrestricted=s", long},
+		{"--help -uuuu", short},
+	} {
+		out, stderr, status := runShellScript(t, workspace, "rg "+tc.args)
+		if status != 2 || out != "" || stderr != tc.want {
+			t.Errorf("%s: status %d, stdout %q, stderr %q, want %q", tc.args, status, out, stderr, tc.want)
+		}
+	}
+}
