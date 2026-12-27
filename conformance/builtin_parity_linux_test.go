@@ -20,6 +20,8 @@ func TestLinuxCacheLocalAndRead(t *testing.T) {
 			"IFS='界 ' read -r a b <<'EOF'\n  a 界  b 界 c   \nEOF\nprintf '<%s><%s>' \"$a\" \"$b\"",
 			"IFS=é read a b <<'EOF'\nÂ\\éaé©\nEOF\nprintf '<%s><%s>' \"$a\" \"$b\"",
 			"IFS=':é' read -r a b c <<'EOF'\n:éxyz\nEOF\nprintf '<%s><%s><%s>' \"$a\" \"$b\" \"$c\"",
+			"IFS=' é' read a b <<'EOF'\nfirstésecond third\\ \nEOF\nprintf '<%s><%s>' \"$a\" \"$b\"",
+			"while read a; do printf '<%s>' \"$a\"; done <<'EOF'\none\\ \none two\\ \none two\\\t\\ \nEOF",
 		} {
 			t.Run(locale+"/"+script, func(t *testing.T) {
 				runOracle(t, oracleCase{linuxMatrix: true, utf8: locale == "C.UTF-8", script: script})

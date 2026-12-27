@@ -212,9 +212,10 @@ func readFields(env map[string]string, names []string, line []readByte, ifs stri
 		}
 		return 1, isSeparator(b)
 	}
-	isSpace := func(b readByte) bool {
-		return isSeparator(b) && (b.value == ' ' || b.value == '\t' || b.value == '\n')
+	isIFSSpace := func(value byte) bool {
+		return delimiters[value] && (value == ' ' || value == '\t' || value == '\n')
 	}
+	isSpace := func(b readByte) bool { return !b.escaped && isIFSSpace(b.value) }
 	for len(line) > 0 && isSpace(line[0]) {
 		line = line[1:]
 	}
@@ -245,9 +246,10 @@ func readFields(env map[string]string, names []string, line []readByte, ifs stri
 		}
 		if i == len(names)-1 && next < len(line) {
 			// When fields outnumber names, the final name receives the
-			// unconsumed text, including its intervening separators.
+			// unconsumed text, including its intervening separators. Bash
+			// trims trailing IFS whitespace after unescaping this remainder.
 			fieldEnd = len(line)
-			for fieldEnd > 0 && isSpace(line[fieldEnd-1]) {
+			for fieldEnd > 0 && isIFSSpace(line[fieldEnd-1].value) {
 				fieldEnd--
 			}
 		}
