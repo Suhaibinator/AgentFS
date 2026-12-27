@@ -160,6 +160,7 @@ func TestLinuxCacheGNUTextBehavior(t *testing.T) {
 		"{ head -n 1; cat; } <<'EOF'\nfirst\nsecond\nEOF\n",
 		"{ tail -n 0; cat; } <a.txt",
 		"uniq b.txt", "printf 'alpha' | uniq",
+		"printf 'a\\nB\\n' | sort", "printf 'a\\nB\\n' | LC_ALL=C.UTF-8 sort",
 		"printf 'alpha\\nalpha\\n' | uniq -du", "printf 'alpha\\nalpha\\n' | uniq -ud",
 	} {
 		t.Run(script, func(t *testing.T) {
