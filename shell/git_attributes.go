@@ -145,6 +145,11 @@ func gitDiffRules(ctx context.Context, data []byte) ([]gitDiffRule, error) {
 		if pattern == "" || strings.HasSuffix(pattern, "/") {
 			continue
 		}
+		// Git recognizes macro declarations after unquoting the token.
+		// A bare [attr] is still a one-character path pattern.
+		if name, macro := strings.CutPrefix(pattern, "[attr]"); macro && name != "" {
+			continue
+		}
 		var rule gitDiffRule
 		hasBinary := false
 		for field := range strings.FieldsSeq(line) {
