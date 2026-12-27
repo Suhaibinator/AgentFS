@@ -33,6 +33,7 @@ func TestLinuxCacheLocalAndRead(t *testing.T) {
 func TestLinuxCacheConditionalIntegers(t *testing.T) {
 	for _, script := range []string{
 		`[[ 010 -eq 8 ]]`, `[[ -010 -eq -8 ]]`, `[[ +010 -eq 8 ]]`,
+		`[[ " - 010 " -eq -8 && "+ - 0x10" -eq -16 && "- - 2#10" -eq 2 ]]`,
 		`[[ 0xff -eq 255 ]]`, `[[ 2#101 -eq 5 ]]`, `[[ 10#010 -eq 10 ]]`,
 		`[[ 64#_ -eq 63 ]]`, `[[ 0x -eq 0 ]]`, `[[ 18446744073709551615 -eq -1 ]]`,
 		`[[ 010 -gt 7 && 010 -lt 9 && 010 -le 8 && 010 -ge 8 && 010 -ne 10 ]]`,
@@ -41,6 +42,7 @@ func TestLinuxCacheConditionalIntegers(t *testing.T) {
 		`[ 010 -eq 10 ] && test 010 -eq 10 && [[ 010 -eq 8 ]]`,
 		`[[ 09 -eq 9 ]]`, `[[ +09 -eq 9 ]]`, `[[ 1 -ne 08 ]]`, `[[ 2#2 -eq 0 ]]`,
 		`[[ 65#x -eq 0 ]]`, `[[ 2# -eq 0 ]]`, `[[ 0#1 -eq 0 ]]`,
+		`[[ 08#10 -eq 0 ]]`, `[[ 0xff#10 -eq 0 ]]`, `[[ "+" -eq 0 ]]`,
 		`[[ ! 09 -eq 0 ]]`, `[[ 09 -eq 9 || fallback ]]`, "echo previous\n[[ 09 -ne 1 ]]",
 	} {
 		t.Run(script, func(t *testing.T) {
@@ -52,6 +54,8 @@ func TestLinuxCacheConditionalIntegers(t *testing.T) {
 func TestLinuxCacheArithmeticShifts(t *testing.T) {
 	for _, script := range []string{
 		`echo $((128 >> 65))`,
+		`n=' - 010 '; echo $((n >> 65)) $((0x << 65)) $((1 + 0X))`,
+		`data=abcdef; echo "${data:0x:2}"`,
 		`echo $((7 << 64)) $((7 << 65)) $((7 << 129))`,
 		`echo $((-128 >> 65)) $((-128 >> -1)) $((1 << -1))`,
 		`echo $((128 >> -63)) $((5 << -64)) $((5 << -127))`,
