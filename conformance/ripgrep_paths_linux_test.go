@@ -32,6 +32,27 @@ func TestLinuxCacheRipgrepDirectoryLinkIgnores(t *testing.T) {
 	}
 }
 
+// Moving dir/link makes .git point to ../a.txt, initially a regular file.
+// Only a valid marker stops inheritance of the outer repository's rules.
+func TestLinuxCacheRipgrepLinkedGitMarker(t *testing.T) {
+	const setup = "mkdir -p dir/.git/info; echo exclude >dir/.git/info/exclude; mv dir/link dir/none/.git; "
+	const directory = "rm dir/a.txt; mkdir -p dir/a.txt/info; echo own >dir/a.txt/info/exclude; "
+	for _, script := range []string{
+		"rg --files --sort path dir/dangling/sub",
+		"rm dir/a.txt; rg --files --sort path dir/dangling/sub",
+		directory + "rg --files --sort path dir/dangling/sub",
+		directory + "rg --files --sort path --no-require-git dir/dangling/sub",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, links: true, script: setup + script, files: []extraFile{
+				{name: "dir/.gitignore", data: "git\n"}, {name: "dir/none/.gitignore", data: "local\n"},
+				{name: "dir/none/sub/keep"}, {name: "dir/none/sub/git"}, {name: "dir/none/sub/local"},
+				{name: "dir/none/sub/exclude"}, {name: "dir/none/sub/own"},
+			}})
+		})
+	}
+}
+
 // --no-ignore-parent still discovers the repository and reports malformed
 // ancestor rules. Only rules at or below the search root filter the walk.
 func TestLinuxCacheRipgrepNoIgnoreParent(t *testing.T) {

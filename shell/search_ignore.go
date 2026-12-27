@@ -94,9 +94,9 @@ func isIgnoreFile(entry scm.Entry) bool {
 	return entry.Mode.IsRegular() || entry.Mode.Type() == fs.ModeSymlink
 }
 
-// Ripgrep skips inaccessible ignore files in parent directories.
+// Ripgrep skips inaccessible parent ignore files and repository markers.
 // Match local path errors directly so wrapped provider failures propagate.
-func inaccessibleParentIgnore(err error) bool {
+func inaccessibleIgnorePath(err error) bool {
 	if e, ok := err.(*fs.PathError); ok {
 		err = e.Err
 	}
@@ -116,6 +116,32 @@ func lookupIgnoreEntry(entries []scm.Entry, name string) (scm.Entry, bool) {
 		return scm.Entry{}, false
 	}
 	return entries[i], true
+}
+
+// A .git file or directory starts a repository. Only a directory supplies
+// info/exclude. Resolve a linked marker through the same VFS as the walk.
+func (o *textSearch) gitMarker(ctx context.Context, filesystem *vfs.FS, dir string, entries []scm.Entry) (found bool, gitDir string, err error) {
+	if o.noVCS || o.noRequireGit && o.noExclude {
+		return false, "", nil
+	}
+	git, ok := lookupIgnoreEntry(entries, ".git")
+	if !ok {
+		return false, "", nil
+	}
+	name := path.Join(dir, ".git")
+	if git.Mode.Type() == fs.ModeSymlink {
+		name, git, err = resolveTextPath(ctx, filesystem, name)
+		if err != nil {
+			if inaccessibleIgnorePath(err) {
+				return false, "", ctx.Err()
+			}
+			return false, "", err
+		}
+	}
+	if git.Mode.IsDir() {
+		return true, name, nil
+	}
+	return git.Mode.IsRegular(), "", nil
 }
 
 // Command-line ignore files have lower precedence than repository rules.
@@ -162,16 +188,19 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target, actual string, options *te
 		if skipImplicit {
 			return nil
 		}
-		git, hasGit := lookupIgnoreEntry(entries, ".git")
-		if hasGit && (git.Mode.IsDir() || git.Mode.IsRegular()) {
+		hasGit, gitDir, err := options.gitMarker(ctx, filesystem, resolved, entries)
+		if err != nil {
+			return err
+		}
+		if hasGit {
 			gitDirs[dir] = true
 		}
 		// With --no-ignore-parent ripgrep still checks ancestor files
 		// for errors, even a .gitignore outside a repository.
 		diagnosticsOnly := parent && options.noParent
 		read := func(name string) ([]byte, error) {
-			data, err := readTextFile(ctx, filesystem, path.Join(resolved, name))
-			if parent && err != nil && inaccessibleParentIgnore(err) {
+			data, err := readTextFile(ctx, filesystem, name)
+			if parent && err != nil && inaccessibleIgnorePath(err) {
 				return nil, ctx.Err()
 			}
 			return data, err
@@ -182,11 +211,11 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target, actual string, options *te
 		}
 		// A nested repository starts new Git exclusions and .gitignore
 		// rules. The two dot-file families still inherit across its root.
-		if gitDirs[dir] && !options.noRequireGit {
+		if hasGit && !options.noRequireGit {
 			inherited[0], inherited[1] = nil, nil
 		}
-		if hasGit && git.Mode.IsDir() && !options.noVCS && !options.noExclude {
-			data, err := read(".git/info/exclude")
+		if gitDir != "" && !options.noExclude {
+			data, err := read(path.Join(gitDir, "info/exclude"))
 			if err != nil && (parent || !errors.Is(err, fs.ErrNotExist)) {
 				return err
 			}
@@ -219,7 +248,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target, actual string, options *te
 					continue
 				}
 			}
-			data, err := read(name)
+			data, err := read(path.Join(resolved, name))
 			if err != nil {
 				return err
 			}

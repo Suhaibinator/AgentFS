@@ -168,6 +168,53 @@ func TestRipgrepDirectoryLinkIgnores(t *testing.T) {
 	}
 }
 
+func TestRipgrepLinkedGitMarkerErrors(t *testing.T) {
+	ctx := t.Context()
+	memory := scm.NewMemory()
+	pin, err := memory.Seed("repo", "main", map[string][]byte{
+		"src/pkg/keep": []byte("hit\n"), "alt/pkg/keep": []byte("hit\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err = memory.Publish(ctx, "repo", "main", pin, []scm.Change{
+		{Path: "broken", Mode: fs.ModeSymlink | 0777, Data: []byte("metadata")},
+	}, "Add linked Git marker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := vfs.NewState()
+	state.Mounts["/repo"] = vfs.Mount{Provider: "test", Repository: "repo", Commit: pin}
+	workspace, err := vfs.Open(state, map[string]scm.Provider{"test": failedRead{memory, fs.ErrPermission}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestTree(t, workspace, map[string]string{"/outside/info/exclude": "keep\n"})
+	for name, target := range map[string]string{
+		"/repo/alias": "src/pkg", "/repo/src/.git": "../broken",
+		"/repo/other": "alt/pkg", "/repo/alt/.git": "/outside",
+	} {
+		if err := workspace.WriteLink(ctx, name, []byte(target), fs.ModeSymlink|0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A local mount boundary prevents discovery through that marker.
+	// A denied provider read must fail the search using the logical name.
+	for _, test := range []struct{ args, want string }{
+		{"/repo/other", "/repo/other/keep\n"},
+		{"--no-ignore-vcs /repo/alias", "/repo/alias/keep\n"},
+	} {
+		got, stderr, status := runShellScript(t, workspace, "rg --files "+test.args)
+		if status != 0 || got != test.want || stderr != "" {
+			t.Errorf("%s: status %d, stdout %q, stderr %q", test.args, status, got, stderr)
+		}
+	}
+	got, stderr, status := runShellScript(t, workspace, "rg --files /repo/alias")
+	if status != 2 || got != "" || !strings.Contains(stderr, "/repo/alias") || !strings.Contains(stderr, "Permission denied") {
+		t.Errorf("denied marker: status %d, stdout %q, stderr %q", status, got, stderr)
+	}
+}
+
 type ripgrepDirectoryCounter struct {
 	scm.Provider
 	reads map[string]int
