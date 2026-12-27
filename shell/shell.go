@@ -415,6 +415,10 @@ func (r *runner) command(ctx context.Context, command simpleCommand, call *Call,
 			if err != nil {
 				return redirectError(call, target, err)
 			}
+			if entry.Mode.IsDir() {
+				call.Stdin, call.HasStdin = directoryInput{}, true
+				continue
+			}
 			if entry.Mode.IsRegular() && entry.Mode.Perm()&0400 == 0 {
 				return redirectError(call, target, fs.ErrPermission)
 			}
@@ -677,6 +681,12 @@ func (s *scriptInput) Read(p []byte) (int, error) {
 	}
 	return s.input.Read(p)
 }
+
+// Linux can open a directory for reading. A command that never reads
+// the descriptor, such as export, still runs normally.
+type directoryInput struct{}
+
+func (directoryInput) Read([]byte) (int, error) { return 0, syscall.EISDIR }
 
 // fileInput is standard input redirected from a file. The commands of a
 // brace group share it as they would share an open file description, so each
