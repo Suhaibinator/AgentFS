@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Suhaibinator/AgentFS/internal/searchscope"
 	"github.com/Suhaibinator/AgentFS/scm"
 	"github.com/Suhaibinator/AgentFS/scm/githttp"
 	"github.com/Suhaibinator/AgentFS/scm/github"
@@ -223,6 +224,13 @@ func (g *gitHubRemote) PrepareSearch(ctx context.Context, repo, commit string) e
 		return preparer.PrepareSearch(ctx, repo, commit)
 	}
 	return nil
+}
+
+func (g *gitHubRemote) ReadFileForSearch(ctx context.Context, repo, commit, name string, literal searchscope.Literal) ([]byte, error) {
+	if reader, ok := g.Provider.(searchscope.FileReader); ok {
+		return reader.ReadFileForSearch(ctx, repo, commit, name, literal)
+	}
+	return g.Provider.ReadFile(ctx, repo, commit, name)
 }
 
 func (g *gitHubRemote) PublishAuthor(repo string) (string, string, bool) {
