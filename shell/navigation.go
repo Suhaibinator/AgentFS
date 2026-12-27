@@ -38,10 +38,12 @@ func pwd(_ context.Context, call *Call) error {
 
 func cd(ctx context.Context, call *Call) error {
 	args := call.Args
+	physical := false
 	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && args[0] != "--" {
 		if strings.Trim(args[0][1:], "LP") != "" {
 			return usageErrorf("unsupported option %q", args[0])
 		}
+		physical = strings.HasSuffix(args[0], "P")
 		args = args[1:]
 	}
 	previous := false
@@ -80,19 +82,16 @@ func cd(ctx context.Context, call *Call) error {
 		}
 		target = home
 	}
-	if target == "" {
-		target = "."
-	}
 	from, ok := env["PWD"]
 	if !ok {
 		from = call.FS.State.Cwd
 	}
 	search := ""
 	first, _, _ := strings.Cut(target, "/")
-	if !previous && len(args) == 1 && first != "" && first != "." && first != ".." {
+	if !previous && len(args) == 1 && !path.IsAbs(target) && first != "." && first != ".." {
 		search = env["CDPATH"]
 	}
-	found, err := cdSearch(ctx, call, search, target)
+	found, err := cdSearch(ctx, call, search, target, physical)
 	if err != nil {
 		if ctx.Err() != nil || isLimitError(err) {
 			return err
@@ -113,35 +112,49 @@ func cd(ctx context.Context, call *Call) error {
 	if previous {
 		return writeText(call.Stdout, target+"\n")
 	}
-	if found {
-		return writeText(call.Stdout, call.FS.State.Cwd+"\n")
+	if found != "" {
+		return writeText(call.Stdout, found+"\n")
 	}
 	return nil
 }
 
 // Bash tries CDPATH entries in order, then the original path. Only
 // successful lookups through a nonempty entry print the new directory.
-func cdSearch(ctx context.Context, call *Call, search, target string) (bool, error) {
+// With -P the printed path preserves the spelling of the successful lookup.
+func cdSearch(ctx context.Context, call *Call, search, target string, physical bool) (string, error) {
 	if search != "" {
 		for base := range strings.SplitSeq(search, ":") {
 			if call.shell != nil {
 				if err := call.shell.budget.take(ctx); err != nil {
-					return false, err
+					return "", err
 				}
 			}
-			name := target
-			if base != "" {
-				// Keep parent components for the VFS to check.
-				name = base + "/" + target
+			dir := base
+			if dir == "" {
+				dir = "."
 			}
+			// Keep parent components for the VFS to check.
+			name := strings.TrimSuffix(dir, "/") + "/" + target
 			if err := call.FS.Chdir(ctx, name); err == nil {
-				return base != "", nil
+				if base == "" {
+					return "", nil
+				}
+				if physical {
+					return name, nil
+				}
+				return call.FS.State.Cwd, nil
 			} else if ctx.Err() != nil {
-				return false, ctx.Err()
+				return "", ctx.Err()
 			}
 		}
 	}
-	return false, call.FS.Chdir(ctx, target)
+	if target == "" {
+		if physical {
+			return "", fs.ErrNotExist
+		}
+		target = "."
+	}
+	return "", call.FS.Chdir(ctx, target)
 }
 
 func ls(ctx context.Context, call *Call) error {
