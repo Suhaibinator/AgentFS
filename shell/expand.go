@@ -334,9 +334,16 @@ func (p piece) isExpansion() bool {
 // containing word is split. A selected parameter operand contributes its parts
 // directly so quotes inside ${NAME:-word} survive unquoted use of the expansion.
 func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, operand bool, emit func(expandedPart) error) error {
+	emptyStar := false
 	for index, p := range w {
 		partQuoted := quoted || p.quoted
 		if split && p.variable && (p.value == "@" || p.value == "*" && !partQuoted) {
+			// Bash remembers a quoted empty $* while expanding an
+			// operand. A later $@ for that same single empty argument
+			// contributes no additional field.
+			if emptyStar && p.value == "@" {
+				continue
+			}
 			if err := e.expandPositionals(p.value, partQuoted, operand, emit); err != nil {
 				return err
 			}
@@ -357,6 +364,9 @@ func (e *expansion) expandParts(ctx context.Context, w word, split, quoted, oper
 		s, err := e.expandPiece(ctx, p, operand && !partQuoted)
 		if err != nil {
 			return err
+		}
+		if quoted && operand && p.variable && p.value == "*" && s == "" && len(e.positionals) == 1 {
+			emptyStar = true
 		}
 		if err := emit(expandedPart{
 			text: s, quoted: partQuoted || p.tilde, expanded: p.isExpansion() || operand && !partQuoted,
