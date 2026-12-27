@@ -2,6 +2,31 @@ package conformance
 
 import "testing"
 
+// --no-ignore-parent still discovers the repository and reports malformed
+// ancestor rules. Only rules at or below the search root filter the walk.
+func TestLinuxCacheRipgrepNoIgnoreParent(t *testing.T) {
+	const setup = "mkdir -p .git/info; echo exclude >.git/info/exclude; "
+	for _, script := range []string{
+		"rg --files --sort path --no-ignore-parent dir",
+		"cd dir; rg --files --sort path --no-ignore-parent .",
+		"rg --files --sort path --no-ignore-parent --ignore-file extra dir",
+		"rg --files --sort path --no-ignore-parent --ignore-parent dir",
+		"echo '{broken' >>.ignore; rg --files --sort path --no-ignore-parent dir",
+		"echo '{broken' >>.gitignore; rg --files --sort path --no-ignore-parent dir",
+		"echo '{broken' >>.ignore; rg --files --sort path --no-ignore-parent --no-ignore-vcs dir",
+		"echo '{broken' >>.ignore; rg --files --sort path --no-ignore-parent --no-ignore dir",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: setup + script, files: []extraFile{
+				{name: ".ignore", data: "a.txt\n"}, {name: ".gitignore", data: "parent\n"},
+				{name: "dir/.gitignore", data: "sub/local\n"}, {name: "dir/sub/.gitignore", data: "nested\n"},
+				{name: "dir/sub/parent"}, {name: "dir/sub/exclude"}, {name: "dir/sub/local"}, {name: "dir/sub/nested"},
+				{name: "extra", data: "dir/sub/parent\n"},
+			}})
+		})
+	}
+}
+
 // A recursive content search skips its own open output. An explicit
 // operand can read the old content, and --files still lists the path.
 func TestLinuxCacheRipgrepOpenOutput(t *testing.T) {

@@ -60,6 +60,7 @@ func TestRipgrepIgnoreFiles(t *testing.T) {
 	run("echo a > /scratch/.rgignore; rg needle /scratch/a", 0, "/scratch/a/visible:needle\n", "")
 	run("rg needle /scratch; echo $?", 0, "1\n", "")
 	run("rg needle /repo/dir", 1, "", "")
+	run("rg --no-ignore-parent needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
 	run("rg --no-ignore needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
 	run("rm /repo/.gitignore; rg needle /repo/dir", 0, "/repo/dir/example.txt:needle repo\n", "")
 	if err := workspace.WriteLink(ctx, "/repo/dir/.ignore", []byte("example.txt"), fs.ModeSymlink|0777); err != nil {
@@ -92,6 +93,26 @@ func TestRipgrepIgnoreFiles(t *testing.T) {
 	run("rg --files --no-ignore-parent -t go src", 0, "src/.hidden.go\nsrc/keep.go\nsrc/skip.go\n", "")
 	run("rg --files --no-ignore-parent -g 'src/skip.go' src", 0, "src/skip.go\n", "")
 	run("rg --files --no-ignore --ignore-file patterns src", 0, "src/skip.go\n", "")
+
+	// The worktree marker is two levels above src. Removing it disables
+	// local .gitignore rules, but the parent is still checked for errors.
+	run("echo keep.go >src/.gitignore; rg --files --no-ignore-parent src", 0, "src/skip.go\n", "")
+	run("rm /tree/.git; rg --files --no-ignore-parent src", 0, "src/keep.go\nsrc/skip.go\n", "")
+	run("rg --files --no-ignore-parent --no-require-git src", 0, "src/skip.go\n", "")
+	run("echo '{broken' >>.gitignore; rg --files --no-ignore-parent src", 2, "src/keep.go\nsrc/skip.go\n", "/tree/sub/.gitignore: line 2")
+
+	// Inspect the resolved ancestors without changing the output spelling.
+	// Unreadable or dangling parent ignore files must not abort the walk.
+	run("mkdir -p /tree/.git/info; >.gitignore", 0, "", "")
+	if err := workspace.WriteFileMode(ctx, "/tree/.git/info/exclude", []byte("{broken\n"), 0200); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"/alias": "tree", "/tree/.ignore": "missing", "/tree/.rgignore": ".rgignore"} {
+		if err := workspace.WriteLink(ctx, name, []byte(target), fs.ModeSymlink|0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("rg --files --no-ignore-parent /alias/sub/src", 0, "/alias/sub/src/skip.go\n", "")
 
 	run("mkdir /ignored; cd /ignored; echo needle > file; echo '*' > .ignore; rg needle", 2, "", "No files were searched")
 	run("rg -q needle", 2, "", "No files were searched")

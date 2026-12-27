@@ -11,6 +11,7 @@ import (
 	"regexp/syntax"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -82,6 +83,19 @@ func isIgnoreFile(entry scm.Entry) bool {
 	return entry.Mode.IsRegular() || entry.Mode.Type() == fs.ModeSymlink
 }
 
+// Skip inaccessible files when checking parents only for diagnostics.
+// Match local path errors directly so wrapped provider failures propagate.
+func inaccessibleParentIgnore(err error) bool {
+	if e, ok := err.(*fs.PathError); ok {
+		err = e.Err
+	}
+	switch err {
+	case fs.ErrNotExist, fs.ErrPermission, syscall.ELOOP, syscall.EISDIR, syscall.ENOTDIR, syscall.ENAMETOOLONG:
+		return true
+	}
+	return false
+}
+
 // VFS ReadDir sorts entries by name. Only a few fixed names matter to rg.
 func lookupIgnoreEntry(entries []scm.Entry, name string) (scm.Entry, bool) {
 	i, found := slices.BinarySearchFunc(entries, name, func(entry scm.Entry, name string) int {
@@ -141,17 +155,27 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 		if hasGit && (git.Mode.IsDir() || git.Mode.IsRegular()) {
 			gitDirs[dir] = true
 		}
+		// With --no-ignore-parent ripgrep still checks ancestor files
+		// for errors, even a .gitignore outside a repository.
+		diagnosticsOnly := parent && options.noParent
+		read := func(name string) ([]byte, error) {
+			data, err := readTextFile(ctx, filesystem, path.Join(resolved, name))
+			if diagnosticsOnly && err != nil && inaccessibleParentIgnore(err) {
+				return nil, ctx.Err()
+			}
+			return data, err
+		}
 		var inherited families
 		if dir != "/" {
 			inherited = rules[path.Dir(dir)]
 		}
 		inherited[0] = options.extraRules
 		if hasGit && git.Mode.IsDir() && !options.noVCS && !options.noExclude {
-			data, err := readTextFile(ctx, filesystem, path.Join(resolved, ".git/info/exclude"))
+			data, err := read(".git/info/exclude")
 			if err == nil {
 				inherited[1], err = options.ignoreRules(dir, strings.TrimSuffix(display, "/")+"/.git/info/exclude", string(data), options.foldIgnore, parent)
 			}
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err != nil && (diagnosticsOnly || !errors.Is(err, fs.ErrNotExist)) {
 				return err
 			}
 		}
@@ -163,7 +187,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 			if !ok || !isIgnoreFile(entry) {
 				continue
 			}
-			if name == ".gitignore" {
+			if name == ".gitignore" && !diagnosticsOnly {
 				_, _, mounted := filesystem.MountFor(dir)
 				isRepo := mounted || options.noRequireGit
 				for parent := dir; !isRepo; parent = path.Dir(parent) {
@@ -176,7 +200,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 					continue
 				}
 			}
-			data, err := readTextFile(ctx, filesystem, path.Join(resolved, name))
+			data, err := read(name)
 			if err != nil {
 				return err
 			}
@@ -186,11 +210,13 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 			if err != nil {
 				return err
 			}
-			if len(parsed) > 0 {
+			if !diagnosticsOnly && len(parsed) > 0 {
 				inherited[2+index] = slices.Concat(inherited[2+index], parsed)
 			}
 		}
-		rules[dir] = inherited
+		if !diagnosticsOnly {
+			rules[dir] = inherited
+		}
 		return nil
 	}
 	root := filesystem.Abs(target)
@@ -199,11 +225,16 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 		if err != nil {
 			return nil, err
 		}
-		abs := filesystem.Abs(dir)
-		if abs == root && !options.noIgnore && !options.noParent {
-			// Ignore files in the parents of the search root also apply.
+		abs, resolvedAbs := filesystem.Abs(dir), filesystem.Abs(resolved)
+		// Git discovery needs the ancestors even when their rules don't apply.
+		if abs == root && !options.noIgnore && (!options.noParent || !options.noVCS) {
 			var ancestors []string
-			for parent := abs; parent != "/"; {
+			start := abs
+			if options.noParent {
+				// A logical ancestor may itself be a symlink.
+				start = resolvedAbs
+			}
+			for parent := start; parent != "/"; {
 				parent = path.Dir(parent)
 				ancestors = append(ancestors, parent)
 			}
@@ -215,9 +246,12 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 				if err := load(ctx, parent, parent, parent, parentEntries, true); err != nil {
 					return nil, err
 				}
+				if options.noParent && gitDirs[parent] {
+					gitDirs[abs] = true
+				}
 			}
 		}
-		if err := load(ctx, abs, filesystem.Abs(resolved), dir, entries, false); err != nil {
+		if err := load(ctx, abs, resolvedAbs, dir, entries, false); err != nil {
 			return nil, err
 		}
 		effective := rules[abs]
