@@ -18,19 +18,18 @@ import (
 // Tracked paths are never ignored, so callers ask only about untracked ones.
 type gitIgnores struct {
 	r        gitRepo
-	rules    ignoreRules
-	loaded   map[string]bool
+	rules    ignoreRules     // includes loaded directories with no rules
 	excluded map[string]bool // directories already checked
 }
 
 func (r gitRepo) ignores() *gitIgnores {
-	return &gitIgnores{r: r, rules: make(ignoreRules), loaded: make(map[string]bool), excluded: make(map[string]bool)}
+	return &gitIgnores{r: r, rules: make(ignoreRules), excluded: make(map[string]bool)}
 }
 
 // load records the rules in effect within dir, a directory of the working
 // tree at or below the repository root.
 func (g *gitIgnores) load(ctx context.Context, dir string) error {
-	if g.loaded[dir] {
+	if _, loaded := g.rules[dir]; loaded {
 		return nil
 	}
 	if dir != g.r.root {
@@ -55,7 +54,6 @@ func (g *gitIgnores) load(ctx context.Context, dir string) error {
 		return err
 	}
 	g.rules.extend(dir, own)
-	g.loaded[dir] = true
 	return nil
 }
 

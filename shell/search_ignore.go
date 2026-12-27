@@ -41,12 +41,17 @@ type ignoreRules map[string][]ignoreRule
 
 // extend records the rules in effect within dir given the rules of its own
 // ignore files. The parent's rules must already be recorded if they apply.
+// Cached slices are immutable so directories without new rules can share them.
 func (s ignoreRules) extend(dir string, own []ignoreRule) {
-	var rules []ignoreRule
+	var parent []ignoreRule
 	if dir != "/" {
-		rules = append(rules, s[path.Dir(dir)]...)
+		parent = s[path.Dir(dir)]
 	}
-	s[dir] = append(rules, own...)
+	if len(own) == 0 {
+		s[dir] = parent
+		return
+	}
+	s[dir] = slices.Concat(parent, own)
 }
 
 // excludes applies Git's byte-oriented patterns. Keep the directory cache
