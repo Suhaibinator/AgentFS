@@ -85,6 +85,39 @@ func TestBufferedWritesView(t *testing.T) {
 	checkFile(t, view, "file", "open")
 }
 
+func TestFlushBufferedWrite(t *testing.T) {
+	ctx := t.Context()
+	w, _, _ := openWorkspace(t, nil)
+	w.State.Cwd = mountPath
+	if err := w.WriteFileMode(ctx, "out", nil, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Touch(ctx, "out", false); err != nil {
+		t.Fatal(err)
+	}
+	stamp := w.State.Modified[mountPath+"/out"]
+	if err := w.Touch(ctx, "marker", true); err != nil {
+		t.Fatal(err)
+	}
+	clock := w.State.ModificationClock
+	if err := w.FlushBufferedWrite(ctx, "out", []byte("changed")); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, w, "out", "changed")
+	if entry, err := w.Stat(ctx, "out"); err != nil || entry.Mode.Perm() != 0755 {
+		t.Fatalf("flushed mode %v, err %v", entry.Mode, err)
+	}
+	if w.State.Modified[mountPath+"/out"] != stamp || w.State.ModificationClock != clock {
+		t.Fatal("flushing changed the file timestamp or modification clock")
+	}
+	if err := w.FlushBufferedWrite(ctx, "missing", nil); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("flush missing: %v", err)
+	}
+	if _, err := w.Stat(ctx, "missing"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("stat missing: %v", err)
+	}
+}
+
 func checkFile(t *testing.T, w *vfs.FS, name, want string) {
 	t.Helper()
 	data, err := w.ReadFile(context.Background(), name)
