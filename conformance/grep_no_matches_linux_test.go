@@ -28,3 +28,28 @@ func TestLinuxCacheGrepNoPossibleMatches(t *testing.T) {
 		})
 	}
 }
+
+// Inverting a list of empty patterns differs from inverting an empty
+// pattern file. Check whether grep opens its inputs, even with no output.
+func TestLinuxCacheGrepInvertedEmptyPatterns(t *testing.T) {
+	for _, script := range []string{
+		"grep -v '' a.txt >>a.txt",
+		"grep -cv '' missing a.txt",
+		"{ grep -v ''; cat; } <a.txt",
+		"grep -v -e '\n' missing",
+		"grep -Fv -e '' -e '' missing",
+		"printf '\\n\\n' >blanks; grep -v -f blanks missing",
+		"grep -Lv '' missing a.txt empty",
+		"grep -vx '' a.txt >>a.txt",
+		"grep -vw '' a.txt >>a.txt",
+		"grep -v -e '' -e alpha a.txt >>a.txt",
+		"grep -v ' ' a.txt >>a.txt",
+		"grep -v '^' a.txt >>a.txt",
+		"grep -v -f empty a.txt >>a.txt",
+		"rg -v '' missing",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}

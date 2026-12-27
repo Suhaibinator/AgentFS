@@ -95,6 +95,17 @@ const rgUsage = `Usage: rg [OPTIONS] PATTERN [PATH ...]
   -h, --help               Show this help
 `
 
+// A single -e argument can contain multiple newline-separated patterns.
+// An empty -f file contributes no patterns, unlike a file of blank lines.
+func onlyEmptyGrepPatterns(patterns []string) bool {
+	for _, pattern := range patterns {
+		if strings.Trim(pattern, "\n") != "" {
+			return false
+		}
+	}
+	return len(patterns) > 0
+}
+
 // Search failures use status 2, while status 1 indicates zero matching lines.
 func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 	ctx, release := searchscope.Begin(ctx)
@@ -156,7 +167,11 @@ func runTextSearch(ctx context.Context, c *Call, ripgrep bool) error {
 		if err != nil {
 			return failure(err)
 		}
-		if len(rawPatterns) == 0 && (ripgrep || !flags['v']) {
+		noMatches := len(rawPatterns) == 0
+		if !ripgrep && flags['v'] {
+			noMatches = !flags['w'] && !flags['x'] && onlyEmptyGrepPatterns(rawPatterns)
+		}
+		if noMatches {
 			options.maxCount = 0
 		}
 		// Only GNU grep -L still needs to open inputs and list their
