@@ -3,6 +3,9 @@ package conformance
 import "testing"
 
 func TestLinuxCacheLocalPwdAndCdDash(t *testing.T) {
+	t.Run("same shell", func(t *testing.T) {
+		runOracle(t, oracleCase{linuxMatrix: true, script: `base=$PWD; echo keep >dir/private; f() { local PWD; cd dir; }; f; cd - >/dev/null 2>&1 && rm -f private; cd "$base"; cat dir/private`})
+	})
 	for _, declaration := range []string{"local PWD", "local PWD="} {
 		t.Run(declaration, func(t *testing.T) {
 			runOracle(t, oracleCase{linuxMatrix: true, calls: []string{

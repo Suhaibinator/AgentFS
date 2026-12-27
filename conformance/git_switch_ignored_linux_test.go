@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -80,26 +81,32 @@ func TestLinuxGitSwitchKeepsWorkingDirectory(t *testing.T) {
 }
 
 func TestLinuxGitSwitchKeepsWorkingDirectoryParents(t *testing.T) {
-	for _, tc := range []struct{ command, parent, existing, edit string }{
-		{"switch", "new", "/repo", "rm -r sub"},
-		{"checkout", "group/new/middle", "/repo/group", "mv sub ../../saved"},
+	for _, tc := range []struct{ command, parent, existing, edit, output string }{
+		{"switch", "new", "/repo", "rm -r sub", ""},
+		{"checkout", "group/new/middle", "/repo/group", "mv sub ../../saved", ""},
+		{"switch", "new", "/repo", "rm -r sub && echo saved >note && cat note", "saved\n"},
 	} {
-		t.Run(tc.command, func(t *testing.T) {
+		t.Run(tc.command+"/"+tc.edit, func(t *testing.T) {
 			g := newGitOracle(t)
 			local, virtual := g.head()
 			g.branchAt("other", local, virtual)
 			g.publish("add tracked file", map[string]string{tc.parent + "/sub/file": "tracked\n"})
 
-			// Removing the last child must leave its parent usable, even
-			// after saving the session with the now-empty directory as cwd.
+			// Removing the last child must leave its parent usable both
+			// in the same shell call and after restoring an empty cwd.
 			script := "cd " + tc.parent + "/sub && git " + tc.command + " -q other && cd .. && " + tc.edit
 			cmd := oracleCommand(t, g.ctx, g.sandbox, "/bin/bash", "-c", script, "bash")
 			cmd.Dir, cmd.Env = g.repository, g.env
+			var want, wantErr, got, gotErr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &want, &wantErr
 			boundOracleProcess(cmd)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("native %q: %v, %s", script, err, out)
+			if err := cmd.Run(); err != nil || want.String() != tc.output || wantErr.Len() != 0 {
+				t.Fatalf("native %q: %v, stdout %q, stderr %q", script, err, want.String(), wantErr.String())
 			}
-			g.shell(script)
+			status, err := g.engine.Run(g.ctx, g.virtual, script, &got, &gotErr)
+			if err != nil || status != 0 || got.String() != want.String() || gotErr.String() != wantErr.String() {
+				t.Fatalf("virtual %q: status %d, %v, stdout %q, stderr %q", script, status, err, got.String(), gotErr.String())
+			}
 			g.virtual = reopenState(t, g.virtual, map[string]scm.Provider{"memory": g.provider})
 			g.repository = filepath.Join(g.repository, tc.parent)
 			if got := g.virtual.State.Cwd; got != "/repo/"+tc.parent {
@@ -116,7 +123,11 @@ func TestLinuxGitSwitchKeepsWorkingDirectoryParents(t *testing.T) {
 			if _, ok := g.virtual.State.Overlay[tc.existing]; ok {
 				t.Fatalf("switch covered existing directory %q", tc.existing)
 			}
-			g.write("note", "saved\n", 0644)
+			if tc.output == "" {
+				g.write("note", "saved\n", 0644)
+			} else if data, err := g.virtual.ReadFile(g.ctx, "note"); err != nil || string(data) != tc.output {
+				t.Fatalf("restored note = %q, %v", data, err)
+			}
 			g.compare("relative write", gitExact, "status", "--short")
 		})
 	}
