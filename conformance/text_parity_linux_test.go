@@ -27,6 +27,23 @@ func TestLinuxCacheLocaleClasses(t *testing.T) {
 	}
 }
 
+func TestLinuxCachePrintableClasses(t *testing.T) {
+	for _, utf8 := range []bool{false, true} {
+		for _, script := range []string{
+			`grep -n '^[[:print:]]$' glyphs`, `grep -n '^[[:graph:]]$' glyphs`,
+			`grep -n '^[[:punct:]]$' glyphs`, `grep -n '^[[:cntrl:]]$' glyphs`,
+			`grep -n '^[[:alpha:]]$' glyphs`, `grep -n '^[[:digit:]]$' glyphs`,
+			`sed 's/[[:punct:]]/P/g; s/[[:cntrl:]]/C/g; s/[^[:graph:]]/_/g' glyphs`,
+		} {
+			t.Run(script, func(t *testing.T) {
+				runOracle(t, oracleCase{linuxMatrix: true, utf8: utf8, script: script, files: []extraFile{{
+					name: "glyphs", data: "a\n1\n \n!\n\t\n\u0085\n\u00a0\n\u00ad\n\u2007\n\u2028\n\u2029\n\u202f\n\u3000\né\nÉ\n١\n７\n界\n，\n🌈\n",
+				}}})
+			})
+		}
+	}
+}
+
 func TestLinuxCacheSedPatternSpace(t *testing.T) {
 	for _, script := range []string{
 		`printf 'x\n' | sed 's/x/\n/;s/./X/'`,

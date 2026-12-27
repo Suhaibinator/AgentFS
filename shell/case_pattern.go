@@ -93,23 +93,10 @@ func compileShellPattern(pattern string, utf8Locale bool) *regexp.Regexp {
 }
 
 // Bash accepts word and ascii in addition to the POSIX class names.
-// In C.UTF-8 non-breaking spaces are graphical punctuation, while ordinary
-// space separators are printable but not graphical.
 func shellGlobClass(name string, utf8Locale bool) string {
 	if utf8Locale {
-		const symbols = `\p{M}\p{P}\p{S}\p{Cf}\p{Co}\p{No}`
-		const nonBreaking = `\x{A0}\x{2007}\x{202F}`
-		switch name {
-		case "word":
+		if name == "word" {
 			return unicodePOSIXClasses["alnum"] + "_"
-		case "cntrl":
-			return `\p{Cc}\p{Zl}\p{Zp}`
-		case "print":
-			return `\p{L}\p{N}\p{Zs}` + symbols
-		case "graph":
-			return `\p{L}\p{N}` + symbols + nonBreaking
-		case "punct":
-			return symbols + nonBreaking
 		}
 		if members, ok := unicodePOSIXClasses[name]; ok {
 			return members

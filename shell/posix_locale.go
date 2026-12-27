@@ -17,13 +17,39 @@ import (
 // [:space:] only. Both classes also include their ASCII members.
 const posixExtraBlanks = `\x{1680}\x{2000}-\x{2006}\x{2008}-\x{200A}\x{205F}\x{3000}`
 
+// In C.UTF-8 non-breaking spaces are graphical punctuation. Other space
+// separators are printable, and the line and paragraph separators are controls.
+const posixSymbols = `\p{M}\p{P}\p{S}\p{Cf}\p{Co}\p{No}`
+const posixNonBreaking = `\x{A0}\x{2007}\x{202F}`
+
 var unicodePOSIXClasses = map[string]string{
 	"blank": `[:blank:]` + posixExtraBlanks,
 	"space": `[:space:]` + posixExtraBlanks + `\x{2028}\x{2029}`,
-	"alpha": `\p{L}`,
+	"cntrl": `\p{Cc}\p{Zl}\p{Zp}`,
+	"print": `\p{L}\p{N}\p{Zs}` + posixSymbols,
+	"graph": `\p{L}\p{N}` + posixSymbols + posixNonBreaking,
+	"punct": posixSymbols + posixNonBreaking,
+	"alpha": posixAlphaMembers(),
 	"upper": `\p{Lu}`,
 	"lower": `\p{Ll}`,
-	"alnum": `\p{L}\p{Nd}`,
+	"alnum": `\p{L}\p{Nl}\p{Nd}`,
+}
+
+// glibc reserves [:digit:] for ASCII and puts the other decimal digits in
+// [:alpha:]. Build these ranges once so [:alpha:] still works inside a
+// larger, possibly negated bracket expression.
+func posixAlphaMembers() string {
+	var members strings.Builder
+	members.WriteString(`\p{L}\p{Nl}`)
+	for _, r := range unicode.Nd.R16 {
+		if r.Lo >= utf8.RuneSelf {
+			fmt.Fprintf(&members, "%c-%c", r.Lo, r.Hi)
+		}
+	}
+	for _, r := range unicode.Nd.R32 {
+		fmt.Fprintf(&members, "%c-%c", r.Lo, r.Hi)
+	}
+	return members.String()
 }
 
 func decodePOSIXRune(text string, byteMode bool) (rune, int) {
