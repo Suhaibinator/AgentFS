@@ -1042,7 +1042,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 	i := start + 1
 	var class strings.Builder
 	class.WriteByte('[')
-	negated := i < len(p) && (p[i] == '^' || dialect.shellGlob && p[i] == '!')
+	negated := i < len(p) && (p[i] == '^' || (dialect.shellGlob || dialect.gitWildmatch) && p[i] == '!')
 	if negated {
 		class.WriteByte('^')
 		i++
@@ -1054,6 +1054,10 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 		}
 		if p[i] == '[' && i+1 < len(p) && strings.IndexByte(":=.", p[i+1]) >= 0 {
 			kind := p[i+1]
+			if dialect.gitWildmatch && kind != ':' {
+				i++
+				return '[', true, nil
+			}
 			if dialect.shellGlob && kind == '=' {
 				// Bash recognizes exactly one character in [=x=]. Unlike
 				// a collating symbol, it does not start a range.

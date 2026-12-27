@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"path"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -300,7 +301,30 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 }
 
 func gitIgnoreGlob(glob string) (string, error) {
-	return ignoreGlob(patternBytes(glob), posixDialect{gitWildmatch: true})
+	return ignoreGlob(patternBytes(glob), posixDialect{gitWildmatch: true, shellBracketEscapes: true})
+}
+
+// Git never matches a directory separator with a bracket expression,
+// including a negated class or a range that happens to span '/'.
+func gitIgnoreBracket(glob string, start int, dialect posixDialect) (string, int, error) {
+	class, next, err := posixBracketDialect(glob, start, dialect)
+	if err != nil {
+		return "", 0, err
+	}
+	if strings.HasPrefix(class, "[^") {
+		return "[^/" + class[2:], next, nil
+	}
+	parsed, err := syntax.Parse(class, syntax.Perl)
+	if err != nil {
+		return "", 0, err
+	}
+	if !classContains(parsed, '/') {
+		return class, next, nil
+	}
+	if parsed.Op == syntax.OpLiteral {
+		return "", 0, errors.New("bracket expression matches only a directory separator")
+	}
+	return bracketWithout(parsed.Rune, false, '/'), next, nil
 }
 
 // ignoreGlob translates a gitignore-style glob into a Go regular expression that
@@ -320,6 +344,13 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 			out.WriteString("[^/]*")
 		case c == '?':
 			out.WriteString("[^/]")
+		case c == '[' && dialect.gitWildmatch:
+			class, end, err := gitIgnoreBracket(glob, i, dialect)
+			if err != nil {
+				return "", err
+			}
+			out.WriteString(class)
+			i = end - 1
 		case c == '[':
 			end, ok := posixBracketEnd(glob, i)
 			if !ok {

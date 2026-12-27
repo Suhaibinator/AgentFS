@@ -137,6 +137,8 @@ func TestLinuxCacheGitDiffAttributes(t *testing.T) {
 	for _, script := range []string{
 		"echo 'a.txt -diff' >.gitattributes; " + edits,
 		"echo '[z-aa].txt -diff' >.gitattributes; " + edits,
+		"echo '[!]].txt -diff' >.gitattributes; " + edits,
+		"echo 'dir[!x]a.txt -diff' >.gitattributes; cd dir; " + edits,
 		"echo '?.txt -diff' >.gitattributes; " + nonASCII,
 		"echo '??.txt -diff' >.gitattributes; " + nonASCII,
 		"echo 'é.txt -diff' >.gitattributes; " + nonASCII,

@@ -166,6 +166,12 @@ func foldPOSIXBracket(class string, dialect posixDialect) string {
 	if kelvin {
 		excluded = []rune{'K', 'k'}
 	}
+	return bracketWithout(ranges, negated, excluded...)
+}
+
+// bracketWithout writes inclusive pairs of endpoints, omitting the given
+// members in ascending order before applying negation.
+func bracketWithout(ranges []rune, negated bool, excluded ...rune) string {
 	var result strings.Builder
 	result.WriteByte('[')
 	if negated {
