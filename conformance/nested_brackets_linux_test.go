@@ -15,6 +15,9 @@ func TestLinuxCacheNestedBrackets(t *testing.T) {
 			// then encounters an invalid [= while skipping the rest.
 			`set -o pipefail; mkdir d; cd d; touch X x 'X]' '[]' '=]'; find . -name '[Xb-[=[=]]' | sort`,
 			`set -o pipefail; mkdir d; cd d; touch X x 'Xz]' '[z]' '=z]'; find . -iname '[Xb-[=[=]z]' | sort`,
+			// A skipped equivalence class can itself contain a ']'.
+			`set -o pipefail; mkdir d; cd d; touch X x 'X]' '=]' '==]]'; find . -name '[Xb-[=]=]]' | sort`,
+			`set -o pipefail; mkdir d; cd d; touch X x 'Xz]' 'xz]' '==]z]'; find . -iname '[Xb-[=]=]z]' | sort`,
 		} {
 			t.Run(locale+"/"+script, func(t *testing.T) {
 				runOracle(t, oracleCase{linuxMatrix: true, prime: true, utf8: locale != "C", script: script})

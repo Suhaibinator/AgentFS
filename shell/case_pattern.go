@@ -191,14 +191,15 @@ func (m *bracketMatch) continuesAfterEquivalence(rest string, dialect posixDiale
 }
 
 func (m bracketMatch) pattern(p string, class string, next int) (string, int) {
-	if m.resume == next {
-		// Member parsing stopped at the inner ']' but the skip scan
-		// treats the next ']' as the end of this bracket.
-		k := strings.IndexAny(p[next:], "[]")
-		if k < 0 || p[next+k] != ']' {
+	if m.resume >= next {
+		// Member parsing stopped inside the skipped member. For [=]=]
+		// it can even stop at the literal ']'. Look for the outer ']'
+		// only after the complete member.
+		k := strings.IndexAny(p[m.resume:], "[]")
+		if k < 0 || p[m.resume+k] != ']' {
 			return class, next
 		}
-		m.resume = next + k + 1
+		m.resume += k + 1
 	}
 	early := class[:m.offset] + "]"
 	excluded := early
