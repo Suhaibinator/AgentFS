@@ -31,12 +31,7 @@ func textCommands() map[string]Command {
 	}
 }
 
-// textInputs opens each operand in order, using stdin for "-" or an empty list.
-func textInputs(ctx context.Context, c *Call, paths []string, read func(string, io.Reader) error) error {
-	return readTextInputs(ctx, c, paths, "", read)
-}
-
-// Commands that supply their name report operand errors and keep reading.
+// Open each operand in order, using stdin for "-" or an empty list.
 func readTextInputs(ctx context.Context, c *Call, paths []string, command string, read func(string, io.Reader) error) error {
 	return readTextOperands(ctx, c, paths, command, func(in textOperand) error {
 		return read(in.name, in.reader)
@@ -76,8 +71,23 @@ func readTextOperands(ctx context.Context, c *Call, paths []string, command stri
 			in.reader = stdin
 		}
 		if err != nil {
-			if command == "" || ctx.Err() != nil {
+			if ctx.Err() != nil || isLimitError(err) {
 				return err
+			}
+			// sort and uniq stop at the first unreadable input.
+			if command == "sort" || command == "uniq" {
+				reason, _ := linuxError(err)
+				if command == "sort" {
+					action := "cannot read"
+					if errors.Is(err, syscall.EISDIR) {
+						action = "read failed"
+					}
+					return fmt.Errorf("%s: %s: %s", action, c.quoteOperand(name), reason)
+				}
+				if errors.Is(err, syscall.EISDIR) {
+					return fmt.Errorf("error reading %s: %s", c.quotePath(name), reason)
+				}
+				return fmt.Errorf("%s: %s", c.quoteOperand(name), reason)
 			}
 			if unreadable != nil {
 				if err := unreadable(name, err); err != nil {
@@ -795,7 +805,7 @@ func sortCommand(ctx context.Context, c *Call) error {
 	}
 	var lines []sortLine
 	numeric := strings.ContainsRune(flags, 'n')
-	err = textInputs(ctx, c, paths, func(_ string, r io.Reader) error {
+	err = readTextInputs(ctx, c, paths, "sort", func(_ string, r io.Reader) error {
 		return textLines(ctx, r, func(line string) error {
 			entry := sortLine{line: strings.TrimSuffix(line, "\n")}
 			if numeric {
@@ -907,7 +917,7 @@ func uniqCommand(ctx context.Context, c *Call) error {
 		}
 		return writeText(c.Stdout, previous+"\n")
 	}
-	err = textInputs(ctx, c, paths, func(_ string, r io.Reader) error {
+	err = readTextInputs(ctx, c, paths, "uniq", func(_ string, r io.Reader) error {
 		return textLines(ctx, r, func(line string) error {
 			line = strings.TrimSuffix(line, "\n")
 			if line != previous && count > 0 {

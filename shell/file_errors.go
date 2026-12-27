@@ -52,6 +52,20 @@ func (c *Call) editPathError(action, name string, err error) error {
 	return fmt.Errorf("%s %s: %s", action, c.quotePath(name), reason)
 }
 
+// Some coreutils diagnostics omit quotes for a simple shell word.
+func (c *Call) quoteOperand(name string) string {
+	if name == "" || name[0] == '#' || name[0] == '~' || strings.ContainsAny(name, "!:^=|&;()<>*?[]{}'$\x60\"\\") {
+		return c.quotePath(name)
+	}
+	wide := usesUTF8Locale(c.FS.State.Env)
+	for _, r := range name {
+		if r <= ' ' || r > '~' && (!wide || !unicode.IsPrint(r) || r == utf8.RuneError) {
+			return c.quotePath(name)
+		}
+	}
+	return name
+}
+
 // Coreutils quotes operands as shell words. Control bytes and bytes
 // outside the current character set use shell escapes in diagnostics.
 func (c *Call) quotePath(name string) string {

@@ -2,6 +2,18 @@ package conformance
 
 import "testing"
 
+func TestLinuxCacheSortUniqOperandErrors(t *testing.T) {
+	for _, script := range []string{
+		"sort dir", "sort a.txt dir b.txt", "sort 'a b'", "sort ''",
+		"sort a.txt/sub", "sort dir/../missing", "mkdir 'a b'; sort 'a b'",
+		"uniq dir", "uniq a.txt/sub", "uniq missing", "uniq 'a b'", "uniq ''",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}
+
 func TestLinuxCacheLocaleClasses(t *testing.T) {
 	for _, script := range []string{
 		"grep -n '^[[:space:]]$' spaces",
