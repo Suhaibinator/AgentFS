@@ -496,10 +496,10 @@ const (
 	headReadSize   = 8 << 10
 )
 
-// GNU head passes each read to fwrite. Its first write and writes that
+// GNU head and grep pass blocks to fwrite. Its first write and writes that
 // overflow the stdio buffer publish whole blocks, keeping any trailing
 // bytes private. A later write that just fills the buffer stays pending.
-func writeHeadBlock(w io.Writer, block []byte, first bool) error {
+func writeGNUBlock(w io.Writer, block []byte, first bool) error {
 	if out, ok := w.(*bufferedFileOutput); ok && (first || len(block) > out.Available()) {
 		n := len(block) - (out.Buffered()+len(block))%out.Size()
 		if n > 0 {
@@ -593,7 +593,7 @@ func headCommand(ctx context.Context, c *Call) error {
 					break
 				}
 			}
-			if err := writeHeadBlock(c.Stdout, block, first); err != nil {
+			if err := writeGNUBlock(c.Stdout, block, first); err != nil {
 				return err
 			}
 			first = false

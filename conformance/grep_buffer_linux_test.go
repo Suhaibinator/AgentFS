@@ -1,6 +1,35 @@
 package conformance
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestLinuxCacheGrepBuffer(t *testing.T) {
+	// -m1 permits an explicit input to be the output file. Match any
+	// byte so even a partial line written by the previous file is visible.
+	for _, script := range []string{
+		"grep -hm1 . short z >z", "grep -hm1 . exact z >z",
+		"grep -hm1 . long z >z", "grep -hm1 . twice z >z",
+		"grep -hm1 . exact - <z >z", "grep -hm1 . first rest z >z",
+		"grep -hm1 . first exact z >z", "grep -hm1 . exact exact z >z",
+		"grep -hom1 '.*' exact z >z", "grep -hom1 '.*' twice z >z",
+		"grep -m1 . a z >z", "grep -m1 . b z >z", "grep -hnm1 . a z >z",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script, files: []extraFile{
+				{name: "short", data: strings.Repeat("s", 4094) + "\n"},
+				{name: "exact", data: strings.Repeat("e", 4095) + "\n"},
+				{name: "long", data: strings.Repeat("l", 4096) + "\n"},
+				{name: "twice", data: strings.Repeat("t", 8191) + "\n"},
+				{name: "first", data: "1\n"}, {name: "rest", data: strings.Repeat("r", 4093) + "\n"},
+				{name: "a", data: strings.Repeat("a", 4093) + "\n"},
+				{name: "b", data: strings.Repeat("b", 8189) + "\n"},
+				{name: "z", data: ""},
+			}})
+		})
+	}
+}
 
 func TestLinuxCacheGrepBinaryContext(t *testing.T) {
 	for _, args := range []string{
