@@ -334,11 +334,17 @@ func (r gitRepo) showRef(ctx context.Context, ref string) (string, string, error
 	if ref == r.mount.Branch {
 		return "HEAD", "", nil
 	}
-	if _, qualifiedTag := gitQualifiedName(ref, "tags/"); qualifiedTag || qualifiedBranch {
-		// The qualified ref did not exist. Try a branch named literally.
-		ref = "refs/heads/" + ref
+	if _, qualifiedTag := gitQualifiedName(ref, "tags/"); !qualifiedTag && !qualifiedBranch {
+		if !strings.HasPrefix(ref, "refs/") {
+			return ref, "", nil
+		}
+		// Let providers resolve any other namespace they support first.
+		if id, err := r.provider.Resolve(ctx, r.mount.Repository, ref); !errors.Is(err, fs.ErrNotExist) {
+			return ref, id, err
+		}
 	}
-	return ref, "", nil
+	// The qualified ref did not exist. Try a branch named literally.
+	return "refs/heads/" + ref, "", nil
 }
 
 func (r gitRepo) show(ctx context.Context, args []string) error {

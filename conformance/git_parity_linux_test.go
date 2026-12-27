@@ -84,7 +84,7 @@ func TestLinuxGitRevisionPrecedence(t *testing.T) {
 	first, base := g.head()
 	g.publish("second", map[string]string{"anchor": "second\n"})
 	second, tip := g.head()
-	for _, name := range []string{"other", "abcde", "tags/version", "heads/other", "refs/heads/lone", "refs/tags/lone"} {
+	for _, name := range []string{"other", "abcde", "tags/version", "heads/other", "refs/heads/lone", "refs/tags/lone", "refs/custom/lone"} {
 		g.branchAt(name, second, tip)
 	}
 	for _, name := range []string{
@@ -106,7 +106,7 @@ func TestLinuxGitRevisionPrecedence(t *testing.T) {
 		"main", "other", "refs/heads/main", "heads/other", "tags/main", "refs/tags/other",
 		"tags/release", "refs/tags/nested", "tags/alias", "refs/tags/tags/alias",
 		"abcde", "tags/version", "heads/literal", "refs/heads/literal", "heads/main", "refs/heads/other",
-		"refs/heads/lone", "refs/tags/lone",
+		"refs/heads/lone", "refs/tags/lone", "refs/custom/lone", "refs/heads/refs/custom/lone",
 	} {
 		show(ref)
 	}
@@ -117,7 +117,7 @@ func TestLinuxGitRevisionPrecedence(t *testing.T) {
 		}
 	}
 	for _, ref := range []string{
-		"tags/release", "tags/alias", "refs/tags/nested", "tags/version",
+		"tags/release", "tags/alias", "refs/tags/nested", "tags/version", "refs/custom/lone",
 		"heads/literal", "refs/heads/literal", "heads/main", "heads/other", "refs/heads/other",
 	} {
 		args := []string{"checkout", "-q", ref}
