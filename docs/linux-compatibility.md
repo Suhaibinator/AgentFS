@@ -98,3 +98,22 @@ back a failed multi-operand edit, rejects an empty recursive copy
 destination, and prints usage for its supported options. See the
 [file operation tests](../shell/edit_test.go) for the rollback and
 working directory guarantees.
+
+## Additional edge cases
+
+These examples go beyond the 56 reports. Run each independently in the
+Linux reference with `x` and `z` unset.
+
+- In `f() { IFS=:; printf '<%s>' "${x:-${z:=set}:${z+$@}:b}"; }; f c d`,
+  an assignment selects a later operand in the same word. Bash prints
+  `<set><c><d><b>`. AgentFS prints `<set:c><d:b>`. Mixing quoted and
+  unquoted `$@` in a single default can also add an empty field.
+- In `case Z in [X[=a=]]Z[ac]) echo matched;; esac`, Bash prints
+  `matched`. AgentFS prints nothing. Nested brackets can also affect
+  `find`. With files `X`, `[]` and `=]`, GNU `find . -name '[Xb-[=[=]]'`
+  selects the first two. AgentFS selects all three.
+- With the small `a.txt` fixture above and output going to a pipe,
+  `sed -n p a.txt missing 2>&1` prints the
+  missing-file diagnostic before the contents of `a.txt` in GNU sed.
+  AgentFS streams the file first. With separate output streams, both
+  report the same error and exit with status 2.
