@@ -50,6 +50,41 @@ func openWorkspace(t *testing.T, files map[string][]byte) (*vfs.FS, *scm.Memory,
 	return w, repos, source
 }
 
+func TestBufferedWritesView(t *testing.T) {
+	w, _, _ := openWorkspace(t, map[string][]byte{"file": []byte("base")})
+	w.State.Cwd = mountPath
+	if err := w.WriteFile(t.Context(), "file", []byte("saved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteLink(t.Context(), "link", []byte("file"), fs.ModeSymlink|0777); err != nil {
+		t.Fatal(err)
+	}
+	pending := []byte("open")
+	view := w.WithBufferedWrites(func(p string) ([]byte, bool) {
+		if p != mountPath+"/file" {
+			t.Errorf("unexpected buffer lookup %q", p)
+		}
+		return pending, true
+	})
+	checkFile(t, view, "./file", "open")
+	checkFile(t, w, "file", "saved")
+	if data, err := view.BaseFile(t.Context(), "file"); err != nil || string(data) != "base" {
+		t.Fatalf("base read %q, %v", data, err)
+	}
+	if data, err := view.ReadBlob(t.Context(), "link"); err != nil || string(data) != "file" {
+		t.Fatalf("link read %q, %v", data, err)
+	}
+	if _, err := view.ReadFile(t.Context(), "missing"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing file: %v", err)
+	}
+	data, err := view.ReadBlob(t.Context(), "file")
+	if err != nil || string(data) != "open" {
+		t.Fatalf("working blob %q, %v", data, err)
+	}
+	data[0] = 'x'
+	checkFile(t, view, "file", "open")
+}
+
 func checkFile(t *testing.T, w *vfs.FS, name, want string) {
 	t.Helper()
 	data, err := w.ReadFile(context.Background(), name)

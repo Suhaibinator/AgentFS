@@ -23,6 +23,18 @@ import (
 type FS struct {
 	State     *State
 	providers map[string]scm.Provider
+	buffered  func(string) ([]byte, bool)
+}
+
+// WithBufferedWrites returns a view in which reads of existing regular
+// files can see writes still buffered by the caller. The lookup receives
+// an absolute virtual path. Base reads and persisted state are unaffected.
+// This lets a shell expose an open output without storing a new immutable
+// blob for each prefix written to it.
+func (f *FS) WithBufferedWrites(lookup func(string) ([]byte, bool)) *FS {
+	view := *f
+	view.buffered = lookup
+	return &view
 }
 
 func Open(state *State, providers map[string]scm.Provider) (*FS, error) {
@@ -296,6 +308,11 @@ func (f *FS) readFile(ctx context.Context, p string, working, allowLink bool) ([
 	}
 	if !e.Mode.IsRegular() && !(allowLink && e.Mode.Type() == fs.ModeSymlink) {
 		return nil, pathErr("read", a, errors.New("not a regular file"))
+	}
+	if working && f.buffered != nil && e.Mode.IsRegular() {
+		if data, ok := f.buffered(a); ok {
+			return bytes.Clone(data), nil
+		}
 	}
 	if ref != "" {
 		return bytes.Clone(f.State.Blobs[ref]), nil
