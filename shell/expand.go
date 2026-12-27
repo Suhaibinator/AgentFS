@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -146,8 +147,16 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 	var value, pattern strings.Builder
 	ifs := e.ifs()
 	byteMode := split && !e.utf8Locale()
+	// A standalone "$@" skips the second field split that Bash
+	// performs on compound words containing positional expansions.
+	standaloneAt := len(w) == 2 && opensQuotedAt(w, 0)
+	quotedBytes := split && !byteMode && !standaloneAt && utf8.RuneCountInString(ifs) < len(ifs)
+	mixed := quotedBytes && slices.ContainsFunc(w, func(p piece) bool {
+		return p.isExpansion() && !p.quoted || p.variable && p.value == "@"
+	})
 	present, glob := false, false
 	pendingWhitespace := false
+	trailingQuotedSeparator := false
 	positional, leadingEmpty := false, false
 	flush := func(keepEmpty bool) {
 		// An explicit empty quote contributes a field even if the next
@@ -163,7 +172,8 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 		present, glob = false, false
 		pendingWhitespace = false
 	}
-	appendValue := func(s string, quoted, expanded bool) error {
+	appendValue := func(part expandedPart) error {
+		s, quoted, expanded := part.text, part.quoted, part.expanded
 		if quoted || !split || !expanded {
 			if pendingWhitespace {
 				flush(false)
@@ -189,6 +199,31 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 			c, width := decodePOSIXRune(remaining, byteMode)
 			segment := remaining[:width]
 			remaining = remaining[width:]
+			if quotedBytes && quoted && width > 1 && (mixed || positional) {
+				// In a word that undergoes field splitting, Bash's quote
+				// marker shields only the leading byte of a character.
+				for j := range len(segment) {
+					b := segment[j]
+					last := j+1 == width && remaining == ""
+					switch {
+					case j == 0 || strings.IndexByte(ifs, b) < 0:
+						present = true
+						value.WriteByte(b)
+						pattern.WriteByte(b)
+					case part.joined:
+						// A default operand joins the split fields again.
+						if !last {
+							value.WriteByte(' ')
+							pattern.WriteByte(' ')
+						}
+					case part.positional && last:
+						trailingQuotedSeparator = true
+					default:
+						flush(true)
+					}
+				}
+				continue
+			}
 			if split && expanded && !quoted && strings.Contains(ifs, segment) {
 				if c == ' ' || c == '\t' || c == '\n' {
 					pendingWhitespace = true
@@ -221,23 +256,31 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 			return fmt.Errorf("shell expansion exceeds %d bytes", maxExpansionBytes)
 		}
 		positional = positional || part.positional
+		// Text outside "$@" attaches to the final field after Bash
+		// discards a trailing delimiter inside the quoted expansion.
+		if trailingQuotedSeparator {
+			if part.startsArgument || part.quoted && part.text != "" {
+				flush(true)
+			}
+			trailingQuotedSeparator = false
+		}
 		if part.startsArgument {
 			if part.quoted || ifs == "" {
-				flush(false)
+				flush(ifs != "" && !strings.ContainsRune(" \t\n", rune(ifs[0])))
 			} else {
 				// Feed the separator through the same IFS logic as a
 				// delimiter appearing within an argument.
 				_, width := decodePOSIXRune(ifs, byteMode)
-				if err := appendValue(ifs[:width], false, true); err != nil {
+				if err := appendValue(expandedPart{text: ifs[:width], expanded: true}); err != nil {
 					return err
 				}
 			}
 		}
-		return appendValue(part.text, part.quoted, part.expanded)
+		return appendValue(part)
 	}); err != nil {
 		return nil, err
 	}
-	flush(!split)
+	flush(!split || trailingQuotedSeparator)
 	// With positional expansion Bash consumes leading IFS whitespace
 	// together with a following delimiter. Scalar variables retain the
 	// empty field, and an explicit empty quote always survives.
@@ -250,7 +293,7 @@ func (e *expansion) expandFields(ctx context.Context, w word, mode fieldMode) ([
 type expandedPart struct {
 	text                             string
 	quoted, expanded, startsArgument bool
-	positional                       bool
+	positional, joined               bool
 }
 
 func (p piece) isExpansion() bool {
@@ -314,6 +357,7 @@ func (e *expansion) expandPositionals(name string, quoted, operand bool, emit fu
 			part.quoted = true
 			if !strings.Contains(ifs, " ") {
 				part.text = strings.Join(e.positionals, " ")
+				part.joined = true
 				return emit(part)
 			}
 		}
