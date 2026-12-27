@@ -12,8 +12,8 @@ import (
 	"github.com/Suhaibinator/AgentFS/vfs"
 )
 
-// Search needs both names. The logical spelling controls output and ignore
-// precedence. Only the resolved virtual path is used to access a mount.
+// Search keeps the logical spelling for output and command-line patterns.
+// Only the resolved virtual path is used to access a mount.
 type searchWalker struct {
 	filesystem *vfs.FS
 	options    *textSearch
@@ -93,6 +93,11 @@ func (w searchWalker) walkAll(ctx context.Context, paths []string) error {
 
 func (w searchWalker) walk(ctx context.Context, root string) error {
 	actual, entry, err := resolveTextPath(ctx, w.filesystem, root)
+	// A file or missing operand breaks the chain of shared parent
+	// diagnostics. Standard input bypasses walk and leaves it intact.
+	if w.ripgrep && (err != nil || !entry.Mode.IsDir()) {
+		w.options.previousDir = ""
+	}
 	if err != nil {
 		return err
 	}
@@ -107,7 +112,7 @@ func (w searchWalker) walk(ctx context.Context, root string) error {
 		return w.filesystem.ReadDir(ctx, resolved)
 	}
 	if w.ripgrep {
-		readDir = ripgrepIgnoreReadDir(w.filesystem, root, o)
+		readDir = ripgrepIgnoreReadDir(w.filesystem, root, actual, o)
 	} else if trimmed := strings.TrimRight(root, "/"); trimmed != "" {
 		// GNU grep walks with fts, which drops trailing slashes.
 		root = trimmed

@@ -113,11 +113,188 @@ func TestRipgrepIgnoreFiles(t *testing.T) {
 		}
 	}
 	run("rg --files --no-ignore-parent /alias/sub/src", 0, "/alias/sub/src/skip.go\n", "")
+	run("rg --files /alias/sub/src", 0, "/alias/sub/src/skip.go\n", "")
 
 	run("mkdir /ignored; cd /ignored; echo needle > file; echo '*' > .ignore; rg needle", 2, "", "No files were searched")
 	run("rg -q needle", 2, "", "No files were searched")
 	run("rg needle .", 1, "", "")
 	run("rg needle file", 0, "needle\n", "")
+}
+
+func TestRipgrepDirectoryLinkIgnores(t *testing.T) {
+	ctx := context.Background()
+	workspace, err := vfs.Open(vfs.NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestTree(t, workspace, map[string]string{
+		"/p/src/.git/info/exclude": "pkg/exclude\n",
+		"/p/src/.gitignore":        "pkg/git\n",
+		"/p/src/.ignore":           "pkg/drop\npkg/inner/nested\npkg/kept\n",
+		"/p/src/.rgignore":         "!pkg/kept\n",
+		"/p/src/pkg/.gitignore":    "local\n",
+		"/p/src/pkg/exclude":       "hit\n",
+		"/p/src/pkg/git":           "hit\n",
+		"/p/src/pkg/drop":          "hit\n",
+		"/p/src/pkg/kept":          "hit\n",
+		"/p/src/pkg/local":         "hit\n",
+		"/p/src/pkg/inner/drop":    "hit\n",
+		"/p/src/pkg/inner/nested":  "hit\n",
+		"/p/other/.ignore":         "alias/kept\n",
+		"/p/extra":                 "other/alias/inner/drop\nother/alias/kept\n",
+	})
+	if err := workspace.WriteLink(ctx, "/p/other/alias", []byte("../src/pkg"), fs.ModeSymlink|0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.Chdir(ctx, "/p"); err != nil {
+		t.Fatal(err)
+	}
+	// The parent's pkg/drop does not match pkg/inner/drop (ripgrep 15).
+	// A link followed during traversal keeps the walk's own ancestry.
+	for _, test := range []struct{ args, want string }{
+		{"other/alias", "other/alias/inner/drop\nother/alias/kept\n"},
+		{"./other/alias/inner", "./other/alias/inner/drop\n"},
+		{"src/pkg", "src/pkg/inner/drop\nsrc/pkg/kept\n"},
+		{"--ignore-file extra other/alias", "other/alias/kept\n"},
+		{"-g 'other/alias/drop' other/alias", "other/alias/drop\n"},
+		{"other/alias/drop", "other/alias/drop\n"},
+		{"--no-ignore-parent other/alias", "other/alias/drop\nother/alias/exclude\nother/alias/git\nother/alias/inner/drop\nother/alias/inner/nested\nother/alias/kept\n"},
+		{"-L other", "other/alias/drop\nother/alias/exclude\nother/alias/git\nother/alias/inner/drop\nother/alias/inner/nested\nother/alias/local\n"},
+	} {
+		got, stderr, status := runShellScript(t, workspace, "rg --files --sort path "+test.args)
+		if got != test.want || stderr != "" || status != 0 {
+			t.Errorf("%s: status %d, stdout %q, stderr %q, want %q", test.args, status, got, stderr, test.want)
+		}
+	}
+}
+
+func TestRipgrepRootIgnoreDiagnostics(t *testing.T) {
+	workspace := syntaxWorkspace(t)
+	writeTestTree(t, workspace, map[string]string{"/.ignore": "{broken\n"})
+	// The first diagnostic comes from the walk itself. The second is a
+	// parent error because / was not an ancestor of the first operand.
+	_, stderr, status := runShellScript(t, workspace, "rg --files --sort path / /w/dir")
+	if status != 2 || strings.Count(stderr, "/.ignore: line 1") != 2 {
+		t.Errorf("status %d, stderr %q", status, stderr)
+	}
+}
+
+func TestRipgrepLinkedGitMarkerErrors(t *testing.T) {
+	ctx := t.Context()
+	memory := scm.NewMemory()
+	pin, err := memory.Seed("repo", "main", map[string][]byte{
+		"src/pkg/keep": []byte("hit\n"), "alt/pkg/keep": []byte("hit\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err = memory.Publish(ctx, "repo", "main", pin, []scm.Change{
+		{Path: "broken", Mode: fs.ModeSymlink | 0777, Data: []byte("metadata")},
+	}, "Add linked Git marker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := vfs.NewState()
+	state.Mounts["/repo"] = vfs.Mount{Provider: "test", Repository: "repo", Commit: pin}
+	workspace, err := vfs.Open(state, map[string]scm.Provider{"test": failedRead{memory, fs.ErrPermission}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestTree(t, workspace, map[string]string{"/outside/info/exclude": "keep\n"})
+	for name, target := range map[string]string{
+		"/repo/alias": "src/pkg", "/repo/src/.git": "../broken",
+		"/repo/other": "alt/pkg", "/repo/alt/.git": "/outside",
+	} {
+		if err := workspace.WriteLink(ctx, name, []byte(target), fs.ModeSymlink|0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A local mount boundary prevents discovery through that marker.
+	// A denied provider read must fail the search using the logical name.
+	for _, test := range []struct{ args, want string }{
+		{"/repo/other", "/repo/other/keep\n"},
+		{"--no-ignore-vcs /repo/alias", "/repo/alias/keep\n"},
+	} {
+		got, stderr, status := runShellScript(t, workspace, "rg --files "+test.args)
+		if status != 0 || got != test.want || stderr != "" {
+			t.Errorf("%s: status %d, stdout %q, stderr %q", test.args, status, got, stderr)
+		}
+	}
+	got, stderr, status := runShellScript(t, workspace, "rg --files /repo/alias")
+	if status != 2 || got != "" || !strings.Contains(stderr, "/repo/alias") || !strings.Contains(stderr, "Permission denied") {
+		t.Errorf("denied marker: status %d, stdout %q, stderr %q", status, got, stderr)
+	}
+}
+
+func TestRipgrepInaccessibleIgnoreFiles(t *testing.T) {
+	ctx := t.Context()
+	workspace := syntaxWorkspace(t)
+	writeTestTree(t, workspace, map[string]string{"real/sub/drop": "hit\n", "real/sub/keep": "hit\n"})
+	if err := workspace.Mkdir(ctx, "meta/info", true); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"alias": "real", "real/.git": "../meta", "real/.ignore": "missing", "real/.rgignore": ".rgignore",
+	} {
+		if err := workspace.WriteLink(ctx, name, []byte(target), fs.ModeSymlink|0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"real/.gitignore", "meta/info/exclude"} {
+		if err := workspace.WriteFileMode(ctx, name, []byte("drop\n"), 0200); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, root := range []string{"alias", "real", "alias/sub"} {
+		got, stderr, status := runShellScript(t, workspace, "rg --files --sort path "+root)
+		prefix := strings.TrimSuffix(root, "/sub")
+		if status != 0 || stderr != "" || got != prefix+"/sub/drop\n"+prefix+"/sub/keep\n" {
+			t.Errorf("%s: status %d, stdout %q, stderr %q", root, status, got, stderr)
+		}
+	}
+	// Explicit --ignore-file errors are still reported.
+	got, stderr, status := runShellScript(t, workspace, "rg --files --ignore-file real/.gitignore alias")
+	if status != 2 || got != "" || !strings.Contains(stderr, "real/.gitignore") || !strings.Contains(stderr, "Permission denied") {
+		t.Errorf("explicit file: status %d, stdout %q, stderr %q", status, got, stderr)
+	}
+}
+
+// The provider lists the exclusion file but cannot return its contents.
+type ripgrepMissingExclude struct{ scm.Provider }
+
+func (p ripgrepMissingExclude) ReadFile(ctx context.Context, repo, commit, name string) ([]byte, error) {
+	if name == "meta/info/exclude" {
+		return nil, fs.ErrNotExist
+	}
+	return p.Provider.ReadFile(ctx, repo, commit, name)
+}
+
+func TestRipgrepProviderMissingExclude(t *testing.T) {
+	memory := scm.NewMemory()
+	pin, err := memory.SeedFiles("repo", "main", []scm.Change{
+		{Path: "meta/info/exclude", Data: []byte("drop\n")}, {Path: "real/sub/drop"},
+		{Path: "real/.git", Mode: fs.ModeSymlink | 0777, Data: []byte("../meta")},
+		{Path: "alias", Mode: fs.ModeSymlink | 0777, Data: []byte("real")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := vfs.NewState()
+	state.Cwd = "/repo"
+	state.Mounts["/repo"] = vfs.Mount{Provider: "test", Repository: "repo", Commit: pin}
+	workspace, err := vfs.Open(state, map[string]scm.Provider{"test": ripgrepMissingExclude{memory}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{"alias", "real", "alias/sub"} {
+		var out, stderr bytes.Buffer
+		var reported error
+		ctx := vfs.WithReadErrorHandler(t.Context(), func(err error) { reported = err })
+		status, err := New().Run(ctx, workspace, "rg --files "+root, &out, &stderr)
+		if err != nil || reported != fs.ErrNotExist || status != 2 || out.Len() != 0 || !strings.Contains(stderr.String(), "rg: "+root+":") {
+			t.Errorf("%s: status %d, stdout %q, stderr %q, host %v, error %v", root, status, &out, &stderr, reported, err)
+		}
+	}
 }
 
 type ripgrepDirectoryCounter struct {

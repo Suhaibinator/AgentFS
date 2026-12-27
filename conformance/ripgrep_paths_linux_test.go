@@ -2,6 +2,81 @@ package conformance
 
 import "testing"
 
+// The fixture's dir/dangling points to none. Give it a directory target
+// with rules that distinguish an explicit operand from a link found by -L.
+func TestLinuxCacheRipgrepDirectoryLinkIgnores(t *testing.T) {
+	const setup = "mkdir -p dir/.git/info; echo none/exclude >dir/.git/info/exclude; "
+	for _, script := range []string{
+		"rg --files --sort path dir/dangling",
+		"rg --files --sort path ./dir/dangling/sub",
+		"rg --files --sort path --ignore-file extra dir/dangling",
+		"rg --files --sort path --no-ignore --ignore-file extra dir/dangling",
+		"rg --files --sort path -g 'dir/dangling/drop' dir/dangling",
+		"rg --files --sort path --no-ignore-parent dir/dangling",
+		"mkdir dir/none/.git; rg --files --sort path dir/dangling",
+		"mkdir dir/none/.git; rg --files --sort path --no-require-git dir/dangling",
+		"rg --files --sort path -L dir",
+		"echo '{broken' >>dir/none/.ignore; rg --files --sort path dir/dangling",
+		"echo '{broken' >>dir/none/.ignore; rg --files --sort path dir/dangling/sub",
+		"echo '{broken' >>dir/none/.ignore; rg --files --sort path dir/dangling/sub dir/none/sub",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, links: true, script: setup + script, files: []extraFile{
+				{name: "dir/.ignore", data: "none/drop\ndangling/keep\n"},
+				{name: "dir/.rgignore", data: "none/rg\n"}, {name: "dir/none/rg"},
+				{name: "dir/.gitignore", data: "none/git\n"}, {name: "dir/none/.ignore", data: "sub/local\n"},
+				{name: "dir/none/drop"}, {name: "dir/none/keep"}, {name: "dir/none/git"}, {name: "dir/none/exclude"},
+				{name: "dir/none/sub/local"}, {name: "dir/none/sub/keep"}, {name: "extra", data: "dir/dangling/keep\n"},
+			}})
+		})
+	}
+}
+
+// Only consecutive directory walks share parent diagnostics. The fixture's
+// dir/dangling points to none, so both spellings have the same ancestors.
+func TestLinuxCacheRipgrepParentDiagnostics(t *testing.T) {
+	for _, operands := range []string{
+		"dir/none/p dir/none/q",
+		"dir/dangling/p dir/none/q",
+		"dir/dangling/p bin dir/none/q",
+		"dir/dangling/p a.txt dir/none/q",
+		"dir/dangling/p missing dir/none/q",
+		"dir/dangling/p - dir/none/q",
+		"dir/none dir/dangling/q",
+		"dir/none dir/dangling",
+	} {
+		t.Run(operands, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, links: true, script: "rg --files --sort path " + operands, files: []extraFile{
+				{name: "dir/none/.ignore", data: "{broken\ndrop\n"},
+				{name: "dir/none/p/keep"}, {name: "dir/none/q/keep"}, {name: "dir/none/q/drop"},
+			}})
+		})
+	}
+}
+
+// Moving dir/link makes .git point to ../a.txt, initially a regular file.
+// Only a valid marker stops inheritance of the outer repository's rules.
+func TestLinuxCacheRipgrepLinkedGitMarker(t *testing.T) {
+	const setup = "mkdir -p dir/.git/info; echo exclude >dir/.git/info/exclude; mv dir/link dir/none/.git; "
+	const directory = "rm dir/a.txt; mkdir -p dir/a.txt/info; echo own >dir/a.txt/info/exclude; "
+	for _, script := range []string{
+		"rg --files --sort path dir/dangling/sub",
+		"rm dir/a.txt; rg --files --sort path dir/dangling/sub",
+		"rm dir/a.txt; mkdir -p dir/a.txt/info/exclude; rg --files --sort path dir/dangling",
+		"rm dir/a.txt; mv dir/none/.git dir/none/.gitignore; rg --files --sort path dir/none",
+		directory + "rg --files --sort path dir/dangling/sub",
+		directory + "rg --files --sort path --no-require-git dir/dangling/sub",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, links: true, script: setup + script, files: []extraFile{
+				{name: "dir/.gitignore", data: "git\n"}, {name: "dir/none/.gitignore", data: "local\n"},
+				{name: "dir/none/sub/keep"}, {name: "dir/none/sub/git"}, {name: "dir/none/sub/local"},
+				{name: "dir/none/sub/exclude"}, {name: "dir/none/sub/own"},
+			}})
+		})
+	}
+}
+
 // --no-ignore-parent still discovers the repository and reports malformed
 // ancestor rules. Only rules at or below the search root filter the walk.
 func TestLinuxCacheRipgrepNoIgnoreParent(t *testing.T) {
