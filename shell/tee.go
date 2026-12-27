@@ -12,7 +12,7 @@ import (
 const teeBlockSize = 8192
 
 // Open destinations before reading, as for a shell redirect. Stream stdout
-// immediately, but keep just one bounded copy for all the files. Writing
+// immediately and share one bounded copy among empty files. Writing
 // each chunk back to the VFS would retain a blob for every growing prefix.
 func teeCommand(ctx context.Context, c *Call) (result error) {
 	appendMode := false
@@ -127,15 +127,18 @@ type teeTarget struct {
 type teeOutput struct {
 	ctx       context.Context
 	input     *limitedBuffer
+	written   int
 	targets   []teeTarget
 	remaining int
 	fail      func(string, error) error
 }
 
 func (out *teeOutput) Write(block []byte) (int, error) {
-	if _, err := out.input.Write(block); err != nil {
-		return 0, err
+	// Count the entire stream even if every target is private or failed.
+	if len(block) > out.input.limit-out.written {
+		return 0, fmt.Errorf("%w (%d bytes)", ErrIntermediateLimit, out.input.limit)
 	}
+	out.written += len(block)
 	for i := range out.targets {
 		t := &out.targets[i]
 		if t.failed {
@@ -158,9 +161,15 @@ func (t *teeTarget) writeBlock(out *teeOutput, block []byte) error {
 	f := t.file
 	// Empty outputs can share the input until another writer changes
 	// one of them. Keep each descriptor's offset even after truncation.
-	if f.shared == out.input || out.input.Len() == len(block) && t.copies == 1 && len(f.data) == 0 {
+	if f.shared == out.input || out.written == len(block) && t.copies == 1 && len(f.data) == 0 {
 		if err := f.markWrite(out.ctx); err != nil {
 			return err
+		}
+		// Only the first target still sharing this block needs to copy it.
+		if out.input.Len() < out.written {
+			if _, err := out.input.Write(block); err != nil {
+				return err
+			}
 		}
 		f.data, f.shared, f.dirty = out.input.Bytes(), out.input, true
 		t.offset = len(f.data)
