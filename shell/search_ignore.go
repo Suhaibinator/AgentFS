@@ -83,9 +83,9 @@ func isIgnoreFile(entry scm.Entry) bool {
 	return entry.Mode.IsRegular() || entry.Mode.Type() == fs.ModeSymlink
 }
 
-// Skip inaccessible files when checking parents only for diagnostics.
+// Skip inaccessible files when checking them only for diagnostics.
 // Match local path errors directly so wrapped provider failures propagate.
-func inaccessibleParentIgnore(err error) bool {
+func inaccessibleIgnore(err error) bool {
 	if e, ok := err.(*fs.PathError); ok {
 		err = e.Err
 	}
@@ -158,10 +158,10 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 		}
 		// With --no-ignore-parent ripgrep still checks ancestor files
 		// for errors, even a .gitignore outside a repository.
-		diagnosticsOnly := parent && options.noParent
-		read := func(name string) ([]byte, error) {
+		skipParentRules := parent && options.noParent
+		read := func(name string, diagnosticsOnly bool) ([]byte, error) {
 			data, err := readTextFile(ctx, filesystem, path.Join(resolved, name))
-			if diagnosticsOnly && err != nil && inaccessibleParentIgnore(err) {
+			if diagnosticsOnly && err != nil && inaccessibleIgnore(err) {
 				return nil, ctx.Err()
 			}
 			return data, err
@@ -172,11 +172,11 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 		}
 		inherited[0] = options.extraRules
 		if hasGit && git.Mode.IsDir() && !options.noVCS && !options.noExclude {
-			data, err := read(".git/info/exclude")
+			data, err := read(".git/info/exclude", skipParentRules)
 			if err == nil {
 				inherited[1], err = options.ignoreRules(dir, strings.TrimSuffix(display, "/")+"/.git/info/exclude", string(data), options.foldIgnore, parent)
 			}
-			if err != nil && (diagnosticsOnly || !errors.Is(err, fs.ErrNotExist)) {
+			if err != nil && (skipParentRules || !errors.Is(err, fs.ErrNotExist)) {
 				return err
 			}
 		}
@@ -188,6 +188,8 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 			if !ok || !isIgnoreFile(entry) {
 				continue
 			}
+			// Outside Git, rg still parses .gitignore for diagnostics.
+			diagnosticsOnly := skipParentRules
 			if name == ".gitignore" && !diagnosticsOnly {
 				_, _, mounted := filesystem.MountFor(dir)
 				isRepo := mounted || options.noRequireGit
@@ -197,11 +199,9 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 						break
 					}
 				}
-				if !isRepo {
-					continue
-				}
+				diagnosticsOnly = !isRepo
 			}
-			data, err := read(name)
+			data, err := read(name, diagnosticsOnly)
 			if err != nil {
 				return err
 			}
@@ -215,7 +215,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 				inherited[2+index] = slices.Concat(inherited[2+index], parsed)
 			}
 		}
-		if !diagnosticsOnly {
+		if !skipParentRules {
 			rules[dir] = inherited
 		}
 		return nil
