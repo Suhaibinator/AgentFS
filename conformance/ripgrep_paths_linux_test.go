@@ -2,6 +2,36 @@ package conformance
 
 import "testing"
 
+// The fixture's dir/dangling points to none. Give it a directory target
+// with rules that distinguish an explicit operand from a link found by -L.
+func TestLinuxCacheRipgrepDirectoryLinkIgnores(t *testing.T) {
+	const setup = "mkdir -p dir/.git/info; echo none/exclude >dir/.git/info/exclude; "
+	for _, script := range []string{
+		"rg --files --sort path dir/dangling",
+		"rg --files --sort path ./dir/dangling/sub",
+		"rg --files --sort path --ignore-file extra dir/dangling",
+		"rg --files --sort path --no-ignore --ignore-file extra dir/dangling",
+		"rg --files --sort path -g 'dir/dangling/drop' dir/dangling",
+		"rg --files --sort path --no-ignore-parent dir/dangling",
+		"mkdir dir/none/.git; rg --files --sort path dir/dangling",
+		"mkdir dir/none/.git; rg --files --sort path --no-require-git dir/dangling",
+		"rg --files --sort path -L dir",
+		"echo '{broken' >>dir/none/.ignore; rg --files --sort path dir/dangling",
+		"echo '{broken' >>dir/none/.ignore; rg --files --sort path dir/dangling/sub",
+		"echo '{broken' >>dir/none/.ignore; rg --files --sort path dir/dangling/sub dir/none/sub",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, links: true, script: setup + script, files: []extraFile{
+				{name: "dir/.ignore", data: "none/drop\ndangling/keep\n"},
+				{name: "dir/.rgignore", data: "none/rg\n"}, {name: "dir/none/rg"},
+				{name: "dir/.gitignore", data: "none/git\n"}, {name: "dir/none/.ignore", data: "sub/local\n"},
+				{name: "dir/none/drop"}, {name: "dir/none/keep"}, {name: "dir/none/git"}, {name: "dir/none/exclude"},
+				{name: "dir/none/sub/local"}, {name: "dir/none/sub/keep"}, {name: "extra", data: "dir/dangling/keep\n"},
+			}})
+		})
+	}
+}
+
 // --no-ignore-parent still discovers the repository and reports malformed
 // ancestor rules. Only rules at or below the search root filter the walk.
 func TestLinuxCacheRipgrepNoIgnoreParent(t *testing.T) {

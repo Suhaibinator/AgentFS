@@ -109,9 +109,9 @@ func ripgrepClass(out *bytes.Buffer, glob string, start int) (int, error) {
 
 // Glob overrides take priority over ignore files. A type can whitelist a
 // dotfile, but cannot restore a file excluded by an ignore rule.
-func (o *textSearch) visible(cwd, name string, dir bool, families [][]ignoreRule) bool {
+func (o *textSearch) visible(cwd, logical, name string, dir bool, families [][]ignoreRule) bool {
 	if len(o.globs.rules) != 0 {
-		relative := strings.TrimPrefix(name, strings.TrimSuffix(cwd, "/")+"/")
+		relative := strings.TrimPrefix(logical, strings.TrimSuffix(cwd, "/")+"/")
 		if include, decided := o.globs.decide(patternBytes(relative), dir); decided {
 			return include
 		}
@@ -131,6 +131,14 @@ func (o *textSearch) visible(cwd, name string, dir bool, families [][]ignoreRule
 			}
 			whitelist = true
 			break
+		}
+	}
+	// Explicit ignore files use the logical path and have the lowest priority.
+	if !whitelist && len(o.extraRules) != 0 {
+		var ignored bool
+		ignored, whitelist = ignoreDecision(o.extraRules, patternBytes(logical), dir)
+		if ignored {
+			return false
 		}
 	}
 	base := path.Base(name)

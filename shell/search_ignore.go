@@ -72,6 +72,17 @@ func (o *textSearch) ignoreRules(dir, display, content string, fold, parent bool
 		fmt.Fprintf(&warnings, "%s: line %d: error parsing glob '%s': %s", display, line, pattern, problem)
 	})
 	if warnings.Len() != 0 {
+		// Two operands can share a physical ancestor via a directory link.
+		// Ripgrep reports that parent's malformed file only once.
+		if parent && len(o.paths) > 1 {
+			if o.warnedParents[display] {
+				return rules, nil
+			}
+			if o.warnedParents == nil {
+				o.warnedParents = make(map[string]bool)
+			}
+			o.warnedParents[display] = true
+		}
 		return rules, o.ignoreDiagnostic(warnings.String(), parent)
 	}
 	return rules, nil
@@ -83,7 +94,7 @@ func isIgnoreFile(entry scm.Entry) bool {
 	return entry.Mode.IsRegular() || entry.Mode.Type() == fs.ModeSymlink
 }
 
-// Skip inaccessible files when checking parents only for diagnostics.
+// Ripgrep skips inaccessible ignore files in parent directories.
 // Match local path errors directly so wrapped provider failures propagate.
 func inaccessibleParentIgnore(err error) bool {
 	if e, ok := err.(*fs.PathError); ok {
@@ -140,15 +151,14 @@ func (o *textSearch) loadIgnoreFiles(ctx context.Context, c *Call) error {
 // ripgrepIgnoreReadDir lists directories for a ripgrep traversal of target
 // and leaves out entries that ignore files in the directory or its parents
 // exclude. An explicit file argument never calls this reader.
-func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch) func(context.Context, string, string) ([]scm.Entry, error) {
+func ripgrepIgnoreReadDir(filesystem *vfs.FS, target, actual string, options *textSearch) func(context.Context, string, string) ([]scm.Entry, error) {
 	gitDirs := make(map[string]bool)
-	// From lowest to highest priority: explicit files, Git exclusions,
+	// Automatic rules from lowest to highest priority: Git exclusions,
 	// .gitignore, .ignore and .rgignore.
-	type families [2 + len(ignoreFileNames)][]ignoreRule
+	type families [1 + len(ignoreFileNames)][]ignoreRule
 	rules := make(map[string]families)
 	load := func(ctx context.Context, dir, resolved, display string, entries []scm.Entry, parent bool) error {
 		if options.noIgnore {
-			rules[dir] = families{0: options.extraRules}
 			return nil
 		}
 		git, hasGit := lookupIgnoreEntry(entries, ".git")
@@ -160,7 +170,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 		diagnosticsOnly := parent && options.noParent
 		read := func(name string) ([]byte, error) {
 			data, err := readTextFile(ctx, filesystem, path.Join(resolved, name))
-			if diagnosticsOnly && err != nil && inaccessibleParentIgnore(err) {
+			if parent && err != nil && inaccessibleParentIgnore(err) {
 				return nil, ctx.Err()
 			}
 			return data, err
@@ -169,14 +179,22 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 		if dir != "/" {
 			inherited = rules[path.Dir(dir)]
 		}
-		inherited[0] = options.extraRules
+		// A nested repository starts new Git exclusions and .gitignore
+		// rules. The two dot-file families still inherit across its root.
+		if gitDirs[dir] && !options.noRequireGit {
+			inherited[0], inherited[1] = nil, nil
+		}
 		if hasGit && git.Mode.IsDir() && !options.noVCS && !options.noExclude {
 			data, err := read(".git/info/exclude")
-			if err == nil {
-				inherited[1], err = options.ignoreRules(dir, strings.TrimSuffix(display, "/")+"/.git/info/exclude", string(data), options.foldIgnore, parent)
-			}
-			if err != nil && (diagnosticsOnly || !errors.Is(err, fs.ErrNotExist)) {
+			if err != nil && (parent || !errors.Is(err, fs.ErrNotExist)) {
 				return err
+			}
+			if len(data) > 0 {
+				parsed, err := options.ignoreRules(dir, strings.TrimSuffix(display, "/")+"/.git/info/exclude", string(data), options.foldIgnore, parent)
+				if err != nil {
+					return err
+				}
+				inherited[0] = slices.Concat(inherited[0], parsed)
 			}
 		}
 		for index, name := range ignoreFileNames {
@@ -211,7 +229,7 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 				return err
 			}
 			if !diagnosticsOnly && len(parsed) > 0 {
-				inherited[2+index] = slices.Concat(inherited[2+index], parsed)
+				inherited[1+index] = slices.Concat(inherited[1+index], parsed)
 			}
 		}
 		if !diagnosticsOnly {
@@ -219,22 +237,24 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 		}
 		return nil
 	}
-	root := filesystem.Abs(target)
+	root := filesystem.Abs(actual)
+	hasOverrides := len(options.globs.rules) != 0 || len(options.extraRules) != 0
 	return func(ctx context.Context, dir, resolved string) ([]scm.Entry, error) {
 		entries, err := filesystem.ReadDir(ctx, resolved)
 		if err != nil {
 			return nil, err
 		}
-		abs, resolvedAbs := filesystem.Abs(dir), filesystem.Abs(resolved)
+		// Resolve only the operand for automatic rules. A link followed
+		// later by -L inherits the rules along the path we walked to it.
+		logicalDir := filesystem.Abs(dir)
+		abs := logicalDir
+		if target != actual {
+			abs = path.Join(root, strings.TrimPrefix(dir, target))
+		}
 		// Git discovery needs the ancestors even when their rules don't apply.
 		if abs == root && !options.noIgnore && (!options.noParent || !options.noVCS) {
 			var ancestors []string
-			start := abs
-			if options.noParent {
-				// A logical ancestor may itself be a symlink.
-				start = resolvedAbs
-			}
-			for parent := start; parent != "/"; {
+			for parent := root; parent != "/"; {
 				parent = path.Dir(parent)
 				ancestors = append(ancestors, parent)
 			}
@@ -246,26 +266,32 @@ func ripgrepIgnoreReadDir(filesystem *vfs.FS, target string, options *textSearch
 				if err := load(ctx, parent, parent, parent, parentEntries, true); err != nil {
 					return nil, err
 				}
-				if options.noParent && gitDirs[parent] {
-					gitDirs[abs] = true
-				}
 			}
+		}
+		resolvedAbs := logicalDir
+		if dir != resolved {
+			resolvedAbs = filesystem.Abs(resolved)
 		}
 		if err := load(ctx, abs, resolvedAbs, dir, entries, false); err != nil {
 			return nil, err
 		}
 		effective := rules[abs]
 		// Hidden and file type checks need only the basename.
-		needsPath := len(options.globs.rules) != 0 || slices.ContainsFunc(effective[:], func(family []ignoreRule) bool {
+		needsPath := hasOverrides || slices.ContainsFunc(effective[:], func(family []ignoreRule) bool {
 			return len(family) != 0
 		})
+		useAlias := hasOverrides && abs != logicalDir
 		kept := entries[:0]
 		for _, entry := range entries {
 			name := entry.Name
 			if needsPath {
 				name = path.Join(abs, name)
 			}
-			if options.visible(filesystem.State.Cwd, name, entry.Mode.IsDir(), effective[:]) {
+			logical := name
+			if useAlias {
+				logical = path.Join(logicalDir, entry.Name)
+			}
+			if options.visible(filesystem.State.Cwd, logical, name, entry.Mode.IsDir(), effective[:]) {
 				kept = append(kept, entry)
 			}
 		}

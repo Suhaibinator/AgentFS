@@ -113,11 +113,59 @@ func TestRipgrepIgnoreFiles(t *testing.T) {
 		}
 	}
 	run("rg --files --no-ignore-parent /alias/sub/src", 0, "/alias/sub/src/skip.go\n", "")
+	run("rg --files /alias/sub/src", 0, "/alias/sub/src/skip.go\n", "")
 
 	run("mkdir /ignored; cd /ignored; echo needle > file; echo '*' > .ignore; rg needle", 2, "", "No files were searched")
 	run("rg -q needle", 2, "", "No files were searched")
 	run("rg needle .", 1, "", "")
 	run("rg needle file", 0, "needle\n", "")
+}
+
+func TestRipgrepDirectoryLinkIgnores(t *testing.T) {
+	ctx := context.Background()
+	workspace, err := vfs.Open(vfs.NewState(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestTree(t, workspace, map[string]string{
+		"/p/src/.git/info/exclude": "pkg/exclude\n",
+		"/p/src/.gitignore":        "pkg/git\n",
+		"/p/src/.ignore":           "pkg/drop\npkg/inner/nested\npkg/kept\n",
+		"/p/src/.rgignore":         "!pkg/kept\n",
+		"/p/src/pkg/.gitignore":    "local\n",
+		"/p/src/pkg/exclude":       "hit\n",
+		"/p/src/pkg/git":           "hit\n",
+		"/p/src/pkg/drop":          "hit\n",
+		"/p/src/pkg/kept":          "hit\n",
+		"/p/src/pkg/local":         "hit\n",
+		"/p/src/pkg/inner/drop":    "hit\n",
+		"/p/src/pkg/inner/nested":  "hit\n",
+		"/p/other/.ignore":         "alias/kept\n",
+		"/p/extra":                 "other/alias/inner/drop\nother/alias/kept\n",
+	})
+	if err := workspace.WriteLink(ctx, "/p/other/alias", []byte("../src/pkg"), fs.ModeSymlink|0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.Chdir(ctx, "/p"); err != nil {
+		t.Fatal(err)
+	}
+	// The parent's pkg/drop does not match pkg/inner/drop (ripgrep 15).
+	// A link followed during traversal keeps the walk's own ancestry.
+	for _, test := range []struct{ args, want string }{
+		{"other/alias", "other/alias/inner/drop\nother/alias/kept\n"},
+		{"./other/alias/inner", "./other/alias/inner/drop\n"},
+		{"src/pkg", "src/pkg/inner/drop\nsrc/pkg/kept\n"},
+		{"--ignore-file extra other/alias", "other/alias/kept\n"},
+		{"-g 'other/alias/drop' other/alias", "other/alias/drop\n"},
+		{"other/alias/drop", "other/alias/drop\n"},
+		{"--no-ignore-parent other/alias", "other/alias/drop\nother/alias/exclude\nother/alias/git\nother/alias/inner/drop\nother/alias/inner/nested\nother/alias/kept\n"},
+		{"-L other", "other/alias/drop\nother/alias/exclude\nother/alias/git\nother/alias/inner/drop\nother/alias/inner/nested\nother/alias/local\n"},
+	} {
+		got, stderr, status := runShellScript(t, workspace, "rg --files --sort path "+test.args)
+		if got != test.want || stderr != "" || status != 0 {
+			t.Errorf("%s: status %d, stdout %q, stderr %q, want %q", test.args, status, got, stderr, test.want)
+		}
+	}
 }
 
 type ripgrepDirectoryCounter struct {
