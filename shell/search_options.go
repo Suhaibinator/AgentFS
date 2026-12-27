@@ -145,8 +145,7 @@ func parseTextSearch(args []string, ripgrep bool) (textSearch, error) {
 		}
 	}
 	for _, arg := range options.globArgs {
-		glob, negate := strings.CutPrefix(arg.value, "!")
-		if err := options.globs.add(glob, !negate, arg.fold || options.foldGlobs); err != nil {
+		if err := options.globs.add(arg.value, arg.fold || options.foldGlobs); err != nil {
 			return options, err
 		}
 	}

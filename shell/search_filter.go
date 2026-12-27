@@ -30,13 +30,17 @@ func (r fileRules) decide(name string, dir bool) (include, decided bool) {
 	return false, !dir && r.hasIncludes
 }
 
-func (r *fileRules) add(glob string, include, fold bool) error {
-	pattern, dirOnly := strings.CutSuffix(glob, "/")
+func (r *fileRules) add(glob string, fold bool) error {
+	display, pattern, negate, dirOnly := splitIgnoreLine(glob, true)
+	if display == "" {
+		return nil
+	}
+	include := !negate
 	anchored := strings.Contains(pattern, "/")
 	pattern = strings.TrimPrefix(pattern, "/")
 	expr, err := overrideGlob(pattern)
 	if err != nil {
-		return fmt.Errorf("error parsing glob '%s': %w", glob, err)
+		return fmt.Errorf("error parsing glob '%s': %w", display, err)
 	}
 	if !anchored {
 		expr = "(?:.*/)?" + expr
@@ -47,7 +51,7 @@ func (r *fileRules) add(glob string, include, fold bool) error {
 	}
 	re, err := regexp.Compile(flags + "^" + expr + "$")
 	if err != nil {
-		return fmt.Errorf("error parsing glob '%s': %w", glob, err)
+		return fmt.Errorf("error parsing glob '%s': %w", display, err)
 	}
 	r.rules = append(r.rules, fileRule{pattern: re, include: include, dirOnly: dirOnly})
 	r.hasIncludes = r.hasIncludes || include

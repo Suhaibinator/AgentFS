@@ -10,6 +10,7 @@ import (
 	"regexp/syntax"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Suhaibinator/AgentFS/scm"
@@ -238,9 +239,43 @@ func ignoreDecision(rules []ignoreRule, name string, isDir bool) (ignored, match
 	return false, false
 }
 
-// parseIgnoreFile reads gitignore syntax: comments, negation with !, a
-// trailing / for directories, and globs anchored to the file's directory
-// when they contain a slash before their end.
+// Ripgrep uses ignore-file syntax for -g overrides too. Preserve the
+// spelling before removing ! and / for diagnostics.
+func splitIgnoreLine(line string, ripgrep bool) (display, pattern string, negate, dirOnly bool) {
+	if ripgrep {
+		if !strings.HasSuffix(line, "\\ ") {
+			line = strings.TrimRightFunc(line, unicode.IsSpace)
+		}
+	} else if trimmed := strings.TrimRight(line, " "); len(trimmed) != len(line) {
+		// Git pairs escaped backslashes before checking whether the
+		// first trailing space was escaped.
+		slashes := len(trimmed) - len(strings.TrimRight(trimmed, "\\"))
+		if slashes%2 == 1 {
+			line = line[:len(trimmed)+1]
+		} else {
+			line = trimmed
+		}
+	}
+	if line == "" || line[0] == '#' {
+		return "", "", false, false
+	}
+	pattern, negate = strings.CutPrefix(line, "!")
+	if !negate && len(line) > 1 && line[0] == '\\' && (line[1] == '#' || line[1] == '!') {
+		pattern = line[1:]
+	}
+	pattern, dirOnly = strings.CutSuffix(pattern, "/")
+	if ripgrep && dirOnly {
+		pattern = strings.TrimSuffix(pattern, "\\")
+	}
+	if ripgrep && line == "!" {
+		// The empty negated pattern matches every basename.
+		pattern = "**"
+	}
+	return line, pattern, negate, dirOnly
+}
+
+// parseIgnoreFile anchors patterns containing a slash before their end
+// to the file's directory.
 // Git skips invalid rules silently. Ripgrep also accepts brace alternatives
 // and reports each malformed rule via warn.
 func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, error)) []ignoreRule {
@@ -256,37 +291,16 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 	var rules []ignoreRule
 	for line := range strings.SplitSeq(content, "\n") {
 		number++
-		line = strings.TrimSuffix(line, "\r")
-		// Git pairs escaped backslashes before checking whether the
-		// first trailing space was escaped.
-		if trimmed := strings.TrimRight(line, " "); len(trimmed) != len(line) {
-			slashes := len(trimmed) - len(strings.TrimRight(trimmed, "\\"))
-			if slashes%2 == 1 || warn != nil && slashes > 0 {
-				line = line[:len(trimmed)+1]
-			} else {
-				line = trimmed
-			}
-		}
-		if line == "" || line[0] == '#' {
+		display, pattern, negate, dirOnly := splitIgnoreLine(strings.TrimSuffix(line, "\r"), warn != nil)
+		if pattern == "" {
 			continue
 		}
-		rule := ignoreRule{dir: dir}
-		if line[0] == '!' {
-			rule.negate, line = true, line[1:]
-		} else if line[0] == '\\' && len(line) > 1 && (line[1] == '#' || line[1] == '!') {
-			line = line[1:]
-		}
-		if before, ok := strings.CutSuffix(line, "/"); ok {
-			rule.dirOnly, line = true, before
-		}
-		if line == "" {
-			continue
-		}
-		anchored := strings.Contains(line, "/")
-		expression, err := translate(line)
+		rule := ignoreRule{dir: dir, negate: negate, dirOnly: dirOnly}
+		anchored := strings.Contains(pattern, "/")
+		expression, err := translate(pattern)
 		if err != nil {
 			if warn != nil {
-				warn(number, line, err)
+				warn(number, display, err)
 			}
 			continue
 		}
@@ -299,7 +313,7 @@ func parseIgnoreFile(dir, content string, fold bool, warn func(int, string, erro
 		}
 		if rule.pattern, err = regexp.Compile(flags + "^" + expression + "$"); err != nil {
 			if warn != nil {
-				warn(number, line, errors.New("invalid glob"))
+				warn(number, display, errors.New("invalid glob"))
 			}
 			continue
 		}
@@ -402,8 +416,8 @@ func ignoreGlob(glob string, dialect posixDialect) (string, error) {
 			_, size := utf8.DecodeRuneInString(glob[i:])
 			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
 			i += size - 1
-		case c == '\\' && dialect.gitWildmatch:
-			return "", errors.New("trailing backslash in Git pattern")
+		case c == '\\':
+			return "", errors.New("dangling '\\'")
 		default:
 			_, size := utf8.DecodeRuneInString(glob[i:])
 			out.WriteString(regexp.QuoteMeta(glob[i : i+size]))
