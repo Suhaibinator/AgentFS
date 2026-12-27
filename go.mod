@@ -3,7 +3,7 @@ module github.com/Suhaibinator/AgentFS
 go 1.27.4
 
 require (
-	github.com/itchyny/gojq v0.12.20
+	github.com/itchyny/gojq v0.12.21
 	github.com/klauspost/compress v1.21.0
 	github.com/rivo/uniseg v0.4.7
 	golang.org/x/term v0.49.0
