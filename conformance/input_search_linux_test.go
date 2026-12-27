@@ -29,3 +29,20 @@ func TestLinuxCacheSearchDirectoryInput(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxCacheSedDirectoryInput(t *testing.T) {
+	for _, script := range []string{
+		"sed -n p <dir",
+		"sed 's/a/b/' - <dir",
+		"sed -n p a.txt <dir",
+		"sed -n p - a.txt <dir",
+		"sed -n p a.txt - b.txt <dir",
+		"sed -n p b.txt - <dir",
+		"sed -n p - - <dir",
+		"sed -n p a.txt dir",
+	} {
+		t.Run(script, func(t *testing.T) {
+			runOracle(t, oracleCase{linuxMatrix: true, script: script})
+		})
+	}
+}

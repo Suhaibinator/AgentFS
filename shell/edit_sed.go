@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 )
@@ -522,6 +522,9 @@ func sedInputs(ctx context.Context, c *Call, paths []string, read func(io.Reader
 		}
 		if name == "-" {
 			if err := read(stdin); err != nil {
+				if errors.Is(err, syscall.EISDIR) {
+					return sedInputError(c, errors.New("read error on stdin: Is a directory"), 4)
+				}
 				return err
 			}
 			continue
@@ -534,10 +537,8 @@ func sedInputs(ctx context.Context, c *Call, paths []string, read func(io.Reader
 			}
 			continue
 		}
-		if !errors.Is(err, fs.ErrNotExist) && ctx.Err() == nil {
-			if entry, statErr := c.FS.Stat(ctx, name); statErr == nil && entry.Mode.IsDir() {
-				return sedInputError(c, fmt.Errorf("read error on %q: is a directory", name), 4)
-			}
+		if errors.Is(err, syscall.EISDIR) {
+			return sedInputError(c, fmt.Errorf("read error on %s: Is a directory", name), 4)
 		}
 		if readErr := sedReadError(c, err); readErr != Exit(2) {
 			return readErr
