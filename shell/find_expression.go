@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/Suhaibinator/AgentFS/scm"
-	"mvdan.cc/sh/v3/pattern"
 )
 
 type findExpression func(*findEntry) (bool, error)
@@ -245,11 +244,8 @@ func (p *findParser) predicate(option, value string) (findExpression, error) {
 	switch option {
 	case "-name", "-iname", "-path", "-ipath":
 		basename := option == "-name" || option == "-iname"
-		mode := pattern.EntireString | pattern.NoGlobStar
-		if option == "-iname" || option == "-ipath" {
-			mode |= pattern.NoGlobCase
-		}
-		matches, err := compileFindGlob(value, mode, usesUTF8Locale(p.call.FS.State.Env))
+		fold := option == "-iname" || option == "-ipath"
+		matches, err := compileFindGlob(value, fold, usesUTF8Locale(p.call.FS.State.Env))
 		if err != nil {
 			return nil, usageErrorf("invalid %s pattern %q: %v", option, value, err)
 		}
@@ -305,57 +301,53 @@ func findType(value string) (fs.FileMode, error) {
 	}
 }
 
-var unicodeFindClasses = strings.NewReplacer(
-	"[:alpha:]", "\\pL", "[:alnum:]", "\\pL\\p{Nd}",
-	"[:upper:]", "\\p{Lu}", "[:lower:]", "\\p{Ll}",
-	"[:word:]", "\\pL\\p{Nd}_",
-)
-
-func compileFindGlob(value string, mode pattern.Mode, utf8 bool) (func(string) bool, error) {
-	primary, err := compileFindPattern(value, mode, utf8)
-	if err != nil {
-		return nil, err
+func compileFindGlob(value string, fold, utf8 bool) (func(string) bool, error) {
+	// fnmatch compares lowercased characters, including both ends of a
+	// range. Named classes and collating symbols need the original input.
+	lower := fold && !strings.Contains(value, "[:") && !strings.Contains(value, "[=") && !strings.Contains(value, "[.")
+	compile := func(value string, utf8 bool) (*regexp.Regexp, error) {
+		if lower {
+			value = strings.ToLower(value)
+		}
+		return compileGlobPattern(value, posixDialect{fnmatch: true, unicodeClasses: utf8, ignoreCase: fold && !lower})
 	}
 	if !utf8 {
-		return func(name string) bool {
-			input, _ := regexpByteInput(name, false)
-			return primary.MatchString(input)
-		}, nil
+		value = patternBytes(value)
+	}
+	primary, err := compile(value, utf8)
+	if err != nil {
+		return nil, err
 	}
 	// GNU find also tries a byte match after a wide-character mismatch.
 	// For example, in C.UTF-8 both '?' and '??' match a two-byte letter.
-	if !strings.ContainsAny(value, "?[") {
-		return primary.MatchString, nil
-	}
-	fallback, err := compileFindPattern(value, mode, false)
-	if err != nil {
+	var fallback *regexp.Regexp
+	if utf8 && strings.ContainsAny(value, "?[") {
 		// A valid character range can be invalid when split into bytes.
-		return primary.MatchString, nil
+		fallback, _ = compile(patternBytes(value), false)
 	}
 	return func(name string) bool {
-		if primary.MatchString(name) {
+		input := name
+		if !utf8 {
+			input = patternBytes(name)
+		}
+		if lower {
+			input = strings.ToLower(input)
+		}
+		if primary.MatchString(input) {
 			return true
 		}
-		input, _ := regexpByteInput(name, false)
-		return input != name && fallback.MatchString(input)
+		if fallback == nil {
+			return false
+		}
+		input = patternBytes(name)
+		if input == name {
+			return false
+		}
+		if lower {
+			input = strings.ToLower(input)
+		}
+		return fallback.MatchString(input)
 	}, nil
-}
-
-func compileFindPattern(value string, mode pattern.Mode, unicodeClasses bool) (*regexp.Regexp, error) {
-	// In the C locale, both the pattern and the path are sequences of
-	// bytes. Map each byte to one rune before compiling the glob so that
-	// '?' and bracket expressions also consume exactly one byte.
-	if !unicodeClasses {
-		value, _ = regexpByteInput(value, false)
-	}
-	expression, err := pattern.Regexp(value, mode)
-	if err != nil {
-		return nil, err
-	}
-	if unicodeClasses {
-		expression = unicodeFindClasses.Replace(expression)
-	}
-	return regexp.Compile(expression)
 }
 
 func findEmpty(e *findEntry) (bool, error) {

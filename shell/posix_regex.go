@@ -597,6 +597,7 @@ type posixDialect struct {
 	gnuGrep             bool
 	shellBracketEscapes bool
 	shellGlob           bool
+	fnmatch             bool
 	gitWildmatch        bool
 	warning             func(string)
 }
@@ -1048,6 +1049,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 		i++
 	}
 	header := class.Len()
+	invalid := false
 	member := func() (rune, bool, error) {
 		if i >= len(p) {
 			return 0, false, errUnmatchedBracket
@@ -1067,6 +1069,9 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 					return '[', true, nil
 				}
 				i += width + 4
+				if dialect.fnmatch {
+					dialect.ignoreCase = false
+				}
 				fmt.Fprintf(&class, `\x{%X}`, r)
 				return 0, false, nil
 			}
@@ -1078,6 +1083,17 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			i += end + 4
 			if kind == ':' {
 				if dialect.shellGlob {
+					if dialect.fnmatch {
+						// fnmatch tests named classes on the original character,
+						// even with FNM_CASEFOLD, and has no Bash extensions.
+						if !posixClassNames[name] {
+							invalid = true
+							return 0, false, nil
+						}
+						if name == "upper" || name == "lower" {
+							dialect.ignoreCase = false
+						}
+					}
 					class.WriteString(shellGlobClass(name, dialect.unicodeClasses))
 					return 0, false, nil
 				}
@@ -1096,6 +1112,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			r, width := utf8.DecodeRuneInString(name)
 			if width == 0 || width != len(name) {
 				if dialect.shellGlob {
+					invalid = dialect.fnmatch
 					return 0, false, nil
 				}
 				return 0, false, errors.New("invalid collation character")
@@ -1122,6 +1139,10 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			return "", 0, errUnmatchedBracket
 		}
 		if p[i] == ']' && !first {
+			if invalid {
+				// An unknown fnmatch class fails even when negated.
+				return `[^\s\S]`, i + 1, nil
+			}
 			if dialect.shellGlob && class.Len() == header {
 				// A class of only ignored members matches no characters.
 				if negated {
@@ -1132,6 +1153,7 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			class.WriteByte(']')
 			return foldPOSIXBracket(class.String(), dialect), i + 1, nil
 		}
+		collating := dialect.fnmatch && strings.HasPrefix(p[i:], "[.")
 		low, isChar, err := member()
 		if err != nil {
 			return "", 0, err
@@ -1163,6 +1185,8 @@ func posixBracketDialect(p string, start int, dialect posixDialect) (string, int
 			if !dialect.gitWildmatch {
 				return "", 0, reversedRange{low, high}
 			}
+		} else if collating {
+			dialect.ignoreCase = false
 		}
 		fmt.Fprintf(&class, `\x{%X}`, low)
 	}

@@ -44,8 +44,15 @@ func (s caseSubject) ReadRune() (rune, int, error) {
 }
 
 func compileShellPattern(pattern string, utf8Locale bool) *regexp.Regexp {
-	// C-locale callers already map each byte to a rune with patternBytes.
-	dialect := posixDialect{shellGlob: true, shellBracketEscapes: true, unicodeClasses: utf8Locale}
+	matcher, _ := compileGlobPattern(pattern, posixDialect{unicodeClasses: utf8Locale})
+	return matcher
+}
+
+// Both Bash and find match entire strings. C-locale callers map each byte
+// to one rune with patternBytes before compiling and matching.
+func compileGlobPattern(pattern string, dialect posixDialect) (*regexp.Regexp, error) {
+	dialect.shellGlob = true
+	dialect.shellBracketEscapes = true
 	var re strings.Builder
 	re.WriteString(`(?s)\A`)
 	bracketsPossible := true
@@ -71,7 +78,7 @@ func compileShellPattern(pattern string, utf8Locale bool) *regexp.Regexp {
 					continue
 				}
 				if err != errUnmatchedBracket {
-					return nil
+					return nil, err
 				}
 				// An unclosed [ is literal. Avoid rescanning the entire
 				// suffix for each [ while still honoring later wildcards.
@@ -80,16 +87,15 @@ func compileShellPattern(pattern string, utf8Locale bool) *regexp.Regexp {
 		case '\\':
 			i++
 			if i == len(pattern) {
-				return nil
+				return nil, errRegexTrailingBackslash
 			}
 		}
-		_, width := utf8.DecodeRuneInString(pattern[i:])
-		re.WriteString(regexp.QuoteMeta(pattern[i : i+width]))
+		r, width := utf8.DecodeRuneInString(pattern[i:])
+		re.WriteString(posixRunePattern(r, dialect))
 		i += width
 	}
 	re.WriteString(`\z`)
-	matcher, _ := regexp.Compile(re.String())
-	return matcher
+	return regexp.Compile(re.String())
 }
 
 // Bash accepts word and ascii in addition to the POSIX class names.
